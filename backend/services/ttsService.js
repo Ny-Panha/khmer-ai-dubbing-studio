@@ -2266,12 +2266,18 @@ async function generateSingleSegmentAudioInternal(segment, uploadsDir, options =
       ? parseFloat((segment.sourceEndSec - segment.sourceStartSec).toFixed(2))
       : parseFloat((endSec - startSec).toFixed(2));
 
-  // 2. availableSlotDuration: hard non-overlap boundary until next dialogue onset
-  const availableSlotDuration = (typeof segment.availableSlotDuration === 'number' && segment.availableSlotDuration > 0)
+  // 2. availableSlotDuration: hard non-overlap boundary clamped strictly to the clip's own script slot [startSec, endSec]
+  const ownSlotDuration = (Number.isFinite(endSec) && Number.isFinite(startSec) && endSec > startSec)
+    ? parseFloat((endSec - startSec).toFixed(3))
+    : null;
+  const rawAvailableSlotDuration = (typeof segment.availableSlotDuration === 'number' && segment.availableSlotDuration > 0)
     ? segment.availableSlotDuration
     : (typeof segment.slotDuration === 'number' && segment.slotDuration > 0)
       ? segment.slotDuration
       : (typeof options.targetDurationSec === 'number' && options.targetDurationSec > 0 ? options.targetDurationSec : sourceSpeechDuration);
+  const availableSlotDuration = (ownSlotDuration !== null && ownSlotDuration > 0)
+    ? Math.min(rawAvailableSlotDuration, ownSlotDuration)
+    : rawAvailableSlotDuration;
 
   const targetDuration = availableSlotDuration;
 
@@ -3569,7 +3575,7 @@ function cancelTtsJob(targetKey = null) {
  * 4. បង្កើតសំឡេងសម្រាប់គ្រប់ឃ្លាទាំងអស់ (Batch Parallel Generation, Concurrency = 5 default)
  */
 async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {}) {
-  segments = reconcileCharacterVoices(segments, options.seriesSpeakerMap || {}).segments;
+  if (!options.honorResolvedVoice) segments = reconcileCharacterVoices(segments, options.seriesSpeakerMap || {}).segments;
   const { autoStretch = true, maxSpeed = DEFAULT_AUTO_STRETCH_MAX_SPEED } = options;
   const results = new Array(segments.length);
 
@@ -3772,6 +3778,9 @@ async function generateBatchSegmentsAudio(segments = [], uploadsDir, options = {
             userCustomSpeed: false,
             sharedAudioPaths,
           };
+        }
+        if (options.honorResolvedVoice) {
+          perSegOptionsInner.voiceId = seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || seg.voice || options.voiceId;
         }
         perSegOptions = perSegOptionsInner;
         perSegOptionsByIdx.set(idx, perSegOptions);

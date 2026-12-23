@@ -98,10 +98,16 @@ function getCachedTranslation(chineseSource, options = {}) {
     const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
     const expectedSchema = options.schemaVersion || KHMER_TRANSLATION_POLICY_VERSION;
     const requestedMaxChars = Number(options.maxKhmerChars);
+    const requestedMaxFitChars = Number(options.maxFitKhmerChars);
+    const effectiveMaxCachedChars =
+      Number.isFinite(requestedMaxFitChars) && requestedMaxFitChars > 0
+        ? requestedMaxFitChars
+        : (Number.isFinite(requestedMaxChars) && requestedMaxChars > 0
+          ? Math.max(requestedMaxChars * 1.6, requestedMaxChars + 18)
+          : Infinity);
     const exceedsShortWindow =
-      Number.isFinite(requestedMaxChars) &&
-      requestedMaxChars > 0 &&
-      String(data?.khmerText || '').length > Math.max(requestedMaxChars * 1.6, requestedMaxChars + 18);
+      Number.isFinite(effectiveMaxCachedChars) &&
+      String(data?.khmerText || '').trim().length > effectiveMaxCachedChars;
     if (
       data &&
       data.schemaVersion === expectedSchema &&
@@ -245,7 +251,8 @@ function cleanKhmerDialogueText(str = '') {
     .replace(inlineNumberedRoleTag, ' ')
     .replace(/\s+([.,!?;:។៕])/g, '$1')
     .replace(/\s{2,}/g, ' ')
-    .trim();
+    .trim()
+    .replace(/(?<=[\u1780-\u17D3\u17DD])\.$/u, '។');
   return cleaned;
 }
 
@@ -1779,19 +1786,85 @@ function applyBatchTranslations({
   return { appliedCount, missingLocalIndices };
 }
 
+// Empirical SS2 EP6 Edge TTS natural Khmer pacing fit across 72 voiced clips (2 live runs, R^2 = 0.955):
+// naturalAudioDurationSec ~= 0.05 + 0.070 * khmerText.length + 0.70 * internalPauseStops.
+// Internal sentence-stop punctuation (!, ?, ។) adds ~0.70s Edge TTS pause (e.g. EP6 #18, #30).
+const EDGE_TTS_KHMER_BASE_OVERHEAD_SEC = 0.05;
+const EDGE_TTS_KHMER_SEC_PER_CHAR = 0.070;
+const EDGE_TTS_INTERNAL_PAUSE_SEC = 0.70;
+const MAX_TTS_FIT_SPEED = 1.25;
+
+function countInternalPauseStops(khmerText = '') {
+  const clean = String(khmerText || '').trim();
+  if (clean.length <= 1) return 0;
+  const matches = clean.slice(0, -1).match(/[!?.។!?]+/g);
+  return matches ? matches.length : 0;
+}
+
+/**
+ * Maximum Khmer character length predicted to fit inside durationSec at <= maxSpeed
+ * on Edge TTS Khmer voices (aligned to empirical EP6 audio measurements + internal pause overhead).
+ */
+function computeMaxFitKhmerChars(durationSec = 1.5, maxSpeed = MAX_TTS_FIT_SPEED, khmerText = '') {
+  const safeDur = Math.max(0.4, Math.min(4.5, Number(durationSec) || 1.5));
+  const safeSpeed = Math.max(1.0, Math.min(1.25, Number(maxSpeed) || MAX_TTS_FIT_SPEED));
+  const pausePenalty = countInternalPauseStops(khmerText) * EDGE_TTS_INTERNAL_PAUSE_SEC;
+  const fitChars = Math.floor(
+    (safeDur * safeSpeed - EDGE_TTS_KHMER_BASE_OVERHEAD_SEC - pausePenalty) / EDGE_TTS_KHMER_SEC_PER_CHAR
+  );
+  return Math.min(78, Math.max(6, fitChars));
+}
+
+function hasExplicitSegmentTiming(seg) {
+  if (!seg || typeof seg !== 'object') return false;
+  if (Number.isFinite(Number(seg.duration)) && Number(seg.duration) > 0) return true;
+  if (Number.isFinite(Number(seg.speechDuration)) && Number(seg.speechDuration) > 0) return true;
+  return (
+    typeof seg.startSec === 'number' &&
+    Number.isFinite(seg.startSec) &&
+    typeof seg.endSec === 'number' &&
+    Number.isFinite(seg.endSec) &&
+    seg.endSec > seg.startSec
+  );
+}
+
+/**
+ * Effective own-slot duration available to a segment before hitting its endSec,
+ * the next segment's startSec, its reliable measured speech duration, or the 4.5s cap.
+ */
+function getSegmentEffectiveDuration(dialogueList = [], globalIdx = 0) {
+  const s = Array.isArray(dialogueList) ? dialogueList[globalIdx] : null;
+  if (!s) return 1.5;
+  const nextSeg = Array.isArray(dialogueList) ? dialogueList[globalIdx + 1] : null;
+  const rawDur = typeof s.duration === 'number' && Number.isFinite(s.duration) && s.duration > 0
+    ? s.duration
+    : parseFloat(Math.max(0.4, (Number(s.endSec) || 0) - (Number(s.startSec) || 0)).toFixed(2));
+  const startSec = Number(s.startSec) || 0;
+  const slotUntilNext = (nextSeg && typeof nextSeg.startSec === 'number' && nextSeg.startSec > startSec)
+    ? parseFloat((nextSeg.startSec - startSec).toFixed(2))
+    : rawDur;
+  const reliableSpeechDur = Number.isFinite(s.speechDuration) && s.speechDuration > 0
+    ? s.speechDuration
+    : null;
+  return Math.min(rawDur, slotUntilNext, reliableSpeechDur || rawDur, 4.5);
+}
+
 /**
  * Compute realistic Khmer dubbing word & character budget from available slot duration.
- * Aligns hard maxKhmerChars with DRAMA_DUBBING_SYSTEM_PROMPT Rule 5:
- * ~13 Khmer chars/sec, clamped to [6, 78].
+ * - maxKhmerChars / hardMaxKhmerChars: prompt target from Rule 5 (~13 ch/s, [6, 78]) for ~1.0x pacing
+ * - maxFitKhmerChars: empirical Edge TTS ceiling at <=1.25x speed for auto-shorten retry/review
  */
 function computeKhmerSlotBudget(durationSec = 1.5) {
   const safeDur = Math.max(0.4, Math.min(4.5, Number(durationSec) || 1.5));
   const maxKhmerWords = Math.min(14, Math.max(2, Math.ceil(safeDur * 2.5)));
   const maxKhmerChars = computeHardKhmerCharBudget(safeDur);
+  const maxFitKhmerChars = computeMaxFitKhmerChars(safeDur);
   return {
     durationSec: parseFloat(safeDur.toFixed(2)),
     maxKhmerWords,
     maxKhmerChars,
+    hardMaxKhmerChars: maxKhmerChars,
+    maxFitKhmerChars,
   };
 }
 
@@ -1799,13 +1872,7 @@ function buildRetrySegmentPayload(dialogueList, globalIdx) {
   const s = dialogueList[globalIdx];
   const prevSeg = globalIdx > 0 ? dialogueList[globalIdx - 1] : null;
   const nextSeg = globalIdx + 1 < dialogueList.length ? dialogueList[globalIdx + 1] : null;
-  const rawDur = typeof s.duration === 'number' && s.duration > 0
-    ? s.duration
-    : parseFloat(Math.max(0.6, (s.endSec || 0) - (s.startSec || 0)).toFixed(2));
-  const slotUntilNext = (nextSeg && typeof nextSeg.startSec === 'number' && nextSeg.startSec > (s.startSec || 0))
-    ? parseFloat((nextSeg.startSec - (s.startSec || 0)).toFixed(2))
-    : rawDur;
-  const budget = computeKhmerSlotBudget(Math.min(rawDur, slotUntilNext));
+  const budget = computeKhmerSlotBudget(getSegmentEffectiveDuration(dialogueList, globalIdx));
   const segChinese = String(s.originalChineseText || s.chineseText || s.originalText || s.spokenAudioText || '').trim();
   const prevChinese = prevSeg ? String(prevSeg.originalChineseText || prevSeg.chineseText || '').trim() : '';
   const nextChinese = nextSeg ? String(nextSeg.originalChineseText || nextSeg.chineseText || '').trim() : '';
@@ -1820,6 +1887,8 @@ function buildRetrySegmentPayload(dialogueList, globalIdx) {
     durationSec: budget.durationSec,
     maxKhmerWords: budget.maxKhmerWords,
     maxKhmerChars: budget.maxKhmerChars,
+    hardMaxKhmerChars: budget.hardMaxKhmerChars,
+    maxFitKhmerChars: budget.maxFitKhmerChars,
     speaker: s.speaker || 'តួអង្គ',
     detectedGender: s.voiceGender || 'unknown',
     ...(s.addresseeId ? { addresseeId: s.addresseeId } : {}),
@@ -1964,6 +2033,14 @@ module.exports = {
   extractSegmentsFromParsedResponse,
   resolveBatchTranslationMatches,
   applyBatchTranslations,
+  EDGE_TTS_KHMER_BASE_OVERHEAD_SEC,
+  EDGE_TTS_KHMER_SEC_PER_CHAR,
+  EDGE_TTS_INTERNAL_PAUSE_SEC,
+  MAX_TTS_FIT_SPEED,
+  countInternalPauseStops,
+  computeMaxFitKhmerChars,
+  hasExplicitSegmentTiming,
+  getSegmentEffectiveDuration,
   computeKhmerSlotBudget,
   buildRetrySegmentPayload,
   clearRescuedSegmentFailureState,

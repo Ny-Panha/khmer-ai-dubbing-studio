@@ -140,7 +140,7 @@ function normalizeSpeakerLookupKey(name = '') {
 }
 
 const GENERIC_ROLE_SPEAKER_NAME_PATTERNS = [
-  /^(?:តួអង្គ|តួ|តួស្រី|តួប្រុស|តួឯកស្រី|តួឯកប្រុស|តួរងស្រី|តួរងប្រុស)(?:វ័យក្មេង|ចំណាស់|តូច|ធំ)?(?:\s*(?:ទី)?\s*[\d១២៣៤៥៦៧៨៩០]+)?$/u,
+  /^(?:តួអង្គ|តួ|តួអង្គស្រី|តួអង្គប្រុស|តួស្រី|តួប្រុស|តួឯកស្រី|តួឯកប្រុស|តួរងស្រី|តួរងប្រុស)(?:វ័យក្មេង|ចំណាស់|តូច|ធំ)?(?:\s*(?:ទី)?\s*[\d១២៣៤៥៦៧៨៩០]+)?(?:\s*\((?:male|female|ប្រុស|ស្រី)\))?$/iu,
   /^(?:អ្នករៀបរាប់|អ្នកសម្រាយរឿង|អ្នកនិទាន|ពិធីករ|ប្រព័ន្ធ(?:\s*ai|ជំនួយ|ណែនាំ|សំឡេង)?)$/iu,
   /^(?:អ្នកបម្រើ|អង្គរក្ស|កងការពារ|ទាហាន|អ្នកភូមិ|អ្នកទស្សនា|អ្នកគាំទ្រ|ជំនួយការ|មន្ត្រី|អ្នកលេង|អ៊ំស្រី|អ៊ំប្រុស|មនុស្សប្រុស|មនុស្សស្រី|នារី|ស្ត្រី|បុរស|ក្មេងប្រុស|ក្មេងស្រី|បុរសចំណាស់|យាយចាស់|តាចាស់|មនុស្សម្នាក់|អនាមិក|សំឡេងអនាមិក)(?:\s*(?:ទី)?\s*[\d១២៣៤៥៦៧៨៩០]+)?$/u,
   /^(?:unknown|speaker|default(?:\s+speaker)?|narrator|system|ai\s*system|announcer|crowd|male|female|man|woman|boy|girl|servant|guard|soldier|villager)(?:[\s_-]*\d+)?$/i,
@@ -152,7 +152,7 @@ const GENERIC_ROLE_SPEAKER_ID_PATTERNS = [
   /^spk_\d+$/i,
   /^(?:spk|char)_unnamed_/i,
   /^spk_narrator$/i,
-  /^spk_(?:male|female)_(?:តួប្រុស|តួស្រី|តួឯកប្រុស|តួឯកស្រី|តួរងប្រុស|តួរងស្រី)(?:វ័យក្មេង|ចំណាស់)?(?:$|_|[\d១២៣៤៥៦៧៨៩០])/u,
+  /^spk_(?:male|female)_(?:តួអង្គប្រុស|តួអង្គស្រី|តួអង្គ|តួប្រុស|តួស្រី|តួឯកប្រុស|តួឯកស្រី|តួរងប្រុស|តួរងស្រី)(?:វ័យក្មេង|ចំណាស់)?(?:_(?:male|female|ប្រុស|ស្រី))?(?:$|_|[\d១២៣៤៥៦៧៨៩០])/iu,
   /^spk_(?:male|female)_(?:អ្នកបម្រើ|អង្គរក្ស|អ៊ំស្រី|អ៊ំប្រុស|មនុស្សប្រុស|មនុស្សស្រី)(?:$|_|[\d១២៣៤៥៦៧៨៩០])/u,
 ];
 
@@ -215,7 +215,11 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
     const isGeneric = !rawName || rawName === 'តួអង្គ' || rawName === 'តួអង្គទីទៃ' || rawName === 'តួអង្គផ្សេងៗ' || rawName.toLowerCase() === 'speaker' || rawName.toLowerCase() === 'unknown';
     const canonicalNameId = !isGeneric ? getSpeakerId(rawName) : null;
     const spkId = seg.speakerId || (isGeneric ? `spk_generic_${idx + 1}` : canonicalNameId);
-    const knownSpkGender = (seg.speakerGender === 'FEMALE' || seg.speakerGender === 'MALE') ? seg.speakerGender : '';
+    const knownSpkGender = (seg.speakerGender === 'FEMALE' || seg.speakerGender === 'MALE')
+      ? seg.speakerGender
+      : (seg.voiceAssignmentSource === 'pitch_scan' && (seg.voiceGender === 'female' || seg.voiceGender === 'male')
+          ? seg.voiceGender.toUpperCase()
+          : '');
     const existingForSpk = registry[spkId] || (canonicalNameId && registry[canonicalNameId]) || (!isGeneric ? registry[rawName] : null) || null;
     const existingIsManual = Boolean(existingForSpk?.userOverridden || existingForSpk?.voiceAssignmentSource === 'manual' || existingForSpk?.manualCharacterOverridden);
     const segIsCharManual = Boolean(seg.manualCharacterOverridden);
@@ -225,7 +229,8 @@ export function buildSpeakerRegistry(segments = [], existingRegistry = {}) {
     const hasStep1Verified = Boolean(
       seg.speakerStatus === 'verified' ||
       seg.voiceAssignmentSource === 'multimodal_verified' ||
-      seg.voiceAssignmentSource === 'series_glossary'
+      seg.voiceAssignmentSource === 'series_glossary' ||
+      seg.voiceAssignmentSource === 'pitch_scan'
     );
     const titleGender = (!isCharManual && !hasStep1Verified) ? detectSpeakerGender(rawName, '', '') : 'UNKNOWN';
     const gender = (isCharManual || hasStep1Verified) && knownSpkGender
@@ -395,11 +400,16 @@ export function applySpeakerVoiceToSegments(segments = [], speakerRegistry = {},
 
     // Detect character gender identity independently from voice assignment (never override with Khmer dialogue text!)
     const regKnownGender = (reg?.gender === 'FEMALE' || reg?.gender === 'MALE') ? reg.gender : '';
-    const segKnownGender = (seg.speakerGender === 'FEMALE' || seg.speakerGender === 'MALE') ? seg.speakerGender : '';
+    const segKnownGender = (seg.speakerGender === 'FEMALE' || seg.speakerGender === 'MALE')
+      ? seg.speakerGender
+      : (seg.voiceAssignmentSource === 'pitch_scan' && (seg.voiceGender === 'female' || seg.voiceGender === 'male')
+          ? seg.voiceGender.toUpperCase()
+          : '');
     const hasStep1Verified = Boolean(
       seg.speakerStatus === 'verified' ||
       seg.voiceAssignmentSource === 'multimodal_verified' ||
-      seg.voiceAssignmentSource === 'series_glossary'
+      seg.voiceAssignmentSource === 'series_glossary' ||
+      seg.voiceAssignmentSource === 'pitch_scan'
     );
     const titleGender = (isManual || hasStep1Verified) ? 'UNKNOWN' : detectSpeakerGender(rawName, '', '');
     const resolvedSpeakerGender = (isManual || hasStep1Verified) && segKnownGender
@@ -416,6 +426,7 @@ export function applySpeakerVoiceToSegments(segments = [], speakerRegistry = {},
     // 4. Confirmed series-level character voice assignment (non-generic)
     // 5. Reliable detected character gender (male -> Piseth, female -> Sreymom)
     // 6. Existing valid voice assignment / Default fallback (Piseth)
+    const isPitchScanWithGender = seg.voiceAssignmentSource === 'pitch_scan' && Boolean(segKnownGender);
     let voiceId;
     if (segIsManual && (seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || seg.voice)) {
       voiceId = seg.voiceOverride || seg.voiceId || seg.khmerVoiceId || seg.voice;
@@ -423,7 +434,7 @@ export function applySpeakerVoiceToSegments(segments = [], speakerRegistry = {},
       voiceId = generatedVoice;
     } else if (regIsManual && (reg?.voiceId || reg?.khmerVoiceId || reg?.voice)) {
       voiceId = reg.voiceId || reg.khmerVoiceId || reg.voice;
-    } else if (!isGenericRole && reg?.voiceAssignmentSource === 'series_glossary' && (reg?.voiceId || reg?.khmerVoiceId || reg?.voice)) {
+    } else if (!isGenericRole && !isPitchScanWithGender && reg?.voiceAssignmentSource === 'series_glossary' && (reg?.voiceId || reg?.khmerVoiceId || reg?.voice)) {
       voiceId = reg.voiceId || reg.khmerVoiceId || reg.voice;
     } else if (resolvedSpeakerGender !== 'UNKNOWN') {
       voiceId = getDefaultVoiceForGender(resolvedSpeakerGender);
@@ -463,7 +474,7 @@ export function applySpeakerVoiceToSegments(segments = [], speakerRegistry = {},
           ? 'automatic'
           : (hasReadyGeneratedAudio
               ? ((seg.voiceAssignmentSource && seg.voiceAssignmentSource !== 'manual') ? seg.voiceAssignmentSource : 'automatic')
-              : (!isGenericRole && reg?.voiceAssignmentSource === 'series_glossary'
+              : (!isGenericRole && !isPitchScanWithGender && reg?.voiceAssignmentSource === 'series_glossary'
                   ? 'series_glossary'
                   : (seg.voiceAssignmentSource && seg.voiceAssignmentSource !== 'manual' ? seg.voiceAssignmentSource : 'automatic'))));
 

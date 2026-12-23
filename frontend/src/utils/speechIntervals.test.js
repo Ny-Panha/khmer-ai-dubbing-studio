@@ -132,7 +132,7 @@ test('skipTts: true and keepOriginal: true cues are excluded even when khmerText
   );
 });
 
-test('Smart-aligned padding (0.04 / 0.06 / 0.12) matches selectiveCleanBgmService defaults and Full warning banners exist', () => {
+test('Smart player disables padding and gap merging and Full warning banners exist', () => {
   const segments = [
     { id: 1, sourceStartSec: 5.0, sourceEndSec: 6.0, audioStartSec: 5.0, audioEndSec: 5.4, textZh: '今天天气不错', textKh: 'ថ្ងៃនេះអាកាសធាតុល្អ' },
     { id: 2, sourceStartSec: 6.2, sourceEndSec: 7.0, audioStartSec: 6.2, audioEndSec: 6.8, textZh: '我们出去走走', textKh: 'យើងចេញទៅដើរលេង' },
@@ -178,9 +178,9 @@ test('Smart-aligned padding (0.04 / 0.06 / 0.12) matches selectiveCleanBgmServic
     assert.ok(src.includes('⚠️ Full mode លុបសំឡេងសើច/យំ/SFX ដើមចេញ — ចង់រក្សាសំឡេងសើចដើម សូមប្រើ Smart mode (default)'));
     assert.ok(src.includes('លុបសំឡេងដើមទាំងអស់ រួមទាំងសំឡេងសើច យំ ដកដង្ហើម និង SFX'));
   }
-  assert.ok(playerSyncSrc.includes('padBeforeSeconds: 0.04'));
-  assert.ok(playerSyncSrc.includes('padAfterSeconds: 0.06'));
-  assert.ok(playerSyncSrc.includes('mergeGapSeconds: 0.12'));
+  assert.ok(playerSyncSrc.includes('padBeforeSeconds: 0'));
+  assert.ok(playerSyncSrc.includes('padAfterSeconds: 0'));
+  assert.ok(playerSyncSrc.includes('mergeGapSeconds: 0'));
   assert.ok(playerSyncSrc.includes('protectNonSpeech: true'));
   assert.ok(playerSyncSrc.includes('preferSourceTiming: true'));
 });

@@ -13,7 +13,14 @@ const {
   validateKhmerTranslationQuality,
 } = require('../../../utils/translationQuality');
 const { validateStrictSourceCueMapping } = require('../pipelineTypes');
-const { cleanKhmerDialogueText } = require('./stage6PromptAndConsistency');
+const {
+  cleanKhmerDialogueText,
+  MAX_TTS_FIT_SPEED,
+  computeMaxFitKhmerChars,
+  computeKhmerSlotBudget,
+  hasExplicitSegmentTiming,
+  getSegmentEffectiveDuration,
+} = require('./stage6PromptAndConsistency');
 const {
   detectBookishKhmerIssues,
   formatBookishRepairFeedback,
@@ -43,6 +50,7 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
 
   const semanticReviewCueIds = [];
   const bookishReviewCueIds = [];
+  const overBudgetCueIds = [];
   const missingCueIds = [];
   const invalidTimingCueIds = [];
   const seenCueIds = new Set();
@@ -213,6 +221,21 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
       seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
     }
 
+    // Advisory duration-budget check (honest review flag when valid Khmer still exceeds <=1.25x Edge TTS fit ceiling).
+    if (!keepOriginalCue && !isRecapMode && !isManualText && khmerText &&
+        qualityCheck.valid && !hasChineseLeak && !hasForeignLeak && !isDescriptiveSoundSubstitution &&
+        hasExplicitSegmentTiming(seg)) {
+      const budget = computeKhmerSlotBudget(getSegmentEffectiveDuration(scriptSegments, idx));
+      const maxFitChars = computeMaxFitKhmerChars(budget.durationSec, MAX_TTS_FIT_SPEED, khmerText);
+      if (khmerText.length > maxFitChars) {
+        overBudgetCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
+        seg.reviewNeeded = true;
+        seg.translationWarning = seg.translationWarning || 'OVER_DURATION_BUDGET';
+        const warning = `OVER_DURATION_BUDGET: អត្ថបទខ្មែរ ${khmerText.length} តួអក្សរ វែងជាងដែនកំណត់ ${maxFitChars} តួ (គោលដៅ ${budget.maxKhmerChars} តួ) សម្រាប់រយៈពេល ${budget.durationSec}s`;
+        seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
+      }
+    }
+
     // Validate start/end timing invariant
     const hasValidTiming =
       typeof seg.startSec === 'number' &&
@@ -312,6 +335,8 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
       semanticReviewCount: semanticReviewCueIds.length,
       bookishReviewCueIds,
       bookishReviewCount: bookishReviewCueIds.length,
+      overBudgetCueIds,
+      overBudgetCount: overBudgetCueIds.length,
       mode,
     },
   };

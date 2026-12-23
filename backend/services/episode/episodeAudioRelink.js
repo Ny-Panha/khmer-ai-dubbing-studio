@@ -1,6 +1,6 @@
 const fs = require('fs');
 const path = require('path');
-const { isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
+const { isSegmentSkipTts, getSegmentKhmerText, getSegmentSpokenText } = require('../../models/segmentModel');
 const { getUploadsDir, safeReadJsonSync, firstTruthy, sanitizeProjectName } = require('./episodeLocking');
 const {
   computeSegmentTextSha256Candidates,
@@ -423,7 +423,7 @@ function verifySegmentAudioRefsOnDisk(segments, cleanSeries, episodeId, epAudioD
 
 function relinkSingleSegment(seg, ctx, cleanSeries, episodeId, epAudioDir, allowVoiceMismatchRelink = false) {
   const sid = String(firstTruthy(seg.segmentId, seg.id, ''));
-  const segText = String(firstTruthy(seg.khmer, seg.khmerText, seg.khmerTranslatedText, seg.text, '')).trim();
+  const segText = getSegmentSpokenText(seg);
   const expectedVoice = resolveExpectedVoice(seg);
   const segTextHashes = segText ? computeSegmentTextSha256Candidates(segText) : [];
   const provenanceHit = findProvenanceHit(ctx, sid, segTextHashes, expectedVoice, cleanSeries);
@@ -464,7 +464,7 @@ function flagStaleSegmentAudioByProvenance(segments, epAudioDir, epAudioFileSet)
     if (seg.audioOutdated === true || seg.ttsStatus === 'outdated') continue;
     if (!firstTruthy(seg.audioUrl, seg.audioPath, seg.audioFile)) continue;
 
-    const segText = String(firstTruthy(seg.khmer, seg.khmerText, seg.khmerTranslatedText, seg.text, '')).trim();
+    const segText = getSegmentSpokenText(seg);
     if (!segText) continue;
 
     let provenanceHash = typeof seg.textHash === 'string' && seg.textHash.trim() ? seg.textHash.trim() : null;

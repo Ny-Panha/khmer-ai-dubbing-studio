@@ -276,6 +276,14 @@ function isDiskMasterNarrationStaleForEpisode(ep, narrationPath, segAudioState =
 }
 
 function hydrateMasterNarrationAudio(ep, cleanSeries, seriesDir) {
+  // An older master can still exist on disk after cancellation or review.
+  if ((ep.autoFitVersion || ep.scriptData?.autoFitVersion) === 'decoded_slots_v1' &&
+      !(ep.autoFitted || ep.scriptData?.autoFitted)) {
+    const changed = Boolean(ep.audioGenerated || ep.fullAudioUrl || ep.fullAudioPath || ep.masterAudioSignature || !ep.audioOutdated);
+    Object.assign(ep, { audioGenerated: false, audioOutdated: true, isAudioOutdated: true,
+      fullAudioUrl: null, fullAudioPath: null, masterAudioSignature: null });
+    return changed;
+  }
   let mutated = false;
   const narrationFilename = `${ep.id}_narration_khmer.mp3`;
   const narrationPath = path.join(seriesDir, 'episodes', ep.id, 'audio', narrationFilename);

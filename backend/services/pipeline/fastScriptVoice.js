@@ -1,4 +1,4 @@
-const { VOICE_PROFILES } = require('../../models/speakerRegistry');
+const { VOICE_PROFILES, isNonRecurringSpeakerRole } = require('../../models/speakerRegistry');
 
 function hasManualVoice(cue) {
   return Boolean(cue.userOverridden || cue.manualCharacterOverridden || cue.voiceOverride ||
@@ -161,6 +161,14 @@ function pitchVoice(gender) {
     voiceAssignmentSource: 'pitch_scan', genderSource: 'auto' };
 }
 
+function alignRoleSpeakerId(cue, gender) {
+  const id = cue?.speakerId;
+  if (typeof id !== 'string' || !/^spk_(?:male|female)_/i.test(id)) return {};
+  if (!isNonRecurringSpeakerRole(cue.speaker || cue.speakerName || '', id)) return {};
+  const nextId = id.replace(/^spk_(?:male|female)_/i, `spk_${gender}_`);
+  return nextId !== id ? { speakerId: nextId } : {};
+}
+
 function applyFastVoiceEvidence(cue) {
   if (isVoiceLocked(cue)) return cue;
   const gender = cue.acousticGender;
@@ -171,11 +179,11 @@ function applyFastVoiceEvidence(cue) {
     const suggestion = cue.pitchContext === 'high_continuation' ? 'female' :
       cue.pitchContext === 'raised_lower' ? 'male' : null;
     const tentative = suggestion && !cue.hasMultipleSpeakers && !['male', 'female'].includes(cue.visualGender)
-      ? pitchVoice(suggestion) : {};
+      ? { ...pitchVoice(suggestion), ...alignRoleSpeakerId(cue, suggestion) } : {};
     return { ...cue, ...tentative, medianHz: cue.pitchHz ?? null, speakerReviewNeeded: true,
       unverifiedSpeaker: true, reviewNeeded: true, speakerStatus: 'review_needed' };
   }
-  return { ...cue, ...pitchVoice(gender), medianHz: cue.pitchHz ?? null, genderConfidence: cue.acousticConfidence };
+  return { ...cue, ...pitchVoice(gender), ...alignRoleSpeakerId(cue, gender), medianHz: cue.pitchHz ?? null, genderConfidence: cue.acousticConfidence };
 }
 
 module.exports = { restoreScriptCorrections, applyFastVoiceEvidence, contextualizePitch };

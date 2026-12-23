@@ -528,13 +528,13 @@ test('Script Fast honors explicit Flash Lite and applies final gender and derive
 
 test('Fast OCR continues beyond 65% without an unbound fs reference', () => simulateFastOcr());
 
-test('Script Fast speaker logs preserve reconciliation progress', async () => {
-  const events = await simulateFastOcr(true);
-  assert.ok(events.some(e => e.message.includes('[SpeakerID] fixture')));
+test('Script Fast skips speaker analysis and preserves progress', async () => {
+  const events = await simulateFastOcr();
+  assert.ok(events.every(e => !/SpeakerID|pitch/i.test(e.message)));
   assert.ok(events.every((e, i) => !i || e.percent >= events[i - 1].percent));
 });
 
-async function simulateFastOcr(logSpeaker = false) {
+async function simulateFastOcr() {
   const Module = require('node:module');
   const vm = require('node:vm');
   const pipelinePath = path.resolve(__dirname, '../services/pipeline/dubbingPipeline.js');
@@ -576,10 +576,7 @@ async function simulateFastOcr(logSpeaker = false) {
     }],
     [pipelineRequire.resolve('./pipelineTailRunner'), {
       saveVerifiedChineseSrtCheckpoint: () => 'verified.srt',
-      enrichAndIdentifySpeakers: async ({ cues, onSpeakerLog }) => {
-        if (logSpeaker) onSpeakerLog('fixture');
-        return { cues, speakerIdentificationCalls: 0 };
-      },
+      enrichAndIdentifySpeakers: async () => assert.fail('Unexpected speaker analysis'),
       finalizeOcrOnlySrtPipeline: async () => ({ success: true }),
       finalizeStages6To10AndPersist: async (args) => {
         finalizerArgs = args;

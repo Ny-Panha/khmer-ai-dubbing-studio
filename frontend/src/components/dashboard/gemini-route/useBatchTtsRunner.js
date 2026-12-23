@@ -1,7 +1,6 @@
-import { resetEpisodeStateApi } from '../../../services/api';
 import { fetchInteractiveApi } from '../../../services/api/client';
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
-import { checkEpisodeHasScript, checkEpisodeHasAudioReady } from '../geminiRouteHelpers';
+import { checkEpisodeHasScript, hasVerifiedVoicePlacement } from '../geminiRouteHelpers';
 import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
 import {
   firstTruthy,
@@ -98,7 +97,7 @@ function resolveBatchTtsTargetEpisodes(episodes, episodesOverride, selectedEpIds
   const hasOverride = Array.isArray(episodesOverride) && episodesOverride.length > 0;
   let targetEpisodes = hasOverride ? episodesOverride : episodes.filter((ep) => selectedEpIds.has(ep.id));
   if (targetEpisodes.length === 0) {
-    const unAudio = episodes.filter((ep) => checkEpisodeHasScript(ep) && (!ep.audioGenerated || ep.audioOutdated));
+    const unAudio = episodes.filter((ep) => checkEpisodeHasScript(ep) && !hasVerifiedVoicePlacement(ep));
     targetEpisodes = unAudio.length > 0 ? unAudio : episodes.filter((ep) => checkEpisodeHasScript(ep));
     if (targetEpisodes.length > 0) setSelectedEpIds(new Set(targetEpisodes.map((e) => e.id)));
   }
@@ -116,7 +115,7 @@ export function useBatchTtsRunner({
   refs,
   refreshSeriesIfOriginActive,
 }) {
-  const { activeTtsEpisodeId, ttsLiveStats, completedTtsEpIds } = batchFields;
+  const { activeTtsEpisodeId } = batchFields;
   const {
     setBatchError,
     setBatchSuccess,
@@ -129,16 +128,7 @@ export function useBatchTtsRunner({
     setTtsLiveStats,
     setCompletedTtsEpIds,
   } = batchSetters;
-  const { isGeneratingBatchTtsRef, activeTimersRef } = refs;
-
-  const resetEpisodeVoiceBeforeTts = async (targetSeriesId, episodeId) => {
-    try {
-      await resetEpisodeStateApi({ seriesId: targetSeriesId, episodeId, resetType: 'voice' });
-    } catch (err) {
-      console.warn('[Batch TTS] Force voice reset notice:', err?.message || err);
-    }
-    removeFromIdSet(setCompletedTtsEpIds, episodeId);
-  };
+  const { activeTimersRef } = refs;
 
   const recordEpisodeTtsCompletion = (epId, data, totalExpectedSegs, emptySegsCount) => {
     setCompletedTtsEpIds((prev) => new Set([...prev, epId]));
@@ -171,6 +161,7 @@ export function useBatchTtsRunner({
           seriesId: targetSeriesId,
           episodeId: ep.id,
           segments: segs,
+          fitScriptSlots: true,
           speed: 'normal',
           speakerMap,
           forceRegen: Boolean(force),
@@ -178,7 +169,7 @@ export function useBatchTtsRunner({
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) return false;
+      if (!res.ok || !data.success) throw new Error(data.summaryMessage || data.error || 'Voice generation incomplete');
       recordEpisodeTtsCompletion(ep.id, data, segs.length, emptySegsCount);
       return true;
     } catch (epErr) {
@@ -200,13 +191,13 @@ export function useBatchTtsRunner({
     const serverEp = freshServerEpisodes.find((fe) => String(fe.id) === String(ep.id));
     const effectiveEp = serverEp || ep;
 
-    if (!force && checkEpisodeHasAudioReady(effectiveEp, serverEp ? null : completedTtsEpIds, null)) {
+    if (!force && hasVerifiedVoicePlacement(effectiveEp)) {
       console.log(`[Batch TTS] Episode ${ep.id} already has completed narration on disk. Skipping.`);
       setCompletedTtsEpIds((prev) => new Set([...prev, ep.id]));
       removeFromIdSet(setActiveTtsEpisodeIds, ep.id);
       return false;
     }
-    if (force) await resetEpisodeVoiceBeforeTts(targetSeriesId, ep.id);
+    if (force) removeFromIdSet(setCompletedTtsEpIds, ep.id);
 
     const segs = await resolveEpisodeSegmentsForTts(targetSeriesId, ep, serverEp);
     if (segs.length === 0) {
@@ -263,10 +254,7 @@ export function useBatchTtsRunner({
       ? targetEpisodes
       : targetEpisodes.filter((localEp) => {
           const serverEp = freshServerEpisodes.find((fe) => String(fe.id) === String(localEp.id));
-          const isDone = serverEp
-            ? checkEpisodeHasAudioReady(serverEp, null, isGeneratingBatchTtsRef.current ? ttsLiveStats : null)
-            : checkEpisodeHasAudioReady(localEp, completedTtsEpIds, ttsLiveStats);
-          return !isDone;
+          return !hasVerifiedVoicePlacement(serverEp || localEp);
         });
 
     if (pendingEpisodes.length === 0) {
@@ -292,7 +280,9 @@ export function useBatchTtsRunner({
       setTtsProgressPercent(100);
       setActiveTtsEpisodeId(null);
       setActiveTtsEpisodeIds(new Set());
-      setBatchSuccess(`🎉 បានបង្កើតសំឡេងខ្មែរ AI (TTS) សម្រេចជោគជ័យចំនួន ${newlyCompletedCount} ភាគបន្ថែម!`);
+      if (newlyCompletedCount < pendingEpisodes.length) {
+        setBatchError(`Voice ready ${newlyCompletedCount}/${pendingEpisodes.length} • Review incomplete episodes`);
+      } else setBatchSuccess(`🎉 បានបង្កើតសំឡេងខ្មែរ AI (TTS) សម្រេចជោគជ័យចំនួន ${newlyCompletedCount} ភាគបន្ថែម!`);
       await refreshSeriesIfOriginActive(targetSeriesId);
     } catch (err) {
       console.error('[Batch TTS] Error:', err);

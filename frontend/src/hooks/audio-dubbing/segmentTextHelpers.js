@@ -44,7 +44,8 @@ export function buildTextRegenMergedSegment({
   const effAudioDur = typeof regenerated?.audioDurationSec === 'number'
     ? regenerated.audioDurationSec
     : (targetSeg.audioDurationSec || 2.5);
-  const effAudioEnd = parseFloat((effAudioStart + effAudioDur).toFixed(2));
+  const effAudioEnd = regenerated?.autoFitStatus && Number.isFinite(regenerated.audioEndSec)
+    ? regenerated.audioEndSec : parseFloat((effAudioStart + effAudioDur).toFixed(2));
   const cacheBustedUrl = addCacheBuster(regenerated?.audioUrl);
   const isTextStillCurrent = String(currentItem?.khmer || '').trim() === cleanText;
   const textVariants = buildTextVariantsMap(regenerated, currentItem, {
@@ -69,7 +70,7 @@ export function buildTextRegenMergedSegment({
     audioEndSec: effAudioEnd,
     audioDurationSec: effAudioDur,
     voiceId: targetVoiceId,
-    speed: activeSpeed,
+    speed: regenerated?.autoFitStatus ? regenerated.speed : activeSpeed,
     voiceAudioVariants: textVariants,
     audioOutdated: !isTextStillCurrent,
     textStatus: isTextStillCurrent ? 'voice_updated' : 'text_updated',

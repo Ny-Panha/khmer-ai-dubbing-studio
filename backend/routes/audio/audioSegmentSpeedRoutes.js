@@ -5,7 +5,7 @@ const {
   ensureProjectDirs,
   resolveMediaFile,
 } = require("../../utils/pathUtils");
-const { isSegmentMuted, getSegmentKhmerText } = require("../../models/segmentModel");
+const { isSegmentMuted, getSegmentKhmerText, getSegmentSpokenText } = require("../../models/segmentModel");
 const { promoteNonCollidingClipsToMainTrack } = require("../../utils/autoFitPlacement");
 const { computeTextSha256, verifyAudioFileProvenance } = require("../../services/ttsService");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
@@ -41,7 +41,7 @@ function findSegmentIndexByIdentity(segments, segmentUid, segmentId) {
 
 function resolveSegmentIdentitySnapshot(segment) {
   const audioRef = firstTruthy(segment.audioUrl, segment.audioPath, segment.audioFile) || null;
-  const textHash = computeTextSha256(String(getRawSegmentText(segment)));
+  const textHash = computeTextSha256(getSegmentSpokenText(segment) || String(getRawSegmentText(segment)));
   const voiceId = firstTruthy(segment.voiceId, segment.khmerVoiceId, segment.actualVoiceId) || null;
   return { audioRef, textHash, voiceId };
 }

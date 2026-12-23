@@ -1,3 +1,4 @@
+const { hasSlotLockedVoice } = require("../../services/ffmpeg/autoFitSlotAudio");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -51,7 +52,7 @@ async function resolveSingleSyncableSegment(seg, idx, scope = {}) {
     ...seg,
     audioPath: foundAudioPath,
     audioStartSec: secVal,
-    startSec: secVal,
+    startSec: seg.startSec ?? secVal,
     endSec: typeof seg.endSec === "number" && Number.isFinite(seg.endSec) ? seg.endSec : undefined,
     renderedEnd: typeof seg.renderedEnd === "number" && Number.isFinite(seg.renderedEnd) ? seg.renderedEnd : undefined,
     audioEndSec: typeof seg.audioEndSec === "number" ? seg.audioEndSec : undefined,
@@ -298,6 +299,10 @@ async function handleSyncAudio(req, res) {
         : res.json({ success: true, superseded: true, fullAudioUrl: null, fullAudioPath: null });
     }
 
+    const strictSlots = hasSlotLockedVoice(activeSegments);
+    if (strictSlots && activeSegments.length !== syncSegs.length) {
+      return res.status(409).json({ error: "Auto-Fit review required: missing voice audio", fullAudioUrl: null });
+    }
     if (syncSegs.length === 0) {
       const existingSync = activeSyncJobs.get(fullAudioPath);
       if (existingSync?.promise) {
@@ -327,7 +332,7 @@ async function handleSyncAudio(req, res) {
       cleanSeries, cleanEpisode, relAudioUrl, fullAudioPath, fingerprint,
     });
 
-    if (await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+    if (!strictSlots && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
       if (isSuperseded()) {
         return tracker.isDisconnected()
           ? undefined
@@ -352,11 +357,11 @@ async function handleSyncAudio(req, res) {
           ? undefined
           : res.json({ ...baseResponse, superseded: true, fullAudioUrl: null });
       }
-      if (inFlight.fingerprint === fingerprint && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+      if (!strictSlots && inFlight.fingerprint === fingerprint && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
         await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
         return res.json({ ...baseResponse, coalesced: true });
       }
-      if (await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
+      if (!strictSlots && await isMasterSyncCacheHit(fullAudioPath, metaPath, fingerprint)) {
         await persistSyncedSegmentsToSeriesJson(cleanSeries, cleanEpisode, segments);
         return res.json({ ...baseResponse, cached: true });
       }

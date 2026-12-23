@@ -19,7 +19,7 @@ const {
 const { detectSpeakerGender } = require('../../../models/speakerRegistry');
 const { shouldSkipNonSpeechTts, containsChineseHanzi, KHMER_SEMANTIC_FIDELITY_RULES, isSuspiciouslyShortKhmerTranslation } = require('../../../utils/translationQuality');
 const { isIntroductionCategory, NARRATOR_SPEAKER_LABEL, NARRATOR_SPEAKER_ID } = require('../../../utils/textEventClassifier');
-const { TRANSLATION_CASCADE_MODELS, isFlashLiteModel } = require('../../geminiModelCatalog');
+const { TRANSLATION_CASCADE_MODELS } = require('../../geminiModelCatalog');
 const {
   isPlaceholderTranslationText,
   cleanKhmerDialogueText,
@@ -47,7 +47,7 @@ function findOverflowShortenCandidates(segments = [], {
 
     const currentKhmer = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
     const hasHanzi = containsChineseHanzi(currentKhmer);
-    if (!currentKhmer || (!hasHanzi && currentKhmer.length < 10)) continue;
+    if (!currentKhmer) continue;
 
     const segStart = typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec)
       ? seg.audioStartSec
@@ -64,13 +64,24 @@ function findOverflowShortenCandidates(segments = [], {
       const gapSlot = parseFloat((nextStart - segStart).toFixed(3));
       slotSec = slotSec > 0 ? Math.min(slotSec, gapSlot) : gapSlot;
     }
-    if (!Number.isFinite(slotSec) || slotSec < 0.35) continue;
+    if (!Number.isFinite(slotSec) || slotSec <= 0) continue;
 
     const actualDur = Number(seg.finalAudioDuration || seg.audioDurationSec || seg.audioDuration || 0);
     const computedOverflow = actualDur > slotSec ? parseFloat((actualDur - slotSec).toFixed(3)) : 0;
     const overflowSec = Math.max(Number(seg.overflowSec || 0), computedOverflow);
 
     if (overflowSec > maxOverflowThresholdSec || hasHanzi) {
+      const staticMaxChars = Math.floor(slotSec * 15);
+      const refBaseDur = Number(seg.baseAudioDurationSec || seg.rawAudioDurationSec || actualDur);
+      const measuredMaxChars = (refBaseDur > 0 && currentKhmer.length > 0 && !hasHanzi)
+        ? Math.floor(currentKhmer.length * ((slotSec * 1.15) / refBaseDur))
+        : staticMaxChars;
+      const minRetainedChars = hasHanzi ? 6 : Math.ceil(currentKhmer.length * MIN_SHORTENED_TEXT_RETENTION);
+      const targetMaxChars = Math.max(
+        6,
+        minRetainedChars,
+        Math.min(70, staticMaxChars, measuredMaxChars)
+      );
       candidates.push({
         idx,
         seg,
@@ -79,7 +90,7 @@ function findOverflowShortenCandidates(segments = [], {
         slotSec: parseFloat(slotSec.toFixed(2)),
         actualDur: parseFloat(actualDur.toFixed(2)),
         overflowSec: parseFloat(overflowSec.toFixed(3)),
-        maxKhmerChars: Math.max(6, Math.min(70, Math.floor(slotSec * 15))),
+        maxKhmerChars: targetMaxChars,
       });
     }
   }
@@ -127,6 +138,8 @@ async function autoShortenOverflowingSegments({
     segmentId: c.seg.segmentId || c.seg.id || (c.idx + 1),
     chinese: String(c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText || '').trim(),
     currentKhmer: c.currentKhmer,
+    previousKhmer: segments[c.idx - 1]?.khmer,
+    nextKhmer: segments[c.idx + 1]?.khmer,
     currentAudioSec: c.actualDur,
     targetSlotSec: c.slotSec,
     maxKhmerChars: c.maxKhmerChars,
@@ -140,6 +153,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
 - ហាមមានតួអក្សរចិន (汉字) ឬតួអក្សរថៃ នៅក្នុង "khmerText" ដាច់ខាត (100% Khmer Script Only)!
 - ZERO BOOKISH KHMER: ហាមប្រើភាសាសៀវភៅ (គឺ...តើ, តើអ្នក, ហេតុអ្វីបានជា, យ៉ាងណាក៏ដោយ, ប្រសិនបើ, ត្រូវបាន, ភាព+..., ...ឡើយ), ហាម trailing ឬ?, ហាម ellipsis (.../…), ហាម ។ កណ្តាលឃ្លា។ ប្រើសំណួរនិយាយតែមួយគត់ (ទេ?, អត់?, មែនអត់?, មែនទេ?, ហ្អេ?)។
 - កុំបង្ខំកាត់បន្ថយប្រវែង។ ប្រសិនបើការកាត់បន្ថយបាត់ន័យ សូមរក្សា currentKhmer ដដែល។
+- Prefer fewer spoken syllables and pauses. Khmer character count is an estimate. Keep speaker, pronouns, negation, names, numbers and each distinct question or action. Context is only for interpretation. Never move dialogue into another cue.
 - រក្សា index និង segmentId ដូច Input ទាំងអស់។
 - EXPRESSIVE SOUNDS PROTECTION: Preserve meaningful spoken interjections, hesitation and emotion. Omit non-speech cough, sneeze, breath or pure laughter imitations from mixed spoken dialogue; never synthesize standalone non-speech cues.
 
@@ -157,12 +171,23 @@ Return JSON ONLY matching this schema:
   ]
 }`;
 
-  const modelsToTry = Array.from(
-    new Set([modelName, ...(TRANSLATION_CASCADE_MODELS || [])].filter((m) => m && !isFlashLiteModel(m)))
-  ).slice(0, 2);
+  const failedModels = ttsOptions?.failedModels instanceof Set ? ttsOptions.failedModels : new Set();
+  const shortenPriorityModels = [
+    'gemini-3.1-flash-lite',
+    'gemini-3.5-flash-lite',
+    'gemini-flash-lite-latest',
+    ...(TRANSLATION_CASCADE_MODELS || []),
+  ];
+  const uniqueModels = Array.from(new Set([modelName, ...shortenPriorityModels].filter(Boolean)));
+  const orderedModels = [
+    ...uniqueModels.filter((m) => !failedModels.has(m)),
+    ...uniqueModels.filter((m) => failedModels.has(m)),
+  ];
+  const modelsToTry = orderedModels.slice(0, 4);
 
-  const perModelTimeoutMs = Math.max(3000, Number(ttsOptions?.autoShortenTimeoutMs) || 20000);
+  const perModelTimeoutMs = Math.max(3000, Number(ttsOptions?.autoShortenTimeoutMs) || 10000);
   let parsedItems = [];
+  let modelUsed = null;
   for (const candidateModel of modelsToTry) {
     if (signal?.aborted) break;
     let timeoutTimer = null;
@@ -181,8 +206,16 @@ Return JSON ONLY matching this schema:
       const resp = await Promise.race([genPromise, timeoutPromise]);
       const parsed = parseJsonResponseText(resp);
       parsedItems = extractSegmentsFromParsedResponse(parsed);
-      if (parsedItems.length > 0) break;
+      if (parsedItems.length > 0) {
+        modelUsed = candidateModel;
+        console.log(`[Stage 9 Auto-Shorten] Model '${candidateModel}' returned ${parsedItems.length} item(s)`);
+        break;
+      }
     } catch (err) {
+      failedModels.add(candidateModel);
+      if (typeof ttsOptions?.onModelFailed === 'function') {
+        try { ttsOptions.onModelFailed(candidateModel, err); } catch (_) {}
+      }
       console.warn(`[Stage 9 Auto-Shorten] Model '${candidateModel}' failed: ${err?.message || err}`);
     } finally {
       if (timeoutTimer) clearTimeout(timeoutTimer);
@@ -190,7 +223,7 @@ Return JSON ONLY matching this schema:
   }
 
   if (parsedItems.length === 0) {
-    return { segments, shortenedCount: 0, shortenedIds: [] };
+    return { segments, shortenedCount: 0, shortenedIds: [], modelUsed: null };
   }
 
   const byKey = new Map();
@@ -200,10 +233,14 @@ Return JSON ONLY matching this schema:
     const cleaned = cleanKhmerDialogueText(rawKh);
     if (!cleaned || isPlaceholderTranslationText(cleaned)) continue;
     if (item.segmentId !== undefined && item.segmentId !== null) byKey.set(`sid:${item.segmentId}`, cleaned);
-    if (item.index !== undefined && item.index !== null) byKey.set(`idx:${item.index}`, cleaned);
+    else if (item.index !== undefined && item.index !== null) byKey.set(`idx:${item.index}`, cleaned);
   }
 
   const synthFn = generateSingleFn || generateSingleSegmentSpeech;
+  // A provider may return a shared cached variant even for a speculative request.
+  // Only clean up new, unshared scratch files produced by the standalone shortening pass.
+  const existingFiles = !ttsOptions.attemptedRewrites && audioDir && fs.existsSync(audioDir)
+    ? new Set(await fs.promises.readdir(audioDir)) : null;
   const updated = [...segments];
   const shortenedIds = [];
   let shortenedCount = 0;
@@ -211,15 +248,24 @@ Return JSON ONLY matching this schema:
   for (const c of candidates) {
     if (signal?.aborted) break;
     const segId = c.seg.segmentId || c.seg.id || (c.idx + 1);
-    const rewritten = byKey.get(`idx:${c.idx + 1}`) || byKey.get(`sid:${segId}`);
+    const rewritten = byKey.get(`sid:${segId}`) || byKey.get(`idx:${c.idx + 1}`);
     const sourceChinese = c.seg.originalChineseText || c.seg.chineseText || c.seg.originalText;
     if (!rewritten || isPlaceholderTranslationText(rewritten, sourceChinese) || isSuspiciouslyShortKhmerTranslation(sourceChinese, rewritten)) continue;
-    if (!c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
+    const pronouns = ['ខ្ញុំ', 'យើង', 'អញ', 'គាត់', 'គេ', 'អ្នក', 'នាង', 'វា', 'ឯង'];
+    if (pronouns.some(word => c.currentKhmer.includes(word) && !rewritten.includes(word))) continue;
+    if ((c.currentKhmer.match(/[?？]/g) || []).length > 1 &&
+        (rewritten.match(/[?？]/g) || []).length < 2) continue;
+    if (rewritten === c.currentKhmer) continue;
+    if (!ttsOptions.compareBaseDur && !c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
+    const attemptKey = JSON.stringify([segId, rewritten]);
+    if (ttsOptions.attemptedRewrites?.has(attemptKey)) continue;
     if (!c.hasHanzi && rewritten.length < Math.ceil(c.currentKhmer.length * MIN_SHORTENED_TEXT_RETENTION)) continue;
 
-    const priorAudioPath = updated[c.idx]?.audioPath || null;
     const draftSeg = {
       ...updated[c.idx],
+      speed: 1,
+      rate: "+0%",
+      textKh: rewritten,
       khmer: rewritten,
       khmerText: rewritten,
       khmerTranslatedText: rewritten,
@@ -233,13 +279,26 @@ Return JSON ONLY matching this schema:
     };
 
     try {
-      const voiceId = draftSeg.voiceId || draftSeg.khmerVoiceId || draftSeg.voice || 'km-KH-PisethNeural';
+      const fallbackGender = String(draftSeg.voiceGender || draftSeg.gender || draftSeg.speakerGender || '').trim().toLowerCase();
+      const genderDefaultVoice = (fallbackGender === 'female' || fallbackGender === 'f' || fallbackGender === 'girl')
+        ? 'km-KH-SreymomNeural'
+        : 'km-KH-PisethNeural';
+      const voiceId = draftSeg.voiceOverride || draftSeg.voiceId || draftSeg.khmerVoiceId || draftSeg.voice || genderDefaultVoice;
+      const optAutoStretch = ttsOptions.autoStretch !== undefined ? Boolean(ttsOptions.autoStretch) : true;
+      const optMaxSpeed = Number.isFinite(Number(ttsOptions.maxSpeed)) && Number(ttsOptions.maxSpeed) > 0
+        ? Math.min(1.20, Math.max(1.0, Number(ttsOptions.maxSpeed)))
+        : 1.18;
+      ttsOptions.attemptedRewrites?.add(attemptKey);
+      ttsOptions.onRewriteAttempt?.(c.idx);
       const reTts = await synthFn(draftSeg, audioDir, {
         ...ttsOptions,
         voiceId,
+        honorResolvedVoice: true,
+        speed: 1,
+        rate: "+0%",
         targetDurationSec: c.slotSec,
-        autoStretch: true,
-        maxSpeed: 1.18,
+        autoStretch: optAutoStretch,
+        maxSpeed: optMaxSpeed,
         forceRegen: true,
         userCustomSpeed: false,
         preservePriorAudioOnDisk: true,
@@ -248,12 +307,31 @@ Return JSON ONLY matching this schema:
       });
 
       const newDur = Number(reTts?.finalAudioDuration || reTts?.audioDurationSec || reTts?.audioDuration || 0);
-      const isAccepted = Boolean(reTts && reTts.audioPath && fs.existsSync(reTts.audioPath) && (c.hasHanzi || (newDur > 0 && newDur < c.actualDur)));
+      const prevCompareDur = ttsOptions.compareBaseDur === true
+        ? Number(c.seg.baseAudioDurationSec || c.seg.rawAudioDurationSec || c.actualDur)
+        : c.actualDur;
+      const voiceMatchesRequested = Boolean(
+        !reTts?.voiceMismatch &&
+        (!reTts?.actualVoiceId || reTts.actualVoiceId === voiceId)
+      );
+      const isAccepted = Boolean(
+        reTts &&
+        voiceMatchesRequested &&
+        reTts.audioPath &&
+        fs.existsSync(reTts.audioPath) &&
+        (ttsOptions.attemptedRewrites || c.hasHanzi || (newDur > 0 && newDur < prevCompareDur))
+      );
       if (isAccepted) {
         const newSig = computeSegmentAudioSignature(rewritten, voiceId, draftSeg.speed ?? draftSeg.rate, draftSeg.pitch);
+        const origSeg = updated[c.idx];
+        const preservedIdentity = {};
+        for (const field of ['voiceId', 'khmerVoiceId', 'voice', 'voiceOverride', 'speaker', 'speakerName', 'speakerId', 'characterId', 'voiceGender', 'gender', 'speakerGender', 'voiceAssignmentSource', 'genderSource', 'manualCharacterOverridden']) {
+          if (origSeg[field] !== undefined) preservedIdentity[field] = origSeg[field];
+        }
         updated[c.idx] = {
           ...draftSeg,
           ...reTts,
+          ...preservedIdentity,
           khmer: rewritten,
           khmerText: rewritten,
           khmerTranslatedText: rewritten,
@@ -265,12 +343,10 @@ Return JSON ONLY matching this schema:
         };
         shortenedCount++;
         shortenedIds.push(segId);
-      } else if (reTts?.audioPath && path.resolve(reTts.audioPath) !== (priorAudioPath ? path.resolve(priorAudioPath) : '')) {
-        try { if (fs.existsSync(reTts.audioPath)) fs.unlinkSync(reTts.audioPath); } catch (_) {}
-        try {
-          const rejSidecar = reTts.audioPath.replace(/\.[^.]+$/, '.json');
-          if (fs.existsSync(rejSidecar)) fs.unlinkSync(rejSidecar);
-        } catch (_) {}
+      } else if (existingFiles && reTts?.audioPath && path.dirname(path.resolve(reTts.audioPath)) === path.resolve(audioDir) &&
+          !existingFiles.has(path.basename(reTts.audioPath)) && !fs.existsSync(reTts.audioPath.replace(/\.[^.]+$/, '.json')) &&
+          !updated.some(s => s?.audioPath === reTts.audioPath || s?.rawAudioPath === reTts.audioPath)) {
+        await fs.promises.unlink(reTts.audioPath).catch(() => {});
       }
     } catch (reTtsErr) {
       console.warn(`[Stage 9 Auto-Shorten] Re-TTS failed for segment #${segId}: ${reTtsErr?.message || reTtsErr}`);
@@ -285,6 +361,7 @@ Return JSON ONLY matching this schema:
     segments: updated,
     shortenedCount,
     shortenedIds,
+    modelUsed,
   };
 }
 
@@ -381,6 +458,7 @@ async function generateSegmentTTS({
   aiClient = null,
   modelName = null,
   autoShortenOverflow = true,
+  fitScriptSlots = false,
   generateSingleFn = null,
   durationValidatorFn = null,
   cacheDirOverride = null,
@@ -757,6 +835,7 @@ async function generateSegmentTTS({
           audioDir,
           {
             voiceId: chosenVoiceId,
+            ...(fitScriptSlots ? { autoStretch: false, honorResolvedVoice: true, preservePriorAudioOnDisk: true } : {}),
             targetDurationSec: effectiveTargetDuration,
             maxSpeed: 1.18,
             speed: seg.speed,
@@ -829,6 +908,7 @@ async function generateSegmentTTS({
             segmentIndex: idx,
             text: khmerText,
             voiceId: chosenVoiceId,
+            ...(fitScriptSlots ? { autoStretch: false, honorResolvedVoice: true, preservePriorAudioOnDisk: true } : {}),
             targetDurationSec: effectiveTargetDuration,
             audioPath: result.audioPath,
             fileSize: synthCheck.size,
@@ -887,7 +967,19 @@ async function generateSegmentTTS({
   let finalSegments = results;
   let autoShortenedCount = 0;
   let autoShortenedIds = [];
-  if (autoShortenOverflow !== false && aiClient?.models?.generateContent && !signal?.aborted) {
+  let reviewCues = [];
+  if (fitScriptSlots) {
+    const { fitEpisodeVoiceSlots } = require('../../../routes/audio/fitEpisodeVoiceSlots');
+    const { placementRes, shortenedCount } = await fitEpisodeVoiceSlots(results, {
+      seriesId, episodeId, signal: signal || new AbortController().signal, aiClient,
+      allowShorten: autoShortenOverflow !== false && Boolean(aiClient?.models?.generateContent),
+    });
+    finalSegments = placementRes.segments;
+    for (const seg of finalSegments) delete seg._wasAutoFitted;
+    reviewCues = placementRes.reviewCues;
+    autoShortenedCount = shortenedCount;
+    autoShortenedIds = finalSegments.filter(s => s.autoFitSpokenText).map(s => s.segmentId ?? s.id);
+  } else if (autoShortenOverflow !== false && aiClient?.models?.generateContent && !signal?.aborted) {
     try {
       const shortenRes = await autoShortenOverflowingSegments({
         segments: results,
@@ -907,13 +999,14 @@ async function generateSegmentTTS({
   const failedSegmentIds = finalSegments
     .filter((s) => s && (s.ttsStatus === 'error' || s.ttsStatus === 'failed' || s.ttsStatus === 'voice_mismatch'))
     .map((s) => s.sourceCueId || s.segmentId || s.id);
-  const ttsComplete = failedCount === 0 && failedSegmentIds.length === 0;
+  const ttsComplete = failedCount === 0 && failedSegmentIds.length === 0 && !reviewCues.length;
 
   return {
     segmentsWithAudio: finalSegments,
     ttsReport: {
       status: ttsComplete ? 'completed' : 'review_needed',
       isComplete: ttsComplete,
+      ...(fitScriptSlots ? { placementChecked: true, reviewCues } : {}),
       totalSegments: segments.length,
       generatedCount,
       reusedCount,

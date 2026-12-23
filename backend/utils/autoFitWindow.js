@@ -1,7 +1,7 @@
 const MAX_NATURAL_SPEED = 1.50;
 const SOFT_NATURAL_SPEED = 1.25;
 const AUTOFIT_MAX_SPEED = 1.25;
-const SLOT_FIT_TOLERANCE_SEC = 0.02;
+const SLOT_FIT_TOLERANCE_SEC = 0;
 const DEFAULT_BREATHING_GAP_SEC = 0.12;
 const MIN_MICRO_SLOT_GAP_SEC = 0.04;
 const DEFAULT_MAX_LEFT_VOID_SHIFT_SEC = 0.85;
@@ -271,10 +271,10 @@ function computeContextAwareFitWindow({
  */
 function computeSlotLockedFit({ slotStart, slotEnd, baseDur, maxSpeed = AUTOFIT_MAX_SPEED }) {
   const start = Math.max(0, Number(slotStart) || 0);
-  const slotDur = Math.max(0.2, r3(slotEnd - start));
+  const slotDur = Math.max(1 / 48000, slotEnd - start);
   const cap = Math.min(AUTOFIT_MAX_SPEED, Math.max(1.0, Number(maxSpeed) || AUTOFIT_MAX_SPEED));
   const base = Math.max(0.05, Number(baseDur) || slotDur);
-  const needed = base <= slotDur + 1e-6 ? 1.0 : roundTo2Decimals(base / slotDur);
+  const needed = base / slotDur;
   const speed = Math.min(cap, Math.max(1.0, needed));
   const finalAudioDuration = r3(base / speed);
   const overflowSec = Math.max(0, r3(finalAudioDuration - slotDur));

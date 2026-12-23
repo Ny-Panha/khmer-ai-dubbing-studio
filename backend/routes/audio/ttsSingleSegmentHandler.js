@@ -135,7 +135,12 @@ async function persistSingleSegmentResult(params) {
           targetEp.scriptData.updatedAt = nextUpdatedAt;
           targetEp.lastModified = Math.max(nextUpdatedAt, Number(targetEp.lastModified || 0) + 1);
           invalidateStaleMasterNarration(targetEp, dirCtx);
-          targetEp.audioGenerated = true;
+          const blocked = targetEp.scriptData.segments.some(s => s.slotPlacementBlocked && !s.muted && !s.isMuted);
+          if (blocked) {
+            targetEp.autoFitted = targetEp.scriptData.autoFitted = false;
+            targetEp.audioOutdated = targetEp.isAudioOutdated = true;
+          }
+          targetEp.audioGenerated = !blocked;
           targetEp.hasAudio = true;
           persistedUpdatedAt = nextUpdatedAt;
           return true;
@@ -299,6 +304,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
   console.log(`[TTS] Regenerating single segment #${segment.id} [${delivery.deliveryType}] with voice ${targetVoice}, rate=${resolvedRate} (requestedSpeed=${requestedSpeedRaw ?? "default"}, userCustomSpeed=${hasExplicitUserSpeed}, interactive=${isInteractiveSingle})${cleanEpisode ? ` [Episode: ${cleanEpisode}]` : ""}...`);
   const generateClip = (signal) => generateSingleFn(segmentPayload, audioDir, {
     ...synthOpts,
+    ...(isEpisode ? { preservePriorAudioOnDisk: true } : {}),
     batch: req.body.batch === true,
     signal,
   });
@@ -329,7 +335,19 @@ async function handleSingleSegmentTts(req, res, ctx) {
     autoStretch, ...delivery, singleSig,
   });
 
-  const publicSegment = sanitizePublicSegment(updatedSegment, { forceRegen });
+  let publicSegment = sanitizePublicSegment(updatedSegment, { forceRegen });
+  if (isEpisode && segment.startSec != null && segment.endSec != null) {
+    const { fitEpisodeVoiceSlots } = require("./fitEpisodeVoiceSlots");
+    const fresh = { ...publicSegment, startSec: segment.startSec, endSec: segment.endSec,
+      autoFitSpokenText: null, autoShortenedFrom: null, autoFitReTtsAttempts: 0 };
+    const { placementRes } = await fitEpisodeVoiceSlots([fresh], {
+      seriesId: cleanSeries, episodeId: cleanEpisode, signal: requestAbortController.signal,
+      allowShorten: !req.body.disableAiAutoShorten && !req.body.isZeroGemini && req.body.autoShortenOverflow !== false && req.body.enableAiAutoShorten !== false,
+    });
+    publicSegment = placementRes.segments[0];
+    delete publicSegment._wasAutoFitted;
+    throwIfRequestAborted(requestAbortController);
+  }
   const persistStartMs = Date.now();
   const persistedUpdatedAt = await persistSingleSegmentResult({
     dirCtx,
@@ -342,7 +360,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
 
   // Decouple full-episode FFmpeg master narration re-sync from HTTP response:
   // coalesces rapid edits per (seriesId, episodeId) in a debounced background job.
-  const masterSyncScheduled = scheduleBackgroundMasterResync({
+  const masterSyncScheduled = !publicSegment.slotPlacementBlocked && scheduleBackgroundMasterResync({
     dirCtx,
     allSegments: req.body.allSegments,
     updatedSegment: publicSegment,
@@ -356,6 +374,7 @@ async function handleSingleSegmentTts(req, res, ctx) {
     seriesId: cleanSeries,
     episodeId: cleanEpisode,
     segment: publicSegment,
+    reviewNeeded: Boolean(publicSegment.slotPlacementBlocked),
     updatedAt: persistedUpdatedAt || Date.now(),
     fullAudioUrl: null,
     masterSyncScheduled,

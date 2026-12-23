@@ -140,7 +140,7 @@ test("2. mixSelectiveInt16Buffers keeps 100% original outside intervals, 100% no
     }
   }
 
-  // Spoken dialogue interval [1.0s, 1.8s], 0ms padding, 40ms crossfade -> fade-in [0.98s..1.02s], fade-out [1.78s..1.82s]
+  // Spoken dialogue interval [1.0s, 1.8s], 0ms padding, 40ms crossfade -> fade-in [1.00s..1.04s], fade-out [1.76s..1.80s]
   const merged = mergeAndPadSelectiveIntervals([{ start: 1.0, end: 1.8 }], {
     padBeforeMs: 0,
     padAfterMs: 0,
@@ -161,14 +161,14 @@ test("2. mixSelectiveInt16Buffers keeps 100% original outside intervals, 100% no
   assert.equal(sampleAt(0.5), 20000);
   assert.equal(sampleAt(2.5), 20000);
 
-  // Midpoint of 40ms fade-in (1.00s) -> ~50% blend (11000)
-  assert.ok(Math.abs(sampleAt(1.0) - 11000) <= 50, `Expected ~11000 at fade-in midpoint, got ${sampleAt(1.0)}`);
+  // Midpoint of 40ms fade-in (1.02s) -> ~50% blend (11000)
+  assert.ok(Math.abs(sampleAt(1.02) - 11000) <= 50, `Expected ~11000 at fade-in midpoint, got ${sampleAt(1.02)}`);
 
   // Inside spoken Chinese dialogue (1.40s) -> 100% Demucs no_vocals (2000)
   assert.equal(sampleAt(1.4), 2000);
 
-  // Midpoint of 40ms fade-out (1.80s) -> ~50% blend (11000)
-  assert.ok(Math.abs(sampleAt(1.8) - 11000) <= 50, `Expected ~11000 at fade-out midpoint, got ${sampleAt(1.8)}`);
+  // Midpoint of 40ms fade-out (1.78s) -> ~50% blend (11000)
+  assert.ok(Math.abs(sampleAt(1.78) - 11000) <= 50, `Expected ~11000 at fade-out midpoint, got ${sampleAt(1.78)}`);
 });
 
 test("3. synthesizeSelectiveCleanBgm creates selective_clean_bgm.wav cleanly via FFmpeg pipes, caches by interval hash, and falls back when empty", async () => {
@@ -188,8 +188,6 @@ test("3. synthesizeSelectiveCleanBgm creates selective_clean_bgm.wav cleanly via
       outputPath: outWav,
       speechIntervals: [{ start: 1.0, end: 1.8 }],
       crossfadeMs: 40,
-      padBeforeMs: 40,
-      padAfterMs: 60,
     });
 
     assert.equal(res1.mode, "smart");
@@ -601,7 +599,7 @@ test("10. Mixed-cue partial laugh protection splits leading/trailing laughs with
   assert.ok(seg1Diag && seg1Diag.start > 10.3 && seg1Diag.end === 13.0);
   // Trailing laugh cue #2 must leave zero phantom ducking sliver after its protected tail
   const duckFromMixed = buildDynamicDuckingFilter([inputSegs[1]], 0.15, 1.0, [], { cleanBgmMode: "smart" });
-  const tailMatches = duckFromMixed.match(/between\(t,[^)]+\)/g) || [];
+  const tailMatches = duckFromMixed.match(/gte\(t,/g) || [];
   assert.equal(tailMatches.length, 1, `Expected single dialogue duck window without trailing phantom sliver, got ${duckFromMixed}`);
 });
 
@@ -634,9 +632,9 @@ test("11. Preview/Proxy/Export parity: ducking, stale subtitleIntervals bypass, 
   assert.deepEqual(beSmartIntervals, feSmartIntervals, "BE and FE Smart speaking intervals must match identically");
 
   const duckExpr = buildDynamicDuckingFilter(mixedSegs, 0.15, 1.0, [], { cleanBgmMode: "smart" });
-  // 25ms protected PCM frame guard (> 23.22ms 1024-sample frame at 44.1kHz) + 1ms precision
-  assert.ok(duckExpr.includes("between(t,39.960,43.575)"), `Unexpected duck start/end in ${duckExpr}`);
-  assert.ok(duckExpr.includes("between(t,45.025,48.060)"), `Unexpected duck resume in ${duckExpr}`);
+  // Exact source boundaries, including the protected gap
+  assert.ok(duckExpr.includes("gte(t,40)*lt(t,43.6)"), `Unexpected duck start/end in ${duckExpr}`);
+  assert.ok(duckExpr.includes("gte(t,45)*lt(t,48)"), `Unexpected duck resume in ${duckExpr}`);
   // Millisecond protected boundary (e.g. mixed-cue vocalSpan ending at 45.533) must NOT round down to 45.53
   const msDuckExpr = buildDynamicDuckingFilter(
     [{ id: 15, startSeconds: 45.0, endSeconds: 48.2, textZh: "嘿嘿果然失忆的傻子最诚实", textKh: "មនុស្សភ្លេចភ្លាំងស្មោះត្រង់មែន" }],
@@ -645,7 +643,7 @@ test("11. Preview/Proxy/Export parity: ducking, stale subtitleIntervals bypass, 
     [],
     { cleanBgmMode: "smart", protectedIntervals: [{ start: 45.0, end: 45.533 }] }
   );
-  assert.ok(msDuckExpr.includes("between(t,45.558,48.260)"), `Expected 1ms-exact guarded window 45.558..48.260, got ${msDuckExpr}`);
+  assert.ok(msDuckExpr.includes("gte(t,45.533)*lt(t,48.2)"), `Expected 1ms-exact guarded window 45.533..48.2, got ${msDuckExpr}`);
 
   // Route helper ignores stale subtitleIntervals when scriptData.segments exists
   const testSeriesId = `selective_stale_test_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -682,4 +680,25 @@ test("11. Preview/Proxy/Export parity: ducking, stale subtitleIntervals bypass, 
   assert.ok(batchSrc.includes("path.basename(String(epPlan.separatedBgAudioPath || '')).toLowerCase() === 'selective_clean_bgm.wav'"));
   assert.ok(videoSrc.includes('path.basename(String(resolvedEpBgmPath || "")).toLowerCase() === "selective_clean_bgm.wav"'));
   assert.ok(sepRoutesSrc.includes("smartNeedsSynthesis") && sepRoutesSrc.includes("mixedCueCount"));
+});
+
+test("Smart preserves the 40ms EP6 gap even when narration ends early", async () => {
+  const { buildSpeakingIntervals, findIntervalAtTime } = await import("../../frontend/src/utils/speechIntervals.js");
+  const segments = [
+    { startSeconds: 0.14, endSeconds: 2.19, finalAudioDuration: 1.469, textZh: "你好" },
+    { startSeconds: 2.23, endSeconds: 3.91, textZh: "再见" },
+  ];
+  const preview = buildSpeakingIntervals(segments, {
+    padBeforeSeconds: 0, padAfterSeconds: 0, mergeGapSeconds: 0,
+    preferSourceTiming: true, protectNonSpeech: true,
+  });
+  const ranges = mergeAndPadSelectiveIntervals(extractSelectiveDialogueIntervals(segments));
+  assert.deepEqual(ranges, preview);
+  assert.equal(findIntervalAtTime(preview, 2.19), false);
+  assert.equal(findIntervalAtTime(preview, 2.23), true);
+  const frames = compileSelectiveFrameRanges(ranges, { sampleRate: 44100, crossfadeMs: 40 });
+  assert.equal(frames[0].fadeOutEnd, 96579);
+  assert.equal(frames[1].fadeInStart, 98343);
+  const filter = buildDynamicDuckingFilter(segments, 0.15, 1, [], { cleanBgmMode: "smart" });
+  assert.ok(filter.includes("gte(t,0.14)*lt(t,2.19)+gte(t,2.23)*lt(t,3.91)"));
 });

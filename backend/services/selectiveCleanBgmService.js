@@ -29,12 +29,12 @@ const {
 const SELECTIVE_CLEAN_BGM_FILENAME = "selective_clean_bgm.wav";
 const SELECTIVE_CLEAN_BGM_META_FILENAME = "selective_clean_bgm.meta.json";
 const FULL_NO_VOCALS_FILENAME = "no_vocals_full.wav";
-const SELECTIVE_CLEAN_BGM_VERSION = "v2_selective_40ms_protected";
+const SELECTIVE_CLEAN_BGM_VERSION = "v3_inward_fades";
 
 const DEFAULT_SELECTIVE_OPTIONS = Object.freeze({
-  padBeforeMs: 40,
-  padAfterMs: 60,
-  mergeGapMs: 120,
+  padBeforeMs: 0,
+  padAfterMs: 0,
+  mergeGapMs: 0,
   crossfadeMs: 40,
 });
 
@@ -380,7 +380,7 @@ function mergeAndPadSelectiveIntervals(intervals = [], optionsOrDuration = {}, m
   const padAfterSec = Math.max(0, Number(options.padAfterMs ?? DEFAULT_SELECTIVE_OPTIONS.padAfterMs)) / 1000;
   const mergeGapSec = Math.max(0, Number(options.mergeGapMs ?? DEFAULT_SELECTIVE_OPTIONS.mergeGapMs)) / 1000;
   const crossfadeMs = Math.max(0, Number(options.crossfadeMs ?? DEFAULT_SELECTIVE_OPTIONS.crossfadeMs));
-  const halfFadeSec = crossfadeMs / 2000;
+  const halfFadeSec = (padBeforeSec || padAfterSec) ? crossfadeMs / 2000 : 0;
   const maxDur = Number.isFinite(Number(options.durationSec)) && Number(options.durationSec) > 0
     ? Number(options.durationSec)
     : Infinity;
@@ -411,7 +411,7 @@ function mergeAndPadSelectiveIntervals(intervals = [], optionsOrDuration = {}, m
     for (let i = 1; i < padded.length; i += 1) {
       const prev = merged[merged.length - 1];
       const cur = padded[i];
-      if (cur.start - prev.end < mergeGapSec) {
+      if (cur.start - prev.end <= mergeGapSec) {
         prev.end = Math.max(prev.end, cur.end);
       } else {
         merged.push({ start: cur.start, end: cur.end });
@@ -468,7 +468,7 @@ function mergeAndPadSelectiveIntervals(intervals = [], optionsOrDuration = {}, m
     const blockedByProtected = bridgeEnd > bridgeStart
       ? hasProtectedInSpan(bridgeStart, bridgeEnd)
       : false;
-    if (gap < mergeGapSec && !blockedByProtected) {
+    if (gap <= mergeGapSec && !blockedByProtected) {
       prev.end = Math.max(prev.end, cur.end);
     } else {
       merged.push({ start: cur.start, end: cur.end });
@@ -518,7 +518,7 @@ function compileSelectiveFrameRanges(
 ) {
   const sr = Math.max(8000, Number(sampleRate) || 44100);
   const fadeFrames = Math.max(1, Math.round((sr * Math.max(0, Number(crossfadeMs) || 0)) / 1000));
-  const halfFade = Math.floor(fadeFrames / 2);
+
   const protectedFrameBlocks = normalizeProtectedIntervals(protectedIntervals || []).map((p) => ({
     startFrame: Math.max(0, Math.floor(p.start * sr)),
     endFrame: Math.max(0, Math.ceil(p.end * sr)),
@@ -529,10 +529,10 @@ function compileSelectiveFrameRanges(
     const startFrame = Math.max(0, Math.round(iv.start * sr));
     const endFrame = Math.max(startFrame + 1, Math.round(iv.end * sr));
 
-    let fadeInStart = startFrame > 0 ? Math.max(0, startFrame - halfFade) : 0;
-    let fadeInEnd = startFrame > 0 ? Math.min(endFrame, fadeInStart + fadeFrames) : 0;
-    let fadeOutStart = Math.max(fadeInEnd, endFrame - halfFade);
-    let fadeOutEnd = endFrame + (fadeFrames - halfFade);
+    let fadeInStart = startFrame;
+    let fadeInEnd = Math.min(startFrame + fadeFrames, Math.floor((startFrame + endFrame) / 2));
+    let fadeOutStart = Math.max(fadeInEnd, endFrame - fadeFrames);
+    let fadeOutEnd = endFrame;
 
     if (protectedFrameBlocks.length > 0) {
       let skipRange = false;

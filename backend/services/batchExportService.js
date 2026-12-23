@@ -1,3 +1,4 @@
+const { hasSlotLockedVoice } = require("./ffmpeg/autoFitSlotAudio");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -946,7 +947,7 @@ async function runBatchExportWorker({
 
     // Named episode outputs can be overwritten. Only reuse a known matching burn.
     let alreadyRenderedOnDisk = false;
-    if (fs.existsSync(epOutputPath) && !exportSettings.forceReRender) {
+    if (fs.existsSync(epOutputPath) && !exportSettings.forceReRender && !hasSlotLockedVoice(epPlan.preparedSegments)) {
       try {
         const stat = fs.statSync(epOutputPath);
         const sameVisual = !previous?.burnedVisualFingerprint || previous.burnedVisualFingerprint === currentVisualFingerprint;
@@ -1021,7 +1022,7 @@ async function runBatchExportWorker({
           inputVideoPath: epPlan.inputVideoPath,
           masterAudioPath: epPlan.hasVoice ? epPlan.masterAudioPath : null,
           fullAudioPath: epPlan.hasVoice ? epPlan.masterAudioPath : null,
-          segments: epPlan.hasVoice ? epPlan.preparedSegments : [],
+          segments: epPlan.hasVoice || hasSlotLockedVoice(epPlan.preparedSegments) ? epPlan.preparedSegments : [],
           outputVideoPath: slotPendingPath,
           soundMode,
           enableDemucs: effectiveEpisodeDemucs,

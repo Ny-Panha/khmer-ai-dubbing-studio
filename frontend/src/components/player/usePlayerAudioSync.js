@@ -215,9 +215,9 @@ export function usePlayerAudioSync({
   const speakingIntervals = useMemo(
     () => (activeCleanBgmMode === 'smart'
       ? buildSpeakingIntervals(scriptData?.segments, {
-          padBeforeSeconds: 0.04,
-          padAfterSeconds: 0.06,
-          mergeGapSeconds: 0.12,
+          padBeforeSeconds: 0,
+          padAfterSeconds: 0,
+          mergeGapSeconds: 0,
           protectNonSpeech: true,
           preferSourceTiming: true,
         })
@@ -226,7 +226,7 @@ export function usePlayerAudioSync({
   );
 
   // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter for the 200% volume range.
-  const applyElementGainWithLimiter = useCallback((el, graphRef, targetGain, muted = false) => {
+  const applyElementGainWithLimiter = useCallback((el, graphRef, targetGain, muted = false, smart = null) => {
     if (!el) return;
     const safeGain = muted ? 0 : Math.max(0, Math.min(16, Number(targetGain) || 0));
     const g = graphRef.current;
@@ -247,7 +247,7 @@ export function usePlayerAudioSync({
       return;
     }
 
-    const needsBoost = safeGain > 1.001 || (g.el === el && g.gainNode);
+    const needsBoost = smart || safeGain > 1.001 || (g.el === el && g.gainNode);
     if (needsBoost && typeof window !== 'undefined') {
       if (window.AudioContext || window.webkitAudioContext) {
         try {
@@ -289,7 +289,22 @@ export function usePlayerAudioSync({
             }
             if (el.muted) el.muted = false;
             if (el.volume !== 1.0) el.volume = 1.0;
-            active.gainNode.gain.setTargetAtTime(safeGain, active.ctx.currentTime, 0.015);
+            const gain = active.gainNode.gain;
+            const now = active.ctx.currentTime;
+            gain.cancelScheduledValues(now);
+            if (smart) {
+              // Schedule ahead of the 120ms playhead refresh so short gaps survive slow frames.
+              gain.setValueAtTime(safeGain, now);
+              const rate = el.playbackRate || 1;
+              for (const { start, end } of smart.intervals) {
+                if (start > smart.time + rate) break;
+                if (end <= smart.time) continue;
+                if (start > smart.time) gain.setValueAtTime(smart.duck, now + (start - smart.time) / rate);
+                gain.setValueAtTime(Math.max(1, smart.duck), now + (end - smart.time) / rate);
+              }
+            } else {
+              gain.setTargetAtTime(safeGain, now, 0.015);
+            }
             return;
           }
         } catch (_) {
@@ -305,9 +320,9 @@ export function usePlayerAudioSync({
     }
   }, []);
 
-  const applyCleanBgGain = useCallback((rawLevel, { muted = false } = {}) => {
+  const applyCleanBgGain = useCallback((rawLevel, { muted = false, smart = null } = {}) => {
     const effective = muted ? 0 : Math.max(0, Math.min(2.0, Number(rawLevel) || 0));
-    applyElementGainWithLimiter(cleanBgAudioRef.current, bgGainGraphRef, effective, muted || effective <= 0.001);
+    applyElementGainWithLimiter(cleanBgAudioRef.current, bgGainGraphRef, effective, muted || effective <= 0.001, smart);
   }, [applyElementGainWithLimiter]);
 
   const applyNarrationGain = useCallback((rawKhmerVal, muted = false) => {
@@ -3055,7 +3070,12 @@ export function usePlayerAudioSync({
       if (audioPlan.bgMuted) {
         applyCleanBgGain(0, { muted: true });
       } else if (isDemucsActive) {
-        applyCleanBgGain(audioPlan.bgGain, { muted: false });
+        applyCleanBgGain(audioPlan.bgGain, {
+          muted: false,
+          smart: audioPlan.isSelectiveSmart
+            ? { intervals: speakingIntervals, time: t, duck: Math.min(2, Math.max(0, duckVal)) }
+            : null,
+        });
       }
     }
 

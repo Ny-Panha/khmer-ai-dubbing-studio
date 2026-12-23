@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const { isPlaceholderOrEmptyTtsText } = require("../../services/ttsService");
+const { hasSlotLockedVoice } = require("../../services/ffmpeg/autoFitSlotAudio");
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { createSynchronizedNarrationAudio } = require("../../services/ffmpegService");
 const { withSeriesMetadataLock, updateEpisodeMetadataAsync } = require("../../services/episodeService");
@@ -49,6 +50,8 @@ async function filterAccessibleSyncSegmentsAsync(allSegments, updatedById) {
     return updatedById.get(String(seg.id)) || seg;
   });
 
+  // Keep missing or rejected spoken cues in the verification set. Dropping one would produce a partial master.
+  if (hasSlotLockedVoice(merged)) return merged;
   const checks = await Promise.all(
     merged.map(async (seg) => {
       if (!seg || shouldSkipNonSpeechTts(seg) || !seg.audioPath) return null;
@@ -72,6 +75,15 @@ async function persistBackgroundMasterUrl(dirCtx, fullAudioUrl, fullAudioPath, d
         dirCtx.cleanEpisode,
         (targetEp) => {
           if (!targetEp?.scriptData || !Array.isArray(targetEp.scriptData.segments)) return false;
+          if (hasSlotLockedVoice(targetEp.scriptData.segments)) {
+            if (targetEp.scriptData.segments.some(s => s.slotPlacementBlocked && !s.isMuted && !s.muted)) return false;
+            const { computeMasterAudioSignature } = require("../../services/ttsService");
+            if (!masterAudioSignature || computeMasterAudioSignature(targetEp.scriptData.segments) !== masterAudioSignature) return false;
+            targetEp.autoFitted = targetEp.scriptData.autoFitted = true;
+            targetEp.autoFitVersion = targetEp.scriptData.autoFitVersion = "decoded_slots_v1";
+            targetEp.isAudioOutdated = false;
+            targetEp.autoFitRuntime = { status: "completed", reviewNeeded: false, reviewCues: [] };
+          }
           targetEp.fullAudioUrl = fullAudioUrl;
           targetEp.fullAudioPath = fullAudioPath;
           if (masterAudioSignature) {

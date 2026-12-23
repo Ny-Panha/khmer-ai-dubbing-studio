@@ -10,7 +10,6 @@ import {
   getSeparationStatusApi,
   killSeparationApi,
   autoFitSpeechSpeedApi,
-  resetEpisodeStateApi,
   retranslateAllSegmentsApi,
 } from '../../services/api';
 import {
@@ -1041,7 +1040,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
   const needsNonSpeechCleanup = segments.some(s => shouldSkipNonSpeechTts(s) && (s.ttsStatus !== 'skipped_non_speech' || s.audioUrl || s.audioPath || s.audioFile));
-  if (hasAudio && !hasUnresolvedSpokenSegments && !needsNonSpeechCleanup && !norm.force) {
+  if (ep.autoFitVersion === "decoded_slots_v1" && ep.autoFitted && ep.fullAudioUrl && hasAudio && !hasUnresolvedSpokenSegments && !needsNonSpeechCleanup && !norm.force) {
     return createStepResult({ status: STEP_STATUS.SKIPPED, reason: 'already_has_audio' });
   }
 
@@ -1054,32 +1053,6 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   let pollTimer = null;
   try {
-    if (norm.force) {
-      // Clear stale segment audioUrl refs in React state BEFORE deleting MP3 files on disk
-      // so Studio's SegmentAudioPool / usePlayerAudioSync never fires 404 requests for deleted files.
-      patchEpisode(ep.id, {
-        fullAudioUrl: null,
-        fullAudioPath: null,
-        isAudioReady: false,
-        audioReady: false,
-        scriptData: {
-          ...(ep.scriptData || {}),
-          segments: segments.map((s) => ({
-            ...s,
-            audioUrl: null,
-            audioPath: null,
-            audioGenerated: false,
-            ttsStatus: s?.skipTts ? s.ttsStatus : 'pending',
-          })),
-        },
-      });
-      try {
-        await resetEpisodeStateApi({ seriesId, episodeId: ep.id, resetType: 'voice' });
-      } catch (rErr) {
-        console.warn(`[DubbingRunner] Reset voice notice for ${ep.id}:`, rErr.message);
-      }
-    }
-
   setRunnerLiveStats((prev) => ({
     ...prev,
     tts: {
@@ -1222,6 +1195,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       episodeId: ep.id,
       videoId,
       speakerMap,
+      fitScriptSlots: true,
       forceRegen: norm.forceRegen,
       ...(Number.isFinite(Number(options?.episodeConcurrency)) && Number(options?.episodeConcurrency) > 0
         ? { episodeConcurrency: Math.floor(Number(options.episodeConcurrency)) }
@@ -1245,7 +1219,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       });
     } catch (_) {}
   }
-  if (!isTtsSuccess) {
+  if (!isTtsSuccess && !ttsRes?.placementChecked && !ttsRes?.failedCount) {
     const errDetail = ttsRes?.error || 'TTS Generation failed';
     setRunnerLiveStats((prev) => ({
       ...prev,
@@ -1270,7 +1244,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     ? ttsRes.segments
     : segments;
   const backendHandledMasterSync = Boolean(
-    isBatchRun ||
+    isBatchRun || ttsRes?.placementChecked || ttsRes?.failedCount ||
     ttsRes?.alreadyCompleted ||
     ttsRes?.masterSyncPending ||
     ttsRes?.fullAudioUrl
@@ -1287,15 +1261,18 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
   if (typeof patchEpisode === 'function') {
     try {
       patchEpisode(ep.id, {
-        scriptData: { segments: finalSegments, updatedAt: Date.now() },
+        scriptData: { ...ep.scriptData, segments: finalSegments, updatedAt: ttsRes.updatedAt ?? Date.now(),
+          ...(ttsRes.placementChecked ? { autoFitVersion: "decoded_slots_v1", autoFitted: !ttsRes.reviewNeeded } : {}) },
+        ...(ttsRes.placementChecked ? { autoFitVersion: "decoded_slots_v1", autoFitted: !ttsRes.reviewNeeded, fullAudioUrl: ttsRes.fullAudioUrl, fullAudioPath: ttsRes.fullAudioPath,
+          masterAudioSignature: ttsRes.masterAudioSignature ?? null, autoFitRuntime: ttsRes.autoFitRuntime } : {}),
         ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl } : {}),
         ...(ttsRes?.fullAudioPath ? { fullAudioPath: ttsRes.fullAudioPath } : {}),
         ...(failedCount === 0 && (ttsRes?.fullAudioUrl || ttsRes?.masterSyncPending || Number(ttsRes?.validCount || 0) > 0)
           ? { hasAudio: true }
           : {}),
-        audioGenerated: failedCount === 0,
-        audioOutdated: failedCount > 0,
-        isAudioOutdated: failedCount > 0,
+        audioGenerated: !ttsRes.reviewNeeded && failedCount === 0,
+        audioOutdated: ttsRes.reviewNeeded || failedCount > 0,
+        isAudioOutdated: ttsRes.reviewNeeded || failedCount > 0,
       }, { syncWorkspace: true });
     } catch (_) {}
   } else if (typeof refreshEpisode === 'function') {
@@ -1313,6 +1290,12 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
         invFn(ep.id);
       } catch (_) {}
     }
+  }
+  if (ttsRes.reviewNeeded) {
+    setRunnerLiveStats(prev => ({ ...prev, tts: { ...prev.tts, [ep.id]: {
+      ...prev.tts?.[ep.id], isDone: false, isFailed: true, reviewNeeded: true, message: ttsRes.summaryMessage,
+    } } }));
+    return createStepResult({ status: STEP_STATUS.REVIEW_NEEDED, error: ttsRes.summaryMessage, data: ttsRes });
   }
   if (failedCount > 0) {
     const succeededCount = Math.max(0, segments.length - failedCount);
@@ -2325,7 +2308,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
     const res = await autoFitSpeechSpeedApi({
       seriesId,
       episodeId: epId,
-      maxSpeed: Math.min(1.5, Math.max(1.0, Number(options.maxSpeed) || 1.5)),
+      maxSpeed: Math.min(1.25, Math.max(1.0, Number(options.maxSpeed) || 1.25)),
       signal,
     });
 
@@ -2341,7 +2324,11 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
             percent: 100,
             isDone: true,
             isFailed: false,
-            message: `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${speedAdjusted} ឃ្លា${realignText}`,
+            reviewNeeded: Boolean(res.reviewNeeded),
+            tooLongCount: Number(res.tooLongCount) || 0,
+            remainingOverlapsCount: Number(res.remainingOverlapsCount) || 0,
+            shortenedCount: Number(res.shortenedCount) || 0,
+            message: res.reviewNeeded ? res.message : `✅ Auto-Fit រួចរាល់: បានពន្លឿន ${speedAdjusted} ឃ្លា${realignText}`,
             logs: Array.isArray(res.logs) && res.logs.length > 0 ? res.logs : [
               {
                 time: new Date().toLocaleTimeString(),
@@ -2360,11 +2347,14 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
         if (typeof patchEpisode === 'function' && Array.isArray(res.segments) && res.segments.length > 0) {
           patchEpisode(epId, {
             scriptData: { segments: res.segments, updatedAt: Date.now() },
-            ...(res.fullAudioUrl ? { fullAudioUrl: res.fullAudioUrl } : {}),
+            fullAudioUrl: res.fullAudioUrl || null,
+            ...(res.reviewNeeded ? { fullAudioPath: null, masterAudioSignature: null } : {}),
             ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
-            autoFitted: true,
-            autoFitVersion: 'v3_natural_ripple',
-            audioOutdated: false,
+            autoFitted: !res.reviewNeeded,
+            autoFitVersion: 'decoded_slots_v1',
+            audioGenerated: !res.reviewNeeded,
+            audioOutdated: Boolean(res.reviewNeeded),
+            isAudioOutdated: Boolean(res.reviewNeeded),
           }, { syncWorkspace: true });
         } else if (typeof refreshEpisode === 'function') {
           await refreshEpisode(epId);

@@ -140,6 +140,7 @@ export async function generateAudioApi(params) {
       videoId,
       seriesId,
       episodeId,
+      fitScriptSlots: params?.fitScriptSlots,
       forceRegen,
       autoShortenOverflow,
       disableAiAutoShorten,
@@ -148,11 +149,22 @@ export async function generateAudioApi(params) {
     }),
   });
 
-  const data = await parseResponseJson(res, 'Failed to generate audio speech with TTS');
+  const data = await parseResponseJson(res, 'Failed to generate audio speech with TTS').catch(error => {
+    // Review is a saved, partial result. Keep the fitted cues and invalidate the old master.
+    if (res.ok && error.data?.placementChecked && error.data.reviewNeeded) return error.data;
+    throw error;
+  });
 
   return {
     success: data.success !== false,
     alreadyCompleted: Boolean(data.alreadyCompleted),
+    placementChecked: data.placementChecked,
+    reviewNeeded: data.reviewNeeded,
+    reviewCues: data.reviewCues,
+    autoFitRuntime: data.autoFitRuntime,
+    masterAudioSignature: data.masterAudioSignature,
+    updatedAt: data.updatedAt,
+    masterSyncPending: data.masterSyncPending,
     summaryMessage: data.summaryMessage,
     projectName: data.projectName,
     seriesId: data.seriesId || seriesId,

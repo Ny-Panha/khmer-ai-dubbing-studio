@@ -285,30 +285,6 @@ async function runDubbingPipeline({
     const matched = inputSegmentsForScript.filter(c => c.timingSource === 'asr').length;
     const partial = inputSegmentsForScript.filter(c => c.timingSource === 'asr_partial').length;
     report('reconcileTimelineEvidence', 65, `ASR timing: ${matched}/${storedSegmentsCount} full, ${partial} partial, ${storedSegmentsCount - matched - partial} OCR`);
-    const spkEnrich = await enrichAndIdentifySpeakers({
-      cues: inputSegmentsForScript,
-      videoPath: ingestResult?.videoPath,
-      aiClient,
-      apiKey,
-      modelName: chosenModel,
-      mode,
-      effectiveMode: effectivePipelineMode,
-      seriesId: ingestResult.seriesId,
-      episodeId: ingestResult.episodeId,
-      seriesSpeakerMap: seriesGlossary?.seriesSpeakerMap || {},
-      castRegistry: seriesGlossary?.characters || [],
-      narratorGender,
-      signal,
-      onSpeakerLog: (msg) => report('reconcileTimelineEvidence', 65, `[SpeakerID] ${msg}`),
-      logContext: 'Pipeline',
-    });
-    inputSegmentsForScript = spkEnrich.cues;
-    speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
-    speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
-    pipelineStageDurations.acousticMs += Number(spkEnrich.acousticMs || 0);
-    pipelineStageDurations.speakerIdMs += Number(spkEnrich.speakerIdMs || 0);
-    pipelineStageDurations.f0Ms += Number(spkEnrich.f0DurationMs || 0);
-
     console.log(`[Pipeline] cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount}`);
     if (detectedCuesCount !== storedSegmentsCount) {
       console.warn(`[Pipeline] ⚠️ WARNING: Script Fast 1:1 rule mismatch! cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount} (${detectedCuesCount} != ${storedSegmentsCount})`);

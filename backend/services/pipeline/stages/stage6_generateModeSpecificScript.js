@@ -82,6 +82,10 @@ const {
   extractSegmentsFromParsedResponse,
   resolveBatchTranslationMatches,
   applyBatchTranslations,
+  MAX_TTS_FIT_SPEED,
+  countInternalPauseStops,
+  computeMaxFitKhmerChars,
+  getSegmentEffectiveDuration,
   computeKhmerSlotBudget,
   buildRetrySegmentPayload,
   clearRescuedSegmentFailureState,
@@ -471,6 +475,22 @@ function buildSingleLineRescueFeedback(qualityRes = null, candidateKhmer = '', s
       `(e.g., "呢夜辰" ➜ "នែ! Ye Chen" or "ចុះ Ye Chen?", "林峰吧" ➜ "Lin Feng មែនទេ?") — NEVER output Latin-only without Khmer letters.`
     );
   }
+  if (code === 'OVER_DURATION_BUDGET') {
+    const curLen = Number(qualityRes.currentLength) || String(candidateKhmer || '').trim().length;
+    const targetChars = Number(qualityRes.maxKhmerChars) || 0;
+    const fitChars = Number(qualityRes.maxFitKhmerChars) || targetChars;
+    const internalPauses = Number(qualityRes.internalPauseStops) || 0;
+    const pauseNote = internalPauses > 0
+      ? ` Remove internal sentence-stop pause(s) (!/?/។) inside the line (e.g. "អ្នកណាមានកូន?" instead of "អ្នកណា? មានកូន?") because each internal pause adds ~0.7s in Edge TTS.`
+      : '';
+    const durLabel = Number.isFinite(Number(qualityRes.durationSec)) ? `${Number(qualityRes.durationSec).toFixed(2)}s` : 'this slot';
+    return (
+      `CRITICAL SHORTEN CORRECTION (OVER_DURATION_BUDGET): Your previous line (${JSON.stringify(prevSnippet)}, ${curLen} chars) is TOO LONG for ${durLabel} ` +
+      `(target <= ${targetChars} chars at 13 ch/s, hard <=1.25x ceiling ${fitChars} chars).${pauseNote} ` +
+      `Tighten it into short, punchy live spoken Khmer <= ${targetChars} chars (MUST be strictly shorter than ${curLen} chars and <= ${fitChars} chars). ` +
+      `Cut filler/redundant particles first; preserve core meaning, negation, degree words, subjects, names, numbers, and natural spoken Khmer (use '។' instead of trailing ASCII '.').`
+    );
+  }
   if (code === 'BOOKISH_KHMER') {
     return (
       `CRITICAL RETRY CORRECTION: Your previous output (${JSON.stringify(prevSnippet)}) was REJECTED because it used stiff/bookish written Khmer (${reason}). ` +
@@ -821,10 +841,8 @@ async function generateModeSpecificScript({
         if (!s.khmerTranslatedText || isPlaceholderTranslationText(s.khmerTranslatedText, targetChinese, s)) {
           const prevSeg = i > 0 ? dialogueList[i - 1] : null;
           const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
-          const segDur = Number.isFinite(Number(s.duration)) && Number(s.duration) > 0
-            ? Number(s.duration)
-            : Math.max(0.6, (Number(s.endSec) || 0) - (Number(s.startSec) || 0));
-          const segBudget = computeKhmerSlotBudget(Math.min(segDur, 4.5));
+          const segDur = getSegmentEffectiveDuration(dialogueList, i);
+          const segBudget = computeKhmerSlotBudget(segDur);
           const cached = getCachedTranslation(targetChinese, {
             seriesId: effectiveSeriesId,
             glossaryHash,
@@ -839,6 +857,7 @@ async function generateModeSpecificScript({
             translationStyle,
             durationSec: segDur,
             maxKhmerChars: segBudget.maxKhmerChars,
+            maxFitKhmerChars: segBudget.maxFitKhmerChars,
           });
           const allowGrandparentCache = hasLockedGrandparentRelationship(seriesGlossary);
           if (cached && !allowGrandparentCache && isGrandparentPronounMeta(cached)) {
@@ -922,20 +941,8 @@ async function generateModeSpecificScript({
       const pendingGlobalIndices = pendingBatchEntries.map((e) => e.globalIdx);
       console.log(`[Stage 6 Mode A] ⏳ កំពុងបកប្រែ Batch ទី ${batchNum}/${totalBatches} (${pendingSlice.length}/${batchSlice.length} ឃ្លាត្រូវបកប្រែ, បន្ទាត់ ${b + 1} -> ${Math.min(dialogueList.length, b + TRANSLATION_BATCH)})...`);
       const dialoguePayload = pendingBatchEntries.map(({ seg: s, globalIdx }) => {
-        const nextSeg = dialogueList[globalIdx + 1];
-        const rawDur = typeof s.duration === 'number' && s.duration > 0
-          ? s.duration
-          : parseFloat(Math.max(0.6, s.endSec - s.startSec).toFixed(2));
-
         // គណនា Slot ទំនេរពិតប្រាកដមុនពេលឃ្លាបន្ទាប់ចាប់ផ្តើម ដើម្បីការពារ Audio Timing Drift
-        const slotUntilNext = (nextSeg && typeof nextSeg.startSec === 'number' && nextSeg.startSec > s.startSec)
-          ? parseFloat((nextSeg.startSec - s.startSec).toFixed(2))
-          : rawDur;
-
-        const reliableSpeechDur = Number.isFinite(s.speechDuration) && s.speechDuration > 0
-          ? s.speechDuration
-          : null;
-        const effectiveDur = Math.min(rawDur, slotUntilNext, reliableSpeechDur || rawDur, 4.5);
+        const effectiveDur = getSegmentEffectiveDuration(dialogueList, globalIdx);
 
         // កំហិតពាក្យ និងតួអក្សរខ្មែរសមស្របនឹងល្បឿនអានពិតរបស់ Edge TTS Khmer (~13 តួអក្សរ/វិនាទី, min 6, max 78)
         const slotBudget = computeKhmerSlotBudget(effectiveDur);
@@ -1076,7 +1083,7 @@ ${KHMER_SEMANTIC_FIDELITY_RULES}
   * "預估47分鐘" ➜ "ប៉ាន់ស្មានថាសល់ ៤៧ នាទី"
   * "每种50分" ➜ "មួយប្រភេទ ៥០ពិន្ទុ" (ហាមបកវែង "ប្រភេទនីមួយៗបាន ៥០ពិន្ទុ")
   * "全是合体大佬" ➜ "សុទ្ធតែកំពូលអ្នកក្បាច់គុន!"
-- hardMaxKhmerChars = 13 Khmer chars/sec (min 6, max 78) — កាត់ពាក្យអូសបន្លាយដំបូង ហាមកាត់ន័យដើម; maxKhmerWords និង maxKhmerChars ជាគោលដៅសម្រាប់ TTS (SOFT TARGETS)។ ព្យាយាមបកប្រែឱ្យខ្លីស្អាតសមនឹងរយៈពេលឃ្លា (ដើម្បីឱ្យ TTS អានទាន់នៅល្បឿន <= 1.18x មិនបែកសំឡេង); អនុញ្ញាតឱ្យលើសគោលដៅតែពេលគ្មានពាក្យខ្លីជាងនេះដែលអាចរក្សាន័យពេញលេញបាន។
+- hardMaxKhmerChars = 13 Khmer chars/sec (min 6, max 78) — កាត់ពាក្យអូសបន្លាយ/ពាក្យបំពេញដំបូង ដើម្បីឱ្យសំឡេង TTS អានចប់ក្នុង Slot នៅល្បឿន <= 1.25x (គោលដៅ <= 1.18x) មិនជាន់ឃ្លាបន្ទាប់! maxKhmerChars / hardMaxKhmerChars គឺជាដែនកំណត់រយៈពេលពិតប្រាកដ (HARD DURATION BUDGET) — រក្សាអត្ថន័យស្នូល ពាក្យបដិសេធ ពាក្យកម្រិត និងឈ្មោះតួអង្គឱ្យគ្រប់គ្រាន់, ជៀសវាងសញ្ញា ! / ? / ។ នៅកណ្តាលឃ្លាខ្លី (ឧ. "អ្នកណាមានកូន?" កុំដាក់ "អ្នកណា? មានកូន?" ព្រោះ Edge TTS ឈប់ ~0.7s) និងជៀសវាងសញ្ញាចុច "." នៅចុងប្រយោគខ្មែរ (ប្រើ "។" ជំនួស)។
 
 3. GENRE-SPECIFIC KHMER VOCABULARY & LIP-SYNC PACING RULE (<= 5.5 syllables/sec):
 - រឿងបុរាណ / រាជវាំង / គុណនិយម (ancient)៖ ប្រើរាជស័ព្ទ និងពាក្យគុណនិយមខ្មែរពិតប្រាកដ (ព្រះអង្គ, ព្រះនាង, ទូលបង្គំ, ខ្ញុំម្ចាស់, ម្ចាស់បង, សិស្សប្អូន, គ្រូពេទ្យទេព, បក្ស, ថាមពលធាតុ)។
@@ -1326,24 +1333,26 @@ Return JSON ONLY matching this schema:
                 if (seg && !hasManualTextOverride(seg) && seg.translationStatus !== 'review_needed' && seg.khmerTranslatedText && !isPlaceholderTranslationText(seg.khmerTranslatedText, targetChinese, seg)) {
                   const prevSeg = segIdx > 0 ? dialogueList[segIdx - 1] : null;
                   const prevContext = prevSeg ? (prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || '') : '';
-                  const segDur = Number.isFinite(Number(seg.duration)) && Number(seg.duration) > 0
-                    ? Number(seg.duration)
-                    : Math.max(0.6, (Number(seg.endSec) || 0) - (Number(seg.startSec) || 0));
-                  setCachedTranslation(targetChinese, {
-                    khmerText: seg.khmerTranslatedText,
-                    speaker: seg.speaker,
-                    voiceGender: seg.voiceGender || seg.visualGender,
-                    addresseeId: seg.addresseeId || null,
-                    addressee: seg.addressee || null,
-                    relationshipType: seg.relationshipType || null,
-                    pronounPair: seg.pronounPair || null,
-                    prevContext,
-                    seriesId: effectiveSeriesId,
-                    glossaryHash,
-                    mode: isFastOcrMode ? 'fast_ocr' : 'dialogue',
-                    translationStyle,
-                    durationSec: segDur,
-                  });
+                  const segDur = getSegmentEffectiveDuration(dialogueList, segIdx);
+                  const segKhTrim = String(seg.khmerTranslatedText).trim();
+                  const segFitChars = computeMaxFitKhmerChars(segDur, MAX_TTS_FIT_SPEED, segKhTrim);
+                  if (segKhTrim.length <= segFitChars) {
+                    setCachedTranslation(targetChinese, {
+                      khmerText: seg.khmerTranslatedText,
+                      speaker: seg.speaker,
+                      voiceGender: seg.voiceGender || seg.visualGender,
+                      addresseeId: seg.addresseeId || null,
+                      addressee: seg.addressee || null,
+                      relationshipType: seg.relationshipType || null,
+                      pronounPair: seg.pronounPair || null,
+                      prevContext,
+                      seriesId: effectiveSeriesId,
+                      glossaryHash,
+                      mode: isFastOcrMode ? 'fast_ocr' : 'dialogue',
+                      translationStyle,
+                      durationSec: segDur,
+                    });
+                  }
                 }
               }
             }
@@ -1517,9 +1526,24 @@ Return JSON ONLY matching this schema:
       }
     }
 
-    // Bounded Auto-Retry for isolated omitted/broken, severely truncated, or Tier-A bookish lines (never touches already healthy segments)
+    // Bounded Auto-Retry for isolated omitted/broken, severely truncated, Tier-A bookish, or over-budget lines (never touches already healthy or manual text segments)
     const spokenIssue = (src, kh) => isFastOcrMode && spokenKhmerIssue(src, kh);
-    const needsStage6AutoRetry = (seg) => {
+    const getSegBudget = (globalIdx, khText = '') => {
+      const budget = computeKhmerSlotBudget(getSegmentEffectiveDuration(dialogueList, globalIdx));
+      return {
+        ...budget,
+        maxFitKhmerChars: computeMaxFitKhmerChars(budget.durationSec, MAX_TTS_FIT_SPEED, khText),
+      };
+    };
+    const isOverDurationBudget = (seg, globalIdx) => {
+      if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) return false;
+      const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
+      const kh = String(seg.khmerTranslatedText || '').trim();
+      if (!srcCn || !kh || isPlaceholderTranslationText(kh, srcCn, seg)) return false;
+      const budget = getSegBudget(globalIdx, kh);
+      return kh.length > budget.maxFitKhmerChars;
+    };
+    const needsNonBudgetRetry = (seg) => {
       if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) return false;
       const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
       if (!srcCn) return false;
@@ -1536,10 +1560,30 @@ Return JSON ONLY matching this schema:
       });
       return bookish.totalHard > 0 || Boolean(spokenIssue(srcCn, seg.khmerTranslatedText));
     };
+    const needsStage6AutoRetry = (seg, globalIdx) =>
+      needsNonBudgetRetry(seg) || isOverDurationBudget(seg, globalIdx);
+    const isOverDurationBudgetOnly = (seg, globalIdx) =>
+      isOverDurationBudget(seg, globalIdx) && !needsNonBudgetRetry(seg);
+    const buildOverBudgetQualityObj = (globalIdx, khText) => {
+      const curText = String(khText || '').trim();
+      const budget = getSegBudget(globalIdx, curText);
+      const curLen = curText.length;
+      const internalPauseStops = countInternalPauseStops(curText);
+      return {
+        valid: false,
+        code: 'OVER_DURATION_BUDGET',
+        reason: `Length ${curLen} chars exceeds ${budget.maxFitKhmerChars} max-fit chars (target ${budget.maxKhmerChars} chars for ${budget.durationSec}s${internalPauseStops > 0 ? `, ${internalPauseStops} internal pause(s)` : ''})`,
+        currentLength: curLen,
+        maxKhmerChars: budget.maxKhmerChars,
+        maxFitKhmerChars: budget.maxFitKhmerChars,
+        internalPauseStops,
+        durationSec: budget.durationSec,
+      };
+    };
     const missingRetryIndices = [];
     for (let idx = 0; idx < dialogueList.length; idx++) {
       const s = dialogueList[idx];
-      if (needsStage6AutoRetry(s)) {
+      if (needsStage6AutoRetry(s, idx)) {
         const srcCn = String(s.originalChineseText || s.chineseText || s.originalText || '').trim();
         if (s.khmerTranslatedText && !isPlaceholderTranslationText(s.khmerTranslatedText, srcCn, s) && !rejectedByGlobalIdx.has(idx)) {
           const bookish = detectBookishKhmerIssues(s.khmerTranslatedText, {
@@ -1553,6 +1597,11 @@ Return JSON ONLY matching this schema:
           } else if (bookish.totalHard > 0) {
             rejectedByGlobalIdx.set(idx, {
               quality: { valid: false, code: 'BOOKISH_KHMER', reason: formatBookishRepairFeedback(bookish) },
+              candidateKhmer: s.khmerTranslatedText,
+            });
+          } else if (isOverDurationBudget(s, idx)) {
+            rejectedByGlobalIdx.set(idx, {
+              quality: buildOverBudgetQualityObj(idx, s.khmerTranslatedText),
               candidateKhmer: s.khmerTranslatedText,
             });
           }
@@ -1572,7 +1621,8 @@ Return JSON ONLY matching this schema:
       const getRemainingRecoveryMs = () => stage6RecoveryBudgetMs - (Date.now() - recoveryStartedAt);
       const RETRY_BATCH_SIZE = batchFailures.some(failure => failure.lastError?.isUnavailable) ? 8 : 25;
       const targetRetryIndices = missingRetryIndices;
-      const MAX_MISSING_RETRY_ROUNDS = targetRetryIndices.length <= 3 ? 2 : 3;
+      const hasNonBudgetRetry = targetRetryIndices.some((idx) => needsNonBudgetRetry(dialogueList[idx]));
+      const MAX_MISSING_RETRY_ROUNDS = (!hasNonBudgetRetry || targetRetryIndices.length <= 3) ? 2 : 3;
       let rescuedCount = 0;
 
       for (let retryRound = 1; retryRound <= MAX_MISSING_RETRY_ROUNDS; retryRound++) {
@@ -1586,8 +1636,10 @@ Return JSON ONLY matching this schema:
           break;
         }
 
-        const roundMissingIndices = targetRetryIndices.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
+        const roundMissingIndices = targetRetryIndices.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx], globalIdx));
         if (roundMissingIndices.length === 0) break;
+        let roundSucceededAny = false;
+        let roundHadSliceAllFailed = false;
 
         if (retryRound > 1) {
           const roundBackoffMs = Math.min(400 * Math.pow(2, retryRound - 2), 2500, Math.max(0, getRemainingRecoveryMs() - 100));
@@ -1634,31 +1686,48 @@ Return JSON ONLY matching this schema:
         }
 
         let zeroMatchAttempts = 0;
+        let sliceSucceeded = false;
+        let sliceLastModelQuotaOrTimeout = false;
         for (const candidateModel of orderedRetryModels) {
           if (signal?.aborted) {
             throw createStage6AbortError('Stage 6 Mode A aborted during recovery retry');
           }
-          pendingSlice = pendingSlice.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx]));
+          pendingSlice = pendingSlice.filter((globalIdx) => needsStage6AutoRetry(dialogueList[globalIdx], globalIdx));
           if (pendingSlice.length === 0) break;
 
           const retryPayload = pendingSlice.map((globalIdx) => {
             const baseItem = buildRetrySegmentPayload(dialogueList, globalIdx);
+            const curKh = String(dialogueList[globalIdx]?.khmerTranslatedText || '').trim();
+            const fitWithPauses = computeMaxFitKhmerChars(baseItem.durationSec, MAX_TTS_FIT_SPEED, curKh);
             const prevRej = rejectedByGlobalIdx.get(globalIdx);
-            const fb = prevRej ? buildSingleLineRescueFeedback(prevRej.quality, prevRej.candidateKhmer) : '';
-            return fb ? { ...baseItem, previousAttemptRejectedBecause: fb } : baseItem;
+            const fb = prevRej
+              ? buildSingleLineRescueFeedback(
+                  prevRej.quality,
+                  prevRej.candidateKhmer,
+                  baseItem.sourceChineseToTranslate,
+                  dialogueList[globalIdx]
+                )
+              : '';
+            const isShorten = prevRej?.quality?.code === 'OVER_DURATION_BUDGET';
+            return {
+              ...baseItem,
+              maxFitKhmerChars: fitWithPauses,
+              ...(isShorten && curKh ? { shortenForDuration: true, currentKhmerText: curKh, currentCharCount: curKh.length } : {}),
+              ...(fb ? { previousAttemptRejectedBecause: fb } : {}),
+            };
           });
           const retryGlossaryPrompt = buildStage6SeriesGlossaryPrompt(seriesGlossary);
           const retryPrompt = `${DRAMA_DUBBING_SYSTEM_PROMPT}
 
-អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង ឬមានអត្ថបទមិនគ្រប់លក្ខណៈ/ភាសាសៀវភៅពីជំហានមុន — សូមបកប្រែឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Live Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
+អ្នកគឺជាអ្នកបកប្រែកុនភាគចិន-ខ្មែរអាជីព។ ឃ្លាខាងក្រោមត្រូវបានរំលង មានអត្ថបទមិនគ្រប់លក្ខណៈ/ភាសាសៀវភៅ ឬវែងហួសដែនកំណត់រយៈពេលពីជំហានមុន — សូមបកប្រែ/បង្រួមឃ្លានីមួយៗឡើងវិញបែប 📝 ខ្លីចំអត្ថន័យ (Short & Natural Live Spoken Khmer) ឱ្យបានពេញលេញជាភាសាខ្មែរធម្មជាតិ ១០០%។${retryGlossaryPrompt}
 
 ច្បាប់តឹងរ៉ឹង៖
 - OCR TYPO AUTO-CORRECTION: មុនបកប្រែ ត្រូវពិនិត្យអក្សរចិនដែល OCR ចាប់ខុសរូបរាង/សំឡេង (ឧ. 哦不我是望說 ➜ 哦不我是想说) ដោយផ្អែកលើ prevContext/nextContext រួចបកប្រែតាមន័យពិតត្រឹមត្រូវ។
-- ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (hard budget: 13 Khmer chars/sec, min 6, max 78; ឧ. 你太物质了 ➜ អ្នកឱ្យតម្លៃលុយពេកហើយ) ហាមបកត្រង់ពាក្យចិនមួយៗ ឬសរសេរវែងអន្លាយ។
+- ខ្លីចំអត្ថន័យ (Short Spoken Subtext): បកយកតែខ្លឹមសារពិតដែលតួអង្គនិយាយ ជាភាសាខ្មែរខ្លីៗធម្មជាតិ (hard budget: 13 Khmer chars/sec, min 6, max 78; បើមាន "shortenForDuration": true ត្រូវបង្រួម "currentKhmerText" ឱ្យ <= "maxKhmerChars" និងដាច់ខាត <= "maxFitKhmerChars" ដោយកាត់ពាក្យបំពេញមុន តែរក្សាអត្ថន័យស្នូល, លុបសញ្ញា ! / ? / ។ កណ្តាលឃ្លា ឧ. "អ្នកណាមានកូន?" កុំដាក់ "អ្នកណា? មានកូន?", ហាមជំនួសឃ្លាសន្ទនាពិតដោយស្លាក "សំឡេងឧទាន", និងប្រើ "។" ជំនួស "." នៅចុងប្រយោគខ្មែរ)។
 - 1 Segment = 1 Translation ដោយប្រើ "index" និង "segmentId" ដូចក្នុង Input ដដែល (រួមទាំងឃ្លា OCR ខ្លីៗ ឈ្មោះជំនាញ/ទិដ្ឋភាព ឬឃ្លាជេរ/កំហឹងក្នុងសាច់រឿង ហាមរំលងដាច់ខាត)។
 - ហាមដាច់ខាតកុំឱ្យ "khmerText" ទទេ, មានតែសញ្ញាវណ្ណយុត្តិ (ដូចជា "។", "!", "?") ឬប្រើពាក្យជំនួស ("សន្ទនា", "សូមរង់ចាំ", "...")!
 - ហាមមានតួអក្សរចិន តួអក្សរថៃ ប្រយោគអង់គ្លេសទូទៅ ឬ Romanized Khmer នៅក្នុង "khmerText" ដាច់ខាត (អនុញ្ញាតតែពាក្យ Brand/Tech ក្នុង whitelist ដូចជា WeChat/TikTok/WiFi/VIP/CEO/App/Live/QR និងឈ្មោះតួអង្គជា Spaced Hanyu Pinyin ដូចជា Lin Feng / Xiao Chuan / Zhang Jingjing / Can Can — ចំណែកពាក្យបរទេសក្រៅ whitelist ដូច 科尔顿/莫代尔/朋友圈 ត្រូវសរសេរជាខ្មែរសុទ្ធ ហាមដាក់ Colton/Modal/Moments ជាអក្សរឡាតាំង! បើមាន "previousAttemptRejectedBecause" សូមកែតាមការណែនាំនោះ ១០០%)។
-- រក្សាពាក្យកម្រិត (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; បញ្ជាក់ប្រធាន (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) ឱ្យច្បាស់បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); សំណួរបញ្ច្រាសចិន (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរនិយាយតែមួយគត់ (ទេ? / អត់? / មែនអត់? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" និងហាម trailing ឬ? / ellipsis .../… / mid-dialogue ។!
+- RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ (一点/有点 ➜ បន្តិច/ល្មមៗ, 很/非常 ➜ ខ្លាំង/ណាស់, 更 ➜ កាន់តែ) ហាមកាត់ចោលដើម្បីឱ្យចុះ maxKhmerWords; RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់ (គេ/បក្ស/គាត់/ខ្ញុំ/ឯង) បើការកាត់ប្រធានធ្វើឱ្យវិលន័យ (ដូច 舍不得 = គេមិនដាច់ចិត្តចំណាយ/លះបង់); RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ (难道/不是...吗) ប្រើសញ្ញាសំណួរខ្មែរនិយាយតែមួយគត់ (ទេ? / អត់? / មែនអត់? / មែនទេ?) ហាមដាក់ "ឬមួយ..." ជាន់ជាមួយ "...ឬក៏អ្វី?" និងហាម trailing ឬ? / ellipsis .../… / mid-dialogue ។!
 - ${EXPRESSIVE_KHMER_DUBBING_RULES}
 ${ENGLISH_BRAND_AND_PINYIN_NAME_RULES}
 
@@ -1703,10 +1772,26 @@ Return JSON ONLY matching this schema:
               { timeoutMs: Math.max(50, Math.min(retryPerModelTimeoutCap, remRetryMs)), modelName: candidateModel, signal }
             );
             recordGeminiUsage(resp, 'retry');
+            activePrimaryModel = candidateModel;
+            quotaDemotedModels.delete(candidateModel);
+            sliceSucceeded = true;
+            roundSucceededAny = true;
+            if (preferFastLite && isFlashLiteModel(candidateModel)) {
+              if (candidateModel !== resolvedInitialModel) {
+                lastSuccessfulStage6FastModel = {
+                  model: candidateModel,
+                  fallbackFrom: resolvedInitialModel,
+                  updatedAt: Date.now(),
+                };
+              } else if (lastSuccessfulStage6FastModel && lastSuccessfulStage6FastModel.model === candidateModel) {
+                lastSuccessfulStage6FastModel.updatedAt = Date.now();
+              }
+            }
             const parsed = parseJsonResponseText(resp);
             const translations = extractSegmentsFromParsedResponse(parsed);
             const matchedTranslations = resolveBatchTranslationMatches(translations, retryPayload);
 
+            const allPendingBudgetOnly = pendingSlice.every((globalIdx) => isOverDurationBudgetOnly(dialogueList[globalIdx], globalIdx));
             let batchApplied = 0;
             for (let k = 0; k < pendingSlice.length; k++) {
               const globalIdx = pendingSlice[k];
@@ -1722,6 +1807,8 @@ Return JSON ONLY matching this schema:
                 isSuspiciouslyShortKhmerTranslation(srcCn, prevKhmer)
               );
               const prevBookish = prevKhmer ? detectBookishKhmerIssues(prevKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
+              const wasOverBudgetOnly = isOverDurationBudgetOnly(targetSeg, globalIdx);
+              const prevCleanLen = String(prevKhmer || '').trim().length;
               const candKhmer = cleanKhmerDialogueText(t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '');
               const candBookish = candKhmer ? detectBookishKhmerIssues(candKhmer, { genre: effectiveGenre, isRecap: false, durationSec: targetSeg.duration }) : { totalHard: 0 };
               const issue = spokenIssue(srcCn, candKhmer);
@@ -1739,22 +1826,43 @@ Return JSON ONLY matching this schema:
                 });
                 continue;
               }
+              if (wasOverBudgetOnly) {
+                const candQuality = validateKhmerTranslationQuality(candKhmer, srcCn, targetSeg);
+                if (!candQuality.valid || candBookish.totalHard > 0 || isSuspiciouslyShortKhmerTranslation(srcCn, candKhmer)) {
+                  rejectedByGlobalIdx.set(globalIdx, { quality: buildOverBudgetQualityObj(globalIdx, prevKhmer), candidateKhmer: prevKhmer });
+                  continue;
+                }
+                if (candKhmer.length >= prevCleanLen) {
+                  rejectedByGlobalIdx.set(globalIdx, { quality: buildOverBudgetQualityObj(globalIdx, prevKhmer), candidateKhmer: prevKhmer });
+                  continue;
+                }
+              }
               const ok = applyTranslatedSegmentResult(targetSeg, t, payloadItem.maxKhmerWords, globalIdx, {
                 isFastOcrMode,
                 allowGrandparent: hasLockedGrandparentRelationship(seriesGlossary),
               });
               if (ok) {
-                rejectedByGlobalIdx.delete(globalIdx);
-                clearRescuedSegmentFailureState(targetSeg);
-                batchApplied++;
-                rescuedCount++;
+                if (isOverDurationBudget(targetSeg, globalIdx)) {
+                  rejectedByGlobalIdx.set(globalIdx, {
+                    quality: buildOverBudgetQualityObj(globalIdx, targetSeg.khmerTranslatedText),
+                    candidateKhmer: targetSeg.khmerTranslatedText,
+                  });
+                  if (wasOverBudgetOnly) {
+                    batchApplied++;
+                  }
+                } else {
+                  rejectedByGlobalIdx.delete(globalIdx);
+                  clearRescuedSegmentFailureState(targetSeg);
+                  batchApplied++;
+                  rescuedCount++;
+                }
               } else {
                 const qRes = validateKhmerTranslationQuality(candKhmer, srcCn, targetSeg);
                 rejectedByGlobalIdx.set(globalIdx, { quality: qRes, candidateKhmer: candKhmer });
               }
             }
 
-            if (batchApplied === pendingSlice.length) {
+            if (batchApplied === pendingSlice.length || (allPendingBudgetOnly && matchedTranslations.some(Boolean))) {
               break;
             }
             if (batchApplied > 0) {
@@ -1781,12 +1889,18 @@ Return JSON ONLY matching this schema:
             if (isQuotaOrRateLimitError(retryErr) || isTimeoutLikeError(retryErr)) {
               quotaDemotedModels.add(candidateModel);
               if (candidateModel === orderedRetryModels[orderedRetryModels.length - 1]) {
-                retryQuotaAborted = true;
+                sliceLastModelQuotaOrTimeout = true;
               }
             }
             console.warn(`[Stage 6 Mode A] Recovery retry batch ${rBatchNum}/${rTotalBatches} notice on '${candidateModel}': ${sanitizeStage6ErrorMsg(retryErr)}`);
           }
         }
+        if (!sliceSucceeded && sliceLastModelQuotaOrTimeout) {
+          roundHadSliceAllFailed = true;
+        }
+      }
+      if (!roundSucceededAny && roundHadSliceAllFailed) {
+        retryQuotaAborted = true;
       }
       }
 
@@ -1801,7 +1915,7 @@ Return JSON ONLY matching this schema:
       for (let idx = 0; idx < dialogueList.length; idx++) {
         const s = dialogueList[idx];
         const srcCn = String(s?.originalChineseText || s?.chineseText || s?.originalText || s?.spokenAudioText || '').trim();
-        if (!s || !needsStage6AutoRetry(s)) continue;
+        if (!s || !needsNonBudgetRetry(s)) continue;
         if (!srcCn) continue;
         if (s.translationWarning === 'TRANSLATION_FAILED') {
           stillMissingFailed.push(idx);
@@ -2095,6 +2209,26 @@ Return ONE JSON object ONLY:
     dialogueList = consistencyRes.segments;
     const consistencySummary = consistencyRes.stats;
 
+    // Honest duration-budget review pass (runs AFTER consistency pass so reviewNeeded is never erased).
+    // Keeps shortest valid meaning-preserving text and never drops/truncates lines or mutates manual text edits.
+    const overBudgetCueIds = [];
+    for (let idx = 0; idx < dialogueList.length; idx++) {
+      const seg = dialogueList[idx];
+      if (!seg || hasManualTextOverride(seg) || shouldSkipNonSpeechTts(seg)) continue;
+      const srcCn = String(seg.originalChineseText || seg.chineseText || seg.originalText || '').trim();
+      const kh = String(seg.khmerTranslatedText || '').trim();
+      if (!srcCn || !kh || isPlaceholderTranslationText(kh, srcCn, seg)) continue;
+      const budget = getSegBudget(idx, kh);
+      if (kh.length > budget.maxFitKhmerChars) {
+        const cueRef = seg.sourceCueId || seg.segmentId || seg.id || (idx + 1);
+        overBudgetCueIds.push(cueRef);
+        seg.reviewNeeded = true;
+        seg.translationWarning = seg.translationWarning || 'OVER_DURATION_BUDGET';
+        const warning = `OVER_DURATION_BUDGET: អត្ថបទខ្មែរ ${kh.length} តួអក្សរ វែងជាងដែនកំណត់ ${budget.maxFitKhmerChars} តួ (គោលដៅ ${budget.maxKhmerChars} តួ) សម្រាប់រយៈពេល ${budget.durationSec}s`;
+        seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
+      }
+    }
+
     const scriptSegments = dialogueList.map((s, idx) => createCanonicalSegment(s, idx, normMode));
     const finalTranslatedCount = scriptSegments.filter((s) => !isPlaceholderTranslationText(s.khmerTranslatedText, s.originalChineseText || s.chineseText || s.originalText || '', s) && s.translationStatus !== 'review_needed').length;
     const finalUntranslatedCount = scriptSegments.length - finalTranslatedCount;
@@ -2137,6 +2271,8 @@ Return ONE JSON object ONLY:
         unexpectedCueIds: strictMapping ? strictMapping.unexpectedSourceCueIds : [],
         mismatchedCueIds: strictMapping ? strictMapping.mismatchedOrderCueIds : [],
         invalidTranslationCueIds: strictMapping ? strictMapping.invalidTranslationCueIds : [],
+        overBudgetCount: overBudgetCueIds.length,
+        overBudgetCueIds,
         exactCueIdSetMatch: strictMapping ? strictMapping.exactCueIdSetMatch : null,
         translationCompletenessPct,
         oneToOneMappingValid,

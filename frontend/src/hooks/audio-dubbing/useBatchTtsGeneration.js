@@ -116,6 +116,13 @@ export function useBatchTtsGeneration({
   };
 
   const applyBatchProgressStatus = (result, validSegments, skippedEmptyCount, failedCount) => {
+    if (result.reviewNeeded) {
+      setAudioProgress(100);
+      setAudioStage(result.summaryMessage);
+      setAudioOutdated(true);
+      setAudioGenerated(false);
+      return;
+    }
     if (failedCount > 0) {
       const completedCount = Math.max(0, validSegments.length - failedCount);
       const partialPct = validSegments.length > 0 ? Math.round((completedCount / validSegments.length) * 100) : 0;
@@ -135,11 +142,11 @@ export function useBatchTtsGeneration({
     const updatedMap = new Map((result.segments || []).map((s) => [String(s.id), s]));
     const mergedSegments = (scriptData?.segments || []).map((s) => updatedMap.get(String(s.id)) || s);
     const failedCount = Number(result?.failedCount || 0);
-    const hasFailures = failedCount > 0;
+    const hasFailures = result.reviewNeeded || failedCount > 0;
 
     if (targetEpisodeId && targetEpisodeId !== activeTtsEpisodeRef.current) {
       console.log(`[Stale TTS Guard] Dropping audio state overwrite for episode ${targetEpisodeId} (active is ${activeTtsEpisodeRef.current})`);
-      if (onSaveEpisodeBackground) {
+      if (onSaveEpisodeBackground && !result.placementChecked) {
         onSaveEpisodeBackground(targetEpisodeId, {
           scriptData: { ...scriptData, segments: mergedSegments, updatedAt: Date.now() },
           fullAudioPath: result.fullAudioPath,
@@ -157,8 +164,13 @@ export function useBatchTtsGeneration({
       if (!prev?.segments) return prev;
       return {
         ...prev,
-        segments: prev.segments.map((s) => mergeBatchResultIntoSegment(s, updatedMap.get(String(s.id)), activeVoiceId)),
-        updatedAt: Date.now(),
+        segments: prev.segments.map((s) => {
+          if (!result.placementChecked) return mergeBatchResultIntoSegment(s, updatedMap.get(String(s.id)), activeVoiceId);
+          const original = scriptData.segments.find(item => String(item.id) === String(s.id));
+          return original === s || JSON.stringify(original) === JSON.stringify(s) ? updatedMap.get(String(s.id)) || s : s;
+        }),
+        ...(result.placementChecked ? { autoFitted: !result.reviewNeeded, autoFitVersion: "decoded_slots_v1" } : {}),
+        updatedAt: result.updatedAt ?? Date.now(),
       };
     });
     setFullAudioPath(result.fullAudioPath);
@@ -230,7 +242,8 @@ export function useBatchTtsGeneration({
 
       const isZeroGeminiTts = detectZeroGeminiTts(scriptData, validSegments);
       const result = await generateAudioApi({
-        segments: validSegments,
+        segments: targetEpisodeId ? scriptData.segments : validSegments,
+        fitScriptSlots: Boolean(targetEpisodeId),
         voiceId: activeVoiceId,
         speed: activeSpeed,
         speakerMap,

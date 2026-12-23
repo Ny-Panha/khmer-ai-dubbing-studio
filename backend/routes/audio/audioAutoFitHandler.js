@@ -4,18 +4,20 @@ const {
   isSafeUploadPath,
   sanitizeProjectName,
   sanitizeEpisodeId,
-  resolveMediaFile,
 } = require("../../utils/pathUtils");
 const {
   AUTOFIT_MAX_SPEED,
   MAX_NATURAL_SPEED,
   DEFAULT_BREATHING_GAP_SEC,
-  stripUrlQuery,
   resolveSegmentBaseAudioDuration,
   computeTwoStageAutoFitPlacement,
 } = require("../../utils/autoFitPlacement");
 const { parseTimeToSec, getMediaDuration } = require("../../services/ffmpegService");
+const { verifyAudioFileProvenance } = require("../../services/ttsService");
 const { parseMp3DurationFast } = require("../../utils/mp3Duration");
+const { isSegmentMuted, isSegmentSkipTts } = require("../../models/segmentModel");
+const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
+const { decodedFileDuration, renderSlotAudio } = require("../../services/ffmpeg/autoFitSlotAudio");
 const { getUploadsDir, firstTruthy } = require("./audioHelpers");
 const {
   resolveAutoFitSegmentAudioPath,
@@ -50,17 +52,20 @@ function buildAutoFitWorkItems(updatedSegments, targetSet, isAllowedAutoFitAudio
   const workItems = [];
   for (let i = 0; i < updatedSegments.length; i++) {
     const seg = { ...updatedSegments[i] };
+    if (isSegmentMuted(seg) || isSegmentSkipTts(seg) || shouldSkipNonSpeechTts(seg)) continue;
     if (targetSet && !targetSet.has(String(seg.id ?? i))) continue;
     const resolvedAudio = resolveAutoFitSegmentAudioPath(seg, scope, isAllowedAutoFitAudioPath);
-    if (!resolvedAudio) continue;
-    const slotStart = typeof seg.startSec === "number" ? seg.startSec : parseTimeToSec(seg.start, i * 4);
-    const slotEnd = typeof seg.endSec === "number" ? seg.endSec : parseTimeToSec(seg.end, slotStart + 2.5);
+    if (!resolvedAudio || seg._failed || seg.audioOutdated || ["error", "failed"].includes(seg.ttsStatus)) continue;
+    const slotStart = typeof seg.startSec === "number" ? seg.startSec : parseTimeToSec(seg.startTime ?? seg.start, NaN);
+    const slotEnd = typeof seg.endSec === "number" ? seg.endSec : parseTimeToSec(seg.endTime ?? seg.end, NaN);
+    if (!Number.isFinite(slotStart) || !Number.isFinite(slotEnd) || slotStart < 0 || slotEnd <= slotStart) continue;
     workItems.push({
       idx: i,
       seg,
       resolvedAudio,
       slotStart,
-      slotDur: Math.max(0.2, slotEnd - slotStart),
+      slotEnd,
+      slotDur: slotEnd - slotStart,
       currentDur: resolveSegmentBaseAudioDuration(seg, Math.max(0.2, slotEnd - slotStart)),
     });
   }
@@ -93,46 +98,10 @@ async function getAutoFitAudioDuration(filePath, durationProbe = getMediaDuratio
   return durationProbe(filePath);
 }
 
-async function restoreRawBaseAudioIfSafe(seg, resolvedAudio, priorFileSpeed, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration, scope = null) {
-  const rawCandidate = seg.rawAudioPath ? stripUrlQuery(seg.rawAudioPath) : null;
-  const rawScope = rawCandidate && !path.isAbsolute(rawCandidate) && !/^[/\\]?uploads[/\\]/i.test(rawCandidate)
-    ? (scope || {})
-    : {};
-  const resolvedRawCandidate = rawCandidate ? resolveMediaFile(rawCandidate, rawScope) : null;
-  const cleanBasePath = (
-    resolvedRawCandidate &&
-    isAllowedAutoFitAudioPath(resolvedRawCandidate) &&
-    fs.existsSync(resolvedRawCandidate)
-  ) ? resolvedRawCandidate : null;
-
-  const canRestore = Boolean(
-    cleanBasePath &&
-    isAllowedAutoFitAudioPath(resolvedAudio) &&
-    path.resolve(cleanBasePath) !== path.resolve(resolvedAudio) &&
-    priorFileSpeed > 1.01
-  );
-  if (!canRestore) return { restored: false, fileDur: null };
-
-  try {
-    fs.copyFileSync(cleanBasePath, resolvedAudio);
-    const rawDur = await getAutoFitAudioDuration(resolvedAudio, durationProbe);
-    if (rawDur && rawDur > 0) return { restored: true, fileDur: rawDur };
-  } catch (_err) {
-    return { restored: false, fileDur: null };
-  }
-  return { restored: false, fileDur: null };
-}
-
 async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationProbe = getMediaDuration, scope = null) {
   const { seg, resolvedAudio, slotDur } = item;
   const probedBefore = await getAutoFitAudioDuration(resolvedAudio, durationProbe).catch(() => null);
   const initialFileSpeed = inferAudioFileSpeed(seg, probedBefore || 0);
-  const restoredRes = await restoreRawBaseAudioIfSafe(seg, resolvedAudio, initialFileSpeed, isAllowedAutoFitAudioPath, durationProbe, scope);
-
-  if (restoredRes.restored && restoredRes.fileDur > 0) {
-    const dur = r3(restoredRes.fileDur);
-    return { baseDur: dur, fileSpeed: 1.0, fileDur: dur, restoredRawAudio: true };
-  }
   if (probedBefore && probedBefore > 0) {
     const fileDur = r3(probedBefore);
     return { baseDur: r3(fileDur * initialFileSpeed), fileSpeed: initialFileSpeed, fileDur, restoredRawAudio: false };
@@ -142,10 +111,9 @@ async function probeSingleAutoFitItem(item, isAllowedAutoFitAudioPath, durationP
   return { baseDur: fallbackBase, fileSpeed: fallbackFileSpeed, fileDur: r3(fallbackBase / fallbackFileSpeed), restoredRawAudio: false };
 }
 
-async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedAutoFitAudioPath = null, scope = null) {
+async function probeAutoFitDurationsInParallel(workItems, abortState) {
   const probedMap = new Map();
   if (workItems.length === 0) return probedMap;
-  const allowCheck = typeof isAllowedAutoFitAudioPath === "function" ? isAllowedAutoFitAudioPath : () => false;
 
   let probeCursor = 0;
   const probeWorkers = Math.min(8, workItems.length);
@@ -153,9 +121,13 @@ async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedA
     Array.from({ length: probeWorkers }, async () => {
       while (probeCursor < workItems.length && !abortState.aborted) {
         const item = workItems[probeCursor++];
-        const timing = await probeSingleAutoFitItem(item, allowCheck, getMediaDuration, scope);
-        item.currentDur = timing.baseDur;
-        probedMap.set(item.idx, timing);
+        const provenance = verifyAudioFileProvenance(item.resolvedAudio);
+        const fileSpeed = Number(provenance.valid ? provenance.meta.appliedSpeed : item.seg.audioFileSpeed ?? 1);
+        const fileDur = await decodedFileDuration(item.resolvedAudio).catch(() => null);
+        if (fileDur > 0 && fileSpeed > 0) {
+          item.currentDur = fileDur * fileSpeed;
+          probedMap.set(item.idx, { baseDur: item.currentDur, fileSpeed, fileDur });
+        }
       }
     })
   );
@@ -163,18 +135,22 @@ async function probeAutoFitDurationsInParallel(workItems, abortState, isAllowedA
 }
 
 const VOICE_IDENTITY_FIELDS = [
-  "voiceId", "khmerVoiceId", "voice", "voiceOverride", "speaker", "speakerId",
-  "gender", "voiceGender", "speakerGender", "voiceAssignmentSource",
+  "voiceId", "khmerVoiceId", "voice", "voiceOverride", "speaker", "speakerName", "speakerId",
+  "characterId", "gender", "voiceGender", "speakerGender", "voiceAssignmentSource",
+  "genderSource", "manualCharacterOverridden", "speakerStatus", "speakerVerified",
+  "speakerReviewNeeded", "voiceLabel", "avatar", "badgeColor", "manualTextOverridden",
 ];
 const STALE_AUDIO_BASE_FIELDS = [
-  "rawAudioPath", "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
+  "rawAudioPath", "rawAudioFile", "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
   "audioFileSpeed", "audioFileDurationSec",
 ];
+const SHORTEN_CHUNK_SIZE = 8;
+const SHORTEN_MAX_TOTAL = 40;
 
 /**
  * Items whose voice is still longer than the script slot even at the speed cap.
  */
-function findTooLongAutoFitItems(workItems, probedMap, cap = AUTOFIT_MAX_SPEED, toleranceSec = 0.02) {
+function findTooLongAutoFitItems(workItems, probedMap, cap = AUTOFIT_MAX_SPEED, toleranceSec = 0) {
   const tooLong = [];
   for (const item of workItems) {
     const base = Number(probedMap.get(item.idx)?.baseDur);
@@ -184,54 +160,183 @@ function findTooLongAutoFitItems(workItems, probedMap, cap = AUTOFIT_MAX_SPEED, 
   return tooLong;
 }
 
+async function measureItemsAtCap(workItems, probedMap, cap, signal) {
+  const segments = workItems.map(it => ({
+    ...it.seg, startSec: it.slotStart, endSec: it.slotEnd, audioStartSec: it.slotStart,
+    audioPath: it.resolvedAudio, speed: cap, audioFileSpeed: probedMap.get(it.idx)?.fileSpeed,
+  }));
+  const { rows } = await renderSlotAudio(segments, null, { signal });
+  return new Map(rows.map(row => {
+    const item = workItems[row.index];
+    row.requiresShortening = row.reasons.includes("past_slot") ||
+      probedMap.get(item.idx)?.baseDur > cap * item.slotDur + 1e-9;
+    return [item.idx, row];
+  }));
+}
+
+async function verifyAutoFitPlacement(result, capMeasurements, cap, resolveAudio, targetSet, signal) {
+  // The estimated speed can miss by several milliseconds after FFmpeg's tempo filter.
+  // Try the measured cap locally before asking for a rewrite or marking a slot for review.
+  const inputs = result.segments.map(seg => ({ ...seg, audioPath: resolveAudio(seg) }));
+  let { rows } = await renderSlotAudio(inputs, null, { signal });
+  // FFmpeg atempo works in sample windows. Correct only a measured residual, then
+  // use the already-measured cap if that smaller correction still cannot fit.
+  for (let pass = 0; pass < 2; pass++) {
+    let changed = false;
+    for (const row of rows) {
+      const i = row.index;
+      const measured = capMeasurements.get(i);
+      if (!row.reasons.includes("past_slot") || !measured?.frames || !result.segments[i]._wasAutoFitted ||
+          inputs[i].speed >= cap || measured.duration >= row.duration) continue;
+      const corrected = Math.ceil(1000 * inputs[i].speed * row.duration / (row.slotEnd - row.slotStart)) / 1000;
+      const speed = pass === 0 ? Math.min(cap, corrected) : cap;
+      inputs[i].speed = result.segments[i].appliedSpeed = result.segments[i].speed = speed;
+      changed = true;
+    }
+    if (!changed) break;
+    ({ rows } = await renderSlotAudio(inputs, null, { signal }));
+  }
+  // Only accepted takes occupy the lane. An overlong proposal cannot displace its next cue.
+  let placedEnd = 0;
+  result.reviewCues = [];
+  for (const row of rows) {
+    const reasons = row.reasons.filter(reason => reason !== "overlap");
+    if (capMeasurements.get(row.index)?.requiresShortening && !reasons.includes("past_slot")) {
+      reasons.push("required_speed_exceeds_cap");
+    }
+    if (row.frames && row.start < placedEnd - 1e-9) reasons.push("overlap");
+    if (reasons.length) result.reviewCues.push({ id: row.id, reasons });
+    else placedEnd = row.end;
+    row.placementReasons = reasons;
+  }
+  result.tooLongCount = rows.filter(row => row.reasons.includes("past_slot")).length;
+  result.remainingOverlapsCount = rows.filter(row => row.overlapSec > 0).length;
+  for (const row of rows) {
+    const seg = result.segments[row.index];
+    if (targetSet && !targetSet.has(String(seg.id ?? row.index))) continue;
+    seg.slotPlacementBlocked = row.placementReasons.length > 0;
+    seg.autoFitReviewReasons = row.placementReasons;
+    seg.autoFitStatus = row.reasons.includes("past_slot") ? "too_long" : row.placementReasons.length ? "review" : "fit";
+    seg.audioOverrun = row.reasons.includes("past_slot");
+    if (row.frames) {
+      seg.audioEndSec = row.end;
+      seg.audioDurationSec = seg.audioDuration = seg.finalAudioDuration = row.duration;
+      if (seg.audioOverrun) seg.overflowSec = row.end - row.slotEnd;
+      if (!seg.slotPlacementBlocked && seg._wasAutoFitted) {
+        delete seg.overflowSec;
+        seg.safetyMarginSec = row.slotEnd - row.end;
+        seg.overlapRisk = "LOW";
+        seg.overlapPreventionStatus = "SAFE";
+        seg.syncWarning = null;
+      }
+    }
+  }
+  result.speedAdjustedCount = rows.filter(row => row.speed > 1 && result.segments[row.index]._wasAutoFitted).length;
+}
+
 /**
  * Shorten Khmer text + regenerate TTS ONLY for clips that cannot fit their own script slot at the cap.
- * Voice identity (boy/girl voice, speaker) is always restored from the original segment.
- * Returns the ids that were regenerated (caller re-probes them). Non-fatal.
+ * Chunks items into bounded batches so one timeout never aborts an entire episode.
+ * Voice identity (boy/girl voice, speaker) is always restored from the original segment,
+ * and regenerated file speed is preserved to prevent hidden double-speed stacking.
+ * Returns the indices that were regenerated (caller re-probes them). Non-fatal.
  */
 async function shortenTooLongAutoFitSegments(segments, tooLongItems, probedMap, opts = {}) {
-  const { shortenFn, aiClient, audioDir, cap = AUTOFIT_MAX_SPEED, ttsOptions = {} } = opts;
+  const {
+    shortenFn,
+    aiClient,
+    audioDir,
+    cap = AUTOFIT_MAX_SPEED,
+    ttsOptions = {},
+    chunkSize = SHORTEN_CHUNK_SIZE,
+    maxTotal = SHORTEN_MAX_TOTAL,
+    shouldAbort = null,
+    signal = null,
+  } = opts;
   const regeneratedIdx = [];
   if (!tooLongItems.length || typeof shortenFn !== "function" || !aiClient || !audioDir) return regeneratedIdx;
-  const flagged = new Map(tooLongItems.map((it) => [it.idx, it]));
-  const temp = segments.map((seg, i) => {
-    const item = flagged.get(i);
-    if (!item) return { ...seg, userOverridden: true };
-    const base = Number(probedMap.get(i)?.baseDur);
-    return {
-      ...seg,
-      userOverridden: false,
-      userCustomSpeed: false,
-      audioStartSec: item.slotStart,
-      startSec: item.slotStart,
-      availableSlotDuration: item.slotDur,
-      slotDuration: item.slotDur,
-      finalAudioDuration: r3(base / cap),
-    };
-  });
-  try {
-    const res = await shortenFn({
-      segments: temp, audioDir, aiClient, maxOverflowThresholdSec: 0.02, maxSegments: 40, ttsOptions,
+  const eligible = tooLongItems.filter((it) => {
+    const orig = segments[it.idx];
+    if (!orig) return false;
+    return !(orig.userOverridden || orig.userShifted || orig.manualTextOverride || orig.userCustomSpeed || orig.userTrimmed || Number(orig.audioOffset || 0) !== 0 || orig.manualTextOverridden || orig.translationSource === "manual");
+  }).slice(0, Math.max(1, Number(maxTotal) || SHORTEN_MAX_TOTAL));
+  if (!eligible.length) return regeneratedIdx;
+
+  const safeChunkSize = Math.max(1, Math.min(SHORTEN_CHUNK_SIZE, Number(chunkSize) || SHORTEN_CHUNK_SIZE));
+  const failedModels = new Set();
+  let preferredModel = null;
+  const mergedTtsOptions = {
+    autoStretch: false,
+    compareBaseDur: true,
+    honorResolvedVoice: true,
+    autoShortenTimeoutMs: 10000,
+    ...ttsOptions,
+    failedModels,
+    onModelFailed: (m) => { if (m) failedModels.add(m); },
+  };
+
+  for (let offset = 0; offset < eligible.length; offset += safeChunkSize) {
+    if (signal?.aborted || (typeof shouldAbort === "function" && shouldAbort())) break;
+    const chunk = eligible.slice(offset, offset + safeChunkSize);
+    const flagged = new Map(chunk.map((it) => [it.idx, it]));
+    const temp = segments.map((seg, i) => {
+      const item = flagged.get(i);
+      if (!item) return { ...seg, userOverridden: true };
+      const base = Number(probedMap.get(i)?.baseDur);
+      return {
+        ...seg,
+        userOverridden: false,
+        userCustomSpeed: false,
+        audioStartSec: item.slotStart,
+        startSec: item.slotStart,
+        endSec: Number.isFinite(item.slotEnd) ? item.slotEnd : r3(item.slotStart + item.slotDur),
+        availableSlotDuration: item.slotDur,
+        slotDuration: item.slotDur,
+        baseAudioDurationSec: base > 0 ? base : seg.baseAudioDurationSec,
+        rawAudioDurationSec: base > 0 ? base : seg.rawAudioDurationSec,
+        finalAudioDuration: item.capDuration ?? base / cap,
+        overflowSec: Math.max(0, (item.capDuration ?? base / cap) - item.slotDur),
+      };
     });
-    for (const [i, item] of flagged) {
-      const out = res?.segments?.[i];
-      if (!out || out === temp[i] || out.autoShortenedFrom === undefined) continue;
-      const orig = segments[i];
-      const merged = { ...out };
-      for (const f of VOICE_IDENTITY_FIELDS) {
-        if (orig[f] === undefined) delete merged[f]; else merged[f] = orig[f];
+    try {
+      const res = await shortenFn({
+        segments: temp,
+        audioDir,
+        aiClient,
+        modelName: preferredModel,
+        maxOverflowThresholdSec: 0,
+        maxSegments: chunk.length,
+        signal,
+        ttsOptions: mergedTtsOptions,
+      });
+      if (res?.modelUsed) {
+        preferredModel = res.modelUsed;
+        failedModels.delete(res.modelUsed);
       }
-      if (orig.userOverridden === undefined) delete merged.userOverridden; else merged.userOverridden = orig.userOverridden;
-      if (orig.startSec === undefined) delete merged.startSec; else merged.startSec = orig.startSec;
-      merged.audioStartSec = item.slotStart;
-      for (const f of STALE_AUDIO_BASE_FIELDS) delete merged[f];
-      merged.speed = 1.0;
-      merged.appliedSpeed = 1.0;
-      segments[i] = merged;
-      regeneratedIdx.push(i);
+      for (const [i, item] of flagged) {
+        const out = res?.segments?.[i];
+        if (!out || out === temp[i] || out.autoShortenedFrom === undefined) continue;
+        const orig = segments[i];
+        const merged = { ...out };
+        for (const f of VOICE_IDENTITY_FIELDS) {
+          if (orig[f] === undefined) delete merged[f]; else merged[f] = orig[f];
+        }
+        if (orig.userOverridden === undefined) delete merged.userOverridden; else merged.userOverridden = orig.userOverridden;
+        if (orig.startSec === undefined) delete merged.startSec; else merged.startSec = orig.startSec;
+        if (orig.endSec === undefined) delete merged.endSec; else merged.endSec = orig.endSec;
+        merged.audioStartSec = item.slotStart;
+        const regenFileSpeed = Number(out.audioFileSpeed ?? out.appliedSpeed ?? 1);
+        if (!(regenFileSpeed > 0 && regenFileSpeed <= cap)) continue;
+        for (const f of STALE_AUDIO_BASE_FIELDS) delete merged[f];
+        merged.audioFileSpeed = regenFileSpeed;
+        merged.speed = regenFileSpeed;
+        merged.appliedSpeed = regenFileSpeed;
+        segments[i] = merged;
+        regeneratedIdx.push(i);
+      }
+    } catch (err) {
+      console.warn(`[Auto-Fit] shorten chunk ${Math.floor(offset / safeChunkSize) + 1} skipped: ${err?.message || err}`);
     }
-  } catch (err) {
-    console.warn(`[Auto-Fit] shorten pass skipped: ${err?.message || err}`);
   }
   return regeneratedIdx;
 }
@@ -259,12 +364,13 @@ function runTwoStageAutoFitPass(updatedSegments, probedMap, ctx) {
     });
   }
 
+  const tooLongNote = placementRes.tooLongCount > 0 ? ` • វែងលើស ${placementRes.tooLongCount} ឃ្លា` : "";
   appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
     current: placementRes.segments.length,
     fittedCount: placementRes.fittedCount,
     progress: 86,
-    message: `⚡ Auto-Fit 2-Stage: ពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា • រុញ Ripple ${placementRes.rippledCount} ឃ្លា លើ VOICE 1`,
-    logMessage: `🎯 2-Stage VOICE 1: ពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា (<= ${maxNaturalSpeed.toFixed(2)}x) • Ripple ${placementRes.rippledCount} ឃ្លា • ជាន់គ្នា = ${placementRes.remainingOverlapsCount}`,
+    message: `⚡ Auto-Fit Slot-Lock: ពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា (<= ${maxNaturalSpeed.toFixed(2)}x)${tooLongNote}`,
+    logMessage: `🎯 Slot-Lock VOICE 1: ពន្លឿន ${placementRes.speedAdjustedCount} ឃ្លា (<= ${maxNaturalSpeed.toFixed(2)}x) • វែងលើស = ${placementRes.tooLongCount} • ជាន់គ្នា = ${placementRes.remainingOverlapsCount}`,
   });
 
   return placementRes;
@@ -277,6 +383,8 @@ module.exports = {
   probeSingleAutoFitItem,
   probeAutoFitDurationsInParallel,
   findTooLongAutoFitItems,
+  measureItemsAtCap,
+  verifyAutoFitPlacement,
   shortenTooLongAutoFitSegments,
   runTwoStageAutoFitPass,
 };

@@ -438,6 +438,12 @@ async function handleBatchSegmentsTts(req, res, ctx) {
   const { seriesMeta, seriesSpeakerMap } = isEpisode && cleanSeries
     ? await loadBatchSeriesContextAsync(cleanSeries, cleanEpisode)
     : { seriesMeta: null, seriesSpeakerMap: {} };
+  const stored = seriesMeta?.episodes?.find(ep => String(ep.id) === String(cleanEpisode));
+  if (stored?.scriptData?.segments?.length && inputSegments.length === stored.scriptData.segments.length &&
+      inputSegments.every((s, i) => String(s.id) === String(stored.scriptData.segments[i].id))) {
+    return require("./generateEpisodeVoice").generateEpisodeVoice(req, res, ctx, stored);
+  }
+  if (req.body.fitScriptSlots) return res.status(409).json({ error: "Episode script changed. Reload before generating voice." });
   const segments = reconcileCharacterVoices(inputSegments, seriesSpeakerMap).segments;
   const { fullAudioPath, relAudioUrl } = resolveBatchPaths(dirCtx);
 

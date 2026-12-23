@@ -293,6 +293,7 @@ async function runEpisodePipeline({
 
   const ttsResult = await generateSegmentTTS({
     segments: preTtsTiming.timedSegments,
+    fitScriptSlots: true,
     audioDir,
     defaultVoiceId,
     speakerRegistry,
@@ -319,15 +320,10 @@ async function runEpisodePipeline({
   });
 
   // =========================================================================
-  // STAGE 8 (PASS 2 - Post-TTS): Re-sync Subtitle End Times with Actual Audio
-  // =========================================================================
-  checkAbortSignal(signal, 'stage8_validateSubtitleTiming_postTTS');
-  notifyProgress(8, 'stage8_postTtsSync', 94, 'កំពុងផ្គូផ្គងពេលវេលាអក្សររត់ឱ្យស៊ីគ្នាជាមួយប្រវែងសំឡេង TTS ជាក់ស្តែង...');
-
-  const finalTiming = await validateSubtitleTiming({
-    segments: ttsResult.segmentsWithAudio,
-    durationSec,
-  });
+  // Voice placement already verified the pre-TTS script slots. Never stretch them to match the voice.
+  checkAbortSignal(signal, 'stage9_generateSegmentTTS');
+  const finalTiming = { ...preTtsTiming, timedSegments: ttsResult.segmentsWithAudio };
+  const voiceReview = !ttsResult.ttsReport.isComplete;
 
   trySaveStageCheckpoint({
     jobId,
@@ -353,7 +349,7 @@ async function runEpisodePipeline({
     videoPath: ingestCtx.videoPath,
     segments: finalTiming.timedSegments,
     episodeDir,
-    exportOptions,
+    exportOptions: voiceReview ? { ...exportOptions, renderVideo: false } : exportOptions,
     jobId,
     seriesId: safeSeriesId,
     episodeId: safeEpisodeId,
@@ -361,12 +357,14 @@ async function runEpisodePipeline({
     baseUploadsDir,
   });
 
-  notifyProgress(10, 'completed', 100, 'ដំណើរការបកប្រែ និងផលិតវីដេអូត្រូវបានបញ្ចប់ដោយជោគជ័យ!');
+  if (voiceReview) notifyProgress(10, 'review_needed', 100, 'សូមពិនិត្យសំឡេងមុនពេល Export');
+  else notifyProgress(10, 'completed', 100, 'ដំណើរការបកប្រែ និងផលិតវីដេអូត្រូវបានបញ្ចប់ដោយជោគជ័យ!');
 
   return {
     jobId,
     seriesId: safeSeriesId,
     episodeId: safeEpisodeId,
+    reviewNeeded: voiceReview,
     mode: scriptGeneration.mode,
     detectedGenre: scriptGeneration.detectedGenre,
     summary: scriptGeneration.summary,

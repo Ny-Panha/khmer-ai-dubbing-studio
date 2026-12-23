@@ -30,7 +30,7 @@ const {
   buildAutoFitStepLog,
 } = require("./autoFitSegmentHelpers");
 
-function countRemainingSpokenOverlaps(out, spoken, gapTolerance = 0.01) {
+function countRemainingSpokenOverlaps(out, spoken, gapTolerance = 0) {
   let overlaps = 0;
   for (let k = 0; k < spoken.length - 1; k++) {
     const curSeg = out[spoken[k].origIdx];
@@ -153,9 +153,11 @@ function promoteNonCollidingClipsToMainTrack(segments = [], { gapTolerance = 0.0
 
     seg.trackRow = 0;
     seg.trackId = "voice-1";
-    seg.audioOverrun = false;
-    delete seg.overrunRatio;
-    delete seg.overflowSec;
+    if (seg.autoFitStatus !== "too_long") {
+      seg.audioOverrun = false;
+      delete seg.overrunRatio;
+      delete seg.overflowSec;
+    }
     track1Intervals.push({ origIdx: entry.origIdx, start, end });
     promotedIndices.push(entry.origIdx);
 
@@ -270,6 +272,8 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
     remainingOverlapsCount: 0,
     clearedFlagCount: 0,
     changedCount: 0,
+    tooLongCount: 0,
+    tooLongIndices: [],
     stepLogs: [],
   };
   if (!Array.isArray(segments) || segments.length === 0) return empty;
@@ -296,7 +300,7 @@ function computeTwoStageAutoFitPlacement(segments = [], options = {}) {
     const cur = spoken[k];
     const seg = out[cur.origIdx];
     const isTargeted = !ctx.targetSet || ctx.targetSet.has(String(seg.id ?? cur.origIdx));
-    if (!isTargeted) {
+    if (!isTargeted || (ctx.probedMap && !ctx.probedMap.has(cur.origIdx)) || seg._failed || seg.audioOutdated || ["failed", "error"].includes(seg.ttsStatus) || seg.userShifted || seg.userCustomSpeed || seg.userTrimmed || Number(seg.audioOffset || 0) !== 0) {
       const existingEnd = resolveUntargetedEnd(seg, cur);
       prevPlacedEnd = prevPlacedEnd === null ? existingEnd : Math.max(prevPlacedEnd, existingEnd);
       continue;

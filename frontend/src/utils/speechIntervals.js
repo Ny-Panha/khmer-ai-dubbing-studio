@@ -363,7 +363,7 @@ export function findIntervalAtTime(intervals, time) {
   while (low <= high) {
     const mid = (low + high) >> 1;
     const interval = intervals[mid];
-    if (time >= interval.start && time <= interval.end) return true;
+    if (time >= interval.start && time < interval.end) return true;
     if (time < interval.start) high = mid - 1;
     else low = mid + 1;
   }

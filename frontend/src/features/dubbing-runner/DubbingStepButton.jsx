@@ -4,6 +4,7 @@ import { useDubbingFeature } from './useDubbingFeature';
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  hasVerifiedVoicePlacement,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
 } from '../../components/dashboard/geminiRouteHelpers';
@@ -51,7 +52,7 @@ export default function DubbingStepButton({
     if (!singleEp) return false;
     if (step === 'translate') return checkEpisodeHasScript(singleEp);
     if (step === 'voice') {
-      const hasAudio = checkEpisodeHasAudioReady(singleEp, null, null);
+      const hasAudio = hasVerifiedVoicePlacement(singleEp);
       if (!hasAudio) return false;
       const segs = singleEp.scriptData?.segments || [];
       const hasUnresolved = segs.some((s) => {
@@ -67,7 +68,7 @@ export default function DubbingStepButton({
     if (step === 'all3') {
       return (
         checkEpisodeHasScript(singleEp) &&
-        checkEpisodeHasAudioReady(singleEp, null, null) &&
+        hasVerifiedVoicePlacement(singleEp) &&
         checkEpisodeHasDemucsReady(singleEp, null, null)
       );
     }

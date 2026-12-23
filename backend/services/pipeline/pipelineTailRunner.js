@@ -7,7 +7,7 @@ const {
   buildOcrOnlySegments,
 } = require('./pipelineTypes');
 const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
-const { restoreScriptCorrections, applyFastVoiceEvidence, contextualizePitch } = require('./fastScriptVoice');
+const { restoreScriptCorrections, applyFastVoiceEvidence } = require('./fastScriptVoice');
 const { scriptCompletionDetails } = require('./scriptReview');
 const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
@@ -205,7 +205,6 @@ async function enrichAndIdentifySpeakers({
   onSpeakerLog = null,
   logContext = 'Pipeline',
   trackRunningMap = false,
-  enableVisualSpeakerId = false,
 }) {
   let updatedCues = cues;
   let speakerIdentificationCalls = 0;
@@ -215,7 +214,7 @@ async function enrichAndIdentifySpeakers({
   let speakerIdMs = 0;
   const f0Start = Date.now();
 
-  if (!videoPath || !Array.isArray(updatedCues) || updatedCues.length === 0) {
+  if (effectiveMode === GENERATION_MODES.FAST_OCR || !videoPath || !Array.isArray(updatedCues) || updatedCues.length === 0) {
     return {
       cues: updatedCues,
       speakerIdentificationCalls,
@@ -227,21 +226,13 @@ async function enrichAndIdentifySpeakers({
     };
   }
 
-  const pitchOnly = effectiveMode === GENERATION_MODES.FAST_OCR && !enableVisualSpeakerId;
-  if (pitchOnly) {
-    updatedCues = cues.map(cue => ({ ...cue }));
-    speakerIdentificationStats = { visualSkipped: true, method: 'pitch_scan' };
-    onSpeakerLog?.('Script Fast: scanning voice pitch');
-  }
   try {
     const pitchStart = Date.now();
     const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
-    if (pitchOnly) pitchOpts.measureLevel = true;
     await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
-    if (pitchOnly) contextualizePitch(updatedCues);
     acousticMs = Date.now() - pitchStart;
 
-    if (!pitchOnly && effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
+    if (effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
       const spkStart = Date.now();
       const spkRes = await identifySpeakersForCues({
         cues: updatedCues,
@@ -276,15 +267,6 @@ async function enrichAndIdentifySpeakers({
       }
     }
 
-    if (effectiveMode === GENERATION_MODES.FAST_OCR) {
-      const maleCount = updatedCues.filter((s) => s.acousticGender === 'male').length;
-      const femaleCount = updatedCues.filter((s) => s.acousticGender === 'female').length;
-      const voicedCues = updatedCues.filter((s) => s.acousticF0 > 0);
-      const avgF0 = voicedCues.length > 0
-        ? Math.round(voicedCues.reduce((acc, c) => acc + c.acousticF0, 0) / voicedCues.length)
-        : 0;
-      console.log(`[${logContext}] 🎙️ Script Fast Acoustic F0 Pitch: Male=${maleCount} cues, Female=${femaleCount} cues (avg F0: ${avgF0}Hz)`);
-    }
   } catch (err) {
     if (err?.name === 'AbortError' || signal?.aborted) throw err;
     console.warn(`[${logContext}] Speaker/Pitch notice:`, err.message);
@@ -625,6 +607,9 @@ async function finalizeStages6To10AndPersist({
     const ttsRes = await generateSegmentTTS({
       segments: finalizedSegments,
       audioDir: ingestResult.audioDir,
+      seriesId: resolvedSeriesId,
+      episodeId: resolvedEpisodeId,
+      fitScriptSlots: true,
       defaultVoiceId: 'km-KH-PisethNeural',
       forceRegen: false,
       signal,
@@ -700,8 +685,8 @@ async function finalizeStages6To10AndPersist({
     ` | OCR=${step1Timing.stages.ocrSec.toFixed(1)}s` +
     ` | ASR=${step1Timing.stages.asrSec.toFixed(1)}s` +
     ` | Reconcile=${step1Timing.stages.reconcileSec.toFixed(1)}s` +
-    ` | Acoustic=${step1Timing.stages.acousticSec.toFixed(1)}s` +
-    ` | SpeakerID=${step1Timing.stages.speakerIdSec.toFixed(1)}s` +
+    (isFastScriptMode ? '' : ` | Acoustic=${step1Timing.stages.acousticSec.toFixed(1)}s` +
+    ` | SpeakerID=${step1Timing.stages.speakerIdSec.toFixed(1)}s`) +
     ` | Translate=${step1Timing.stages.translateSec.toFixed(1)}s` +
     ` | GeminiCalls=${step1Timing.geminiCalls} (OCR=${step1Timing.ocrCalls}, SpkID=${step1Timing.speakerIdCalls}, Trans=${step1Timing.translationCalls})` +
     ` | Retries=${step1Timing.retryCount} | Cooldowns=${step1Timing.cooldownCount}`;

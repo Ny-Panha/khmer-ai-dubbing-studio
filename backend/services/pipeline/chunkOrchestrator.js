@@ -486,36 +486,6 @@ async function runChunkedDubbingPipeline({
           chunkSegments = alignSubtitleSpeech(cues, analysis.audioSegments);
           fusedCount = chunkSegments.filter(c => c.timingSource === 'asr').length;
           visualOnlyCount = chunkSegments.length - fusedCount;
-          const spkEnrich = await enrichAndIdentifySpeakers({
-            cues: chunkSegments,
-            videoPath,
-            startOffsetSec: chunk.startSec,
-            durationSec: chunk.durationSec,
-            aiClient,
-            modelName: effectiveModelName,
-            mode,
-            effectiveMode: effectiveChunkMode,
-            seriesId: effectiveSeriesId,
-            episodeId: effectiveEpisodeId,
-            sourceMediaFingerprint: videoSignature,
-            seriesSpeakerMap: {
-              ...(seriesGlossary?.seriesSpeakerMap || {}),
-              ...runningSeriesSpeakerMap,
-            },
-            castRegistry: seriesGlossary?.characters || [],
-            narratorGender,
-            signal,
-            logContext: 'ChunkOrchestrator',
-            trackRunningMap: true,
-          });
-          chunkSegments = spkEnrich.cues;
-          speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
-          speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
-          runningSeriesSpeakerMap = spkEnrich.runningSeriesSpeakerMap;
-          chunkAcousticMs = Number(spkEnrich.acousticMs || 0);
-          chunkSpeakerIdMs = Number(spkEnrich.speakerIdMs || 0);
-          chunkF0DurationMs = spkEnrich.f0DurationMs;
-
           console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1} cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (Script Fast)`);
           if (ocrCuesCount !== chunkSegments.length) {
             console.warn(`[ChunkOrchestrator] ⚠️ WARNING: Script Fast 1:1 rule mismatch! cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (${ocrCuesCount} != ${chunkSegments.length})`);

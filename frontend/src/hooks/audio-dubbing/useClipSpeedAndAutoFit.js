@@ -311,7 +311,13 @@ export function useClipSpeedAndAutoFit(props) {
     const syncedAt = nowTimestamp();
     scriptDataRef.current = { ...(scriptDataRef.current || currentScript), segments: merged.mergedSegments, updatedAt: syncedAt };
     setScriptData((prev) => (prev ? { ...prev, segments: merged.mergedSegments, updatedAt: syncedAt } : prev));
-    if (!merged.hasConcurrentEdit && res.fullAudioUrl) {
+    if (res.reviewNeeded) {
+      setAudioGenerated(false);
+      setAudioOutdated(true);
+      setFullAudioUrl(null);
+      setFullAudioPath(null);
+    } else if (!merged.hasConcurrentEdit && res.fullAudioUrl) {
+      setAudioGenerated(true);
       setFullAudioUrl(res.fullAudioUrl);
       setAudioOutdated(false);
     } else if (merged.markAudioOutdated) {
@@ -333,7 +339,7 @@ export function useClipSpeedAndAutoFit(props) {
       const res = await autoFitSpeechSpeedApi({
         seriesId,
         episodeId,
-        maxSpeed: 1.5,
+        maxSpeed: 1.25,
         targetSegmentIds: [String(targetSeg.id ?? segIdx)],
         segments: localRes.segments,
         totalDuration,
@@ -359,7 +365,14 @@ export function useClipSpeedAndAutoFit(props) {
     const totalDuration = resolveAutoFitTotalDuration({
       videoRef, duration, videoMetadata, selectedVideo, activeEpisode, activeSeries, episodeId, scriptData: currentScript,
     });
-    const localRes = computeSingleClipAutoFitLocally(currentSegments, segIdx, { maxSpeed: 1.5, totalDuration });
+    if (seriesId && episodeId) {
+      // Even an unchanged estimate needs a decoded measurement. Keep editor state intact until the server responds.
+      return syncSingleClipAutoFitWithServer({
+        currentScript, localRes: { segments: currentSegments, fittedSegment: targetSeg }, targetSeg, segIdx,
+        totalDuration, requestScope: regenScope, updatedAt: currentScript.updatedAt,
+      });
+    }
+    const localRes = computeSingleClipAutoFitLocally(currentSegments, segIdx, { maxSpeed: 1.25, totalDuration });
     if (!localRes.changed || !localRes.fittedSegment) return null;
 
     const updatedAt = nowTimestamp();
@@ -371,17 +384,7 @@ export function useClipSpeedAndAutoFit(props) {
     setFullAudioPath(null);
     setAudioOutdated(true);
 
-    if (!seriesId || !episodeId) return localRes.fittedSegment;
-    saveTimelineOperationToLocalStorage(seriesId, episodeId, { segments: localRes.segments, updatedAt });
-    return syncSingleClipAutoFitWithServer({
-      currentScript,
-      localRes,
-      targetSeg,
-      segIdx,
-      totalDuration,
-      requestScope: regenScope,
-      updatedAt,
-    });
+    return localRes.fittedSegment;
   };
 
   return {

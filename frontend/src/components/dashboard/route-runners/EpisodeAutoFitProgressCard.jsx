@@ -317,7 +317,7 @@ export default function EpisodeAutoFitProgressCard({
     }
   }, [logs.length, smoothProgress, showConsole]);
 
-  const theme = resolveCardTheme(isFailed, isDone);
+  const theme = resolveCardTheme(isFailed, isDone && !currentLive?.reviewNeeded);
   const milestones = buildAutoFitMilestones(smoothProgress, isDone);
   const episodeLabel = ep?.episodeNumber || ep?.id;
 
@@ -351,7 +351,7 @@ export default function EpisodeAutoFitProgressCard({
     >
       <AutoFitCardHeader
         isFailed={isFailed}
-        isDone={isDone}
+        isDone={isDone && !currentLive?.reviewNeeded}
         isCurrentRunning={isCurrentRunning}
         showStop={Boolean(onKill)}
         onStopClick={handleStopClick}

@@ -1,7 +1,7 @@
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { isSegmentSkipTts, getSegmentKhmerText } = require('../../models/segmentModel');
+const { isSegmentSkipTts, getSegmentKhmerText, getSegmentSpokenText } = require('../../models/segmentModel');
 const { computeSegmentTextSha256Candidates } = require('./episodeAudioPreserve');
 const {
   getProjectsDir,
@@ -241,7 +241,7 @@ function isIncomingSegmentAudioStale(seg, priorLookup, { isFillMissing = false }
   const khmerText = getSegmentKhmerText(seg) || String(seg.text || '').trim();
   if (!khmerText) return false;
   if (seg.textHash) {
-    const hashes = computeSegmentTextSha256Candidates(khmerText);
+    const hashes = computeSegmentTextSha256Candidates(getSegmentSpokenText(seg));
     if (hashes.length > 0 && !hashes.includes(seg.textHash)) return true;
   }
   if (isFillMissing) {

@@ -10,6 +10,7 @@ const PRESERVED_SEGMENT_AUDIO_FIELDS = [
   'rawAudioDurationSec', 'naturalAudioDuration', 'baseAudioDurationSec', 'rawAudioDur', 'originalAudioDuration',
   'audioFileSpeed', 'appliedSpeed', 'audioSignature', 'textHash',
   'voiceAudioVariants', 'deliveryVariants',
+  'autoFitSpokenText', 'autoShortenedFrom', 'autoFitReTtsAttempts', 'slotPlacementBlocked', 'autoFitStatus', 'autoFitReviewReasons',
   'actualVoiceId', 'rawVoiceId', 'ttsStatus', 'audioGenerated',
 ];
 

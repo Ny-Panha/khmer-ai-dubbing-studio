@@ -1,9 +1,14 @@
 // Give the existing bounded repair loop specific feedback. Do not substitute
 // pronouns or insert a canned translation into the user's script.
+const PURE_META_SOUND_LABEL_RE = /^\s*(?:សំឡេងឧទាន|សំឡេងសើច|សំឡេងក្អក|សំឡេងយំ|សំឡេងដកដង្ហើម|សំឡេងហឺត|សំឡេងស្រែក)[\s!?.។៕]*$/u;
+const NON_INTERJECTION_DIALOGUE_CHAR_RE = /[^\s，。！？、,.!?~～…\-—()\[\]{}【】哼啊嗯哦喔噢哈呵嘿嘻咳呜唉哇哎呀呦呃咦诶嘘啧嘶]/u;
+
 function spokenKhmerIssue(source, text) {
   if (!source || !text) return null;
   let reason;
-  if (/[ាិីឹឺុូួើឿៀេែៃោៅ]{2}/u.test(text)) {
+  if (PURE_META_SOUND_LABEL_RE.test(text) && NON_INTERJECTION_DIALOGUE_CHAR_RE.test(source)) {
+    reason = 'ឃ្លាដើមជាពាក្យសន្ទនាពិត កុំជំនួសដោយស្លាក «សំឡេងឧទាន» ឬ «សំឡេងសើច»។ បកប្រែអត្ថន័យនិយាយពិតជាភាសាខ្មែរខ្លីៗ (ឧ. 哼还能有谁 ➜ មានអ្នកណាទៀត!)។';
+  } else if (/[ាិីឹឺុូួើឿៀេែៃោៅ]{2}/u.test(text)) {
     reason = 'ពិនិត្យស្រៈជាន់គ្នា និងអក្ខរាវិរុទ្ធខ្មែរ។';
   } else if (/非说|硬说|一口咬定/u.test(source) && /ប្រតាក/u.test(text)) {
     reason = 'ប្រើ «ចេះតែចោទថា» ពេលចោទគេ ឬ «ទទូចថា» តាមបរិបទ។ កុំប្រើ «ប្រតាក»។';

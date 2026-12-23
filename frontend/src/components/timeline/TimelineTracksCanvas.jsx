@@ -533,6 +533,20 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
       : parseTimeToSeconds(seg.start, idx * 4));
   const slotStart = (typeof seg.startSec === 'number' && !isNaN(seg.startSec)) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
   const slotEnd = (typeof seg.endSec === 'number' && !isNaN(seg.endSec)) ? seg.endSec : parseTimeToSeconds(seg.end, slotStart + 3.0);
+  if (seg.slotPlacementBlocked) {
+    const id = seg.segmentId ?? seg.id ?? idx + 1;
+    const details = (seg.autoFitReviewReasons || []).join(", ");
+    return (
+      <button type="button" className="slot-review-marker" data-review-segment-id={id}
+        style={{ position: 'absolute', left: slotStart * pps, width: Math.max(2, (slotEnd - slotStart) * pps - 2),
+          height: 38, top: 4, overflow: 'hidden', whiteSpace: 'nowrap', textAlign: 'left',
+          border: '1px dashed #e8ad52', borderRadius: 4, background: '#352a20', color: '#ffda91' }}
+        title={`#${id} • Review • ${details} • ${seg.finalAudioDuration ?? '?'}s / ${(slotEnd - slotStart).toFixed(3)}s`}
+        onClick={e => onVoiceClick(e, seg, idx, slotStart)}>
+        #{id} ⚠ Review
+      </button>
+    );
+  }
   const rawAudioEndSpan = (typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec) && seg.audioEndSec > rawStart)
     ? (seg.audioEndSec - rawStart)
     : null;
@@ -589,9 +603,9 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
 
   const overSec = hasAudio ? parseFloat((realAudioDuration - slotDur).toFixed(2)) : 0;
   const isOverrun = hasAudio
-    ? (nextSegStart !== null ? rawEnd > nextSegStart - 0.04 : false)
-    : Boolean(seg.audioOverrun);
-  const isOver = isOverrun || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
+    ? Boolean(seg.audioOverrun || seg.autoFitStatus === 'too_long' || (nextSegStart !== null && rawEnd > nextSegStart + 1e-8))
+    : Boolean(seg.audioOverrun || seg.autoFitStatus === 'too_long');
+  const isOver = isOverrun || seg.autoFitStatus === 'review' || (hasAudio && (overSec >= 0.15 || Boolean(seg.audioTrimmed && overSec > 0.05)));
   const overrunMarker = isOverrun ? ' ⚠️' : '';
   const overMarker = isOver ? (isOverrun ? overrunMarker : ` +${overSec.toFixed(1)}s`) : '';
   const trimMarker = (seg.audioTrimmed || seg.userTrimmed) ? ' ✂' : '';
@@ -601,7 +615,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
     : (isAudioOutdated
       ? ' • ⚠ សំឡេងចាស់'
       : (!hasAudio ? ' • គ្មានសំឡេង' : ''));
-  const khmerPreview = (seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
+  const khmerPreview = (seg.autoFitSpokenText || seg.khmer || seg.khmerText || seg.khmerTranslatedText || seg.text || '').trim();
   const speakerGenderLabel = isFemale ? 'ស្រី' : 'ប្រុស';
   const cleanFallbackRoleLabel = isFemale ? 'តួស្រី' : 'តួប្រុស';
   const clipSpeakerLabel = !isPlaceholderName
@@ -672,7 +686,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
           willChange: isDragging ? 'transform' : undefined,
           pointerEvents: isDragging && dragMode === 'move' ? 'none' : 'auto',
         }}
-        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isAudioOutdated ? ' ⚠️ សំឡេងចាស់ត្រូវបានបិទ (Script ថ្មី — សូមរត់ Step 2 Voice AI)' : ''}${isOverrun ? ` ⚠️ Audio Overrun (${Math.round((seg.overrunRatio || 0.4) * 100)}% cut)` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
+        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isAudioOutdated ? ' ⚠️ សំឡេងចាស់ត្រូវបានបិទ (Script ថ្មី — សូមរត់ Step 2 Voice AI)' : ''}${isOverrun ? ` ⚠️ Audio Overrun` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
       >
         {isSelected && !isSliver && (
           <div
@@ -760,48 +774,8 @@ const MemoSubtitleSegmentItem = React.memo(function MemoSubtitleSegmentItem({
   onSubMouseDown,
   onSubClick,
 }) {
-  const isSubAudioOutdated = Boolean(seg.audioOutdated === true || seg.ttsStatus === 'outdated');
-  const hasVoice = !isSubAudioOutdated && Boolean(
-    seg.audioUrl ||
-    seg.audioPath ||
-    seg.rawAudioPath ||
-    seg.audioFile ||
-    seg.rawAudioFile ||
-    seg.ttsStatus === 'ready' ||
-    seg.status === 'audio_ready' ||
-    (typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0) ||
-    (typeof seg.audioDuration === 'number' && seg.audioDuration > 0) ||
-    (typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0)
-  );
-
-  const rawStart = (hasVoice && typeof seg.audioStartSec === 'number' && !isNaN(seg.audioStartSec))
-    ? seg.audioStartSec
-    : ((typeof seg.startSec === 'number' && !isNaN(seg.startSec))
-      ? seg.startSec
-      : parseTimeToSeconds(seg.start, idx * 4));
-
-  const realAudioDur = hasVoice
-    ? ((typeof seg.finalAudioDuration === 'number' && seg.finalAudioDuration > 0)
-      ? seg.finalAudioDuration
-      : ((typeof seg.audioDurationSec === 'number' && seg.audioDurationSec > 0 && !isNaN(seg.audioDurationSec))
-        ? seg.audioDurationSec
-        : ((typeof seg.audioDuration === 'number' && seg.audioDuration > 0)
-          ? seg.audioDuration
-          : ((typeof seg.originalAudioDuration === 'number' && seg.originalAudioDuration > 0)
-            ? seg.originalAudioDuration
-            : ((typeof seg.rawAudioDur === 'number' && seg.rawAudioDur > 0)
-              ? seg.rawAudioDur
-              : null)))))
-    : null;
-
-  const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
-  const rawEnd = (isTrimmed && typeof seg.audioEndSec === 'number' && !isNaN(seg.audioEndSec))
-    ? seg.audioEndSec
-    : (realAudioDur && realAudioDur > 0
-      ? (rawStart + realAudioDur)
-      : ((typeof seg.endSec === 'number' && !isNaN(seg.endSec))
-        ? seg.endSec
-        : parseTimeToSeconds(seg.end, rawStart + 2.5)));
+  const rawStart = Number.isFinite(seg.startSec) ? seg.startSec : parseTimeToSeconds(seg.start, idx * 4);
+  const rawEnd = Number.isFinite(seg.endSec) ? seg.endSec : parseTimeToSeconds(seg.end, rawStart + 2.5);
 
   const isClipMovingAssociated = clipMoveDelta !== null && clipMoveDelta !== undefined;
   const startSec = isDragging
@@ -1527,7 +1501,7 @@ function TimelineTracksCanvas({
       // CapCut single-lane style: all auto-placed voice clips live sequentially on VOICE 1 (Lane 0).
       // Only userShifted clips keep their stored trackRow; non-userShifted clips auto-promote to VOICE 1
       // when overlap clears, and colliding overflow clips auto-stagger onto the first free lane.
-      if (typeof seg.trackRow === 'number' && seg.userShifted) {
+      if ((typeof seg.trackRow === 'number' && seg.userShifted) || (seg.trackRow === 0 && seg.autoFitStatus)) {
         const r = Math.max(0, seg.trackRow);
         endTimes[r] = Math.max(endTimes[r] || 0, rawEnd);
         return r;

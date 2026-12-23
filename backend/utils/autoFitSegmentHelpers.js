@@ -100,8 +100,8 @@ function resolveSegmentBaseAudioDuration(seg, fallbackDur = 1.5) {
 function resolveFitAudioTiming(seg, slotDur, probedEntry) {
   if (probedEntry && Number(probedEntry.baseDur) > 0) {
     const fileSpeed = clampAudioFileSpeed(probedEntry.fileSpeed ?? 1.0);
-    const baseDur = r3(Number(probedEntry.baseDur));
-    const fileDur = Number(probedEntry.fileDur) > 0 ? r3(Number(probedEntry.fileDur)) : r3(baseDur / fileSpeed);
+    const baseDur = Number(probedEntry.baseDur);
+    const fileDur = Number(probedEntry.fileDur) > 0 ? Number(probedEntry.fileDur) : baseDur / fileSpeed;
     return { baseDur, fileSpeed, fileDur, restoredRawAudio: Boolean(probedEntry.restoredRawAudio) };
   }
   const baseDur = resolveSegmentBaseAudioDuration(seg, slotDur);

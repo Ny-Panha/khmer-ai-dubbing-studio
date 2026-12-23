@@ -1085,7 +1085,7 @@ export function allocateVoiceSegmentRows(segments = []) {
     }
 
     const { start, end } = resolveVoiceSegmentEffectiveRange(seg, idx);
-    if (typeof seg.trackRow === 'number' && seg.userShifted) {
+    if ((typeof seg.trackRow === 'number' && seg.userShifted) || (seg.trackRow === 0 && seg.autoFitStatus)) {
       const row = Math.max(0, seg.trackRow);
       rowEndTimes[row] = Math.max(rowEndTimes[row] || 0, end);
       return row;

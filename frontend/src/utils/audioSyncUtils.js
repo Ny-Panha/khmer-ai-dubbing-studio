@@ -133,6 +133,7 @@ function getCurrentVoiceVariantAudioRef(segment, audioRef) {
 }
 
 export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = null) {
+  if (segment?.slotPlacementBlocked) return null;
   const candidates = [segment?.audioUrl, segment?.audioPath, segment?.audioFile, segment?.rawAudioPath, segment?.rawAudioFile]
     .filter((value) => typeof value === 'string' && value.trim());
   if (candidates.length === 0) return null;
@@ -187,6 +188,8 @@ export function getEpisodeAudioPlaybackPlan({
   if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
   const activeSegments = (Array.isArray(segments) ? segments : [])
     .filter((segment) => !isSegmentMuted(segment));
+  const reviewCues = activeSegments.filter(s => s?.autoFitStatus === 'too_long' || s?.autoFitStatus === 'review');
+  if (reviewCues.length) return { mode: 'silent', reviewCueIds: reviewCues.map(s => s.id), segmentAudioUrls: [] };
   const isNonSpeechSegment = (segment) => Boolean(
     isSegmentSkipTts(segment) ||
     segment?.ttsStatus === 'empty_text'
@@ -216,6 +219,9 @@ export function getEpisodeAudioPlaybackPlan({
     : null;
   const isMasterOutdated = Boolean(audioOutdated || isAudioOutdated || masterAudioStale || hasOutdatedSpokenSegments || masterAudioSignature === null || (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature));
   const hasMasterNarration = !isMasterOutdated && Boolean(scopedFullAudioUrl) && (Boolean(audioGenerated) || Boolean(scopedFullAudioUrl));
+  if (hasMasterNarration && /[?&]slotVerified=1(?:&|$)/.test(scopedFullAudioUrl) && !activeSegments.some(s => s.speedPending)) {
+    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
+  }
 
   // Prefer Master Narration (fullAudioUrl) whenever it exists and any spoken segment is missing/unlinked
   // so Studio Live Preview matches Export 100% instead of playing 2/123 clips and silencing the other 121.

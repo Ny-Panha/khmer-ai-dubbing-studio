@@ -673,7 +673,7 @@ test('7. Step 1 Stage 6 Fast optimizations: zero thinkingBudget, cached winning 
               summary: 'សង្ខេប',
               detectedGenre: 'modern',
               segments: [
-                { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា តើយើងទៅណាឥឡូវ?' },
+                { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តី យើងទៅណាឥឡូវ?' },
               ],
             }),
           };
@@ -841,7 +841,7 @@ test('9. Fast OCR caps strong-model fallbacks to <= 2 and caps strong attempt ti
                 summary: 'សង្ខេប',
                 detectedGenre: 'modern',
                 segments: [
-                  { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តីអ្នកទាំងអស់គ្នា តើយើងទៅណាឥឡូវ?' },
+                  { index: 1, speaker: 'តួប្រុស', gender: 'male', khmerText: 'សួស្តី យើងទៅណាឥឡូវ?' },
                 ],
               }),
             };

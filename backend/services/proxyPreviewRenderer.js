@@ -225,7 +225,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
     });
   const bg = (youtubeSafeAudio || level <= 0.005)
     ? 'volume=0.0'
-    : `${fightFilter}${buildDynamicDuckingFilter(duckSegments, duck, normal, mixPolicy.effectiveMutedClips, {
+    : `${fightFilter}${buildDynamicDuckingFilter(mixPolicy.isSelectiveSmart ? protectedSource : duckSegments, duck, normal, mixPolicy.effectiveMutedClips, {
       cleanBgmMode: mixPolicy.cleanBgmMode,
       protectedIntervals,
     })}`;

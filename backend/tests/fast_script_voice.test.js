@@ -58,3 +58,15 @@ test('conflict, background noise and manual lock never silently switch the voice
   assert.deepEqual(applyFastVoiceEvidence(locked), locked);
   assert.equal(restoreScriptCorrections([{ chineseText: '你好', startSec: 80 }], [locked])[0].voiceId, undefined);
 });
+test('Script Fast skips pitch and speaker progress without changing aligned cues', async () => {
+  const { enrichAndIdentifySpeakers } = require('../services/pipeline/pipelineTailRunner');
+  const cues = [{ startSec: 1, endSec: 2, voiceGender: 'female', genderSource: 'manual' }];
+  const logs = [];
+  const result = await enrichAndIdentifySpeakers({
+    cues, videoPath: 'unused.mp4', effectiveMode: 'fast_ocr', onSpeakerLog: msg => logs.push(msg),
+  });
+  assert.equal(result.cues, cues);
+  assert.equal(result.f0DurationMs, 0);
+  assert.equal(result.speakerIdentificationCalls, 0);
+  assert.deepEqual(logs, []);
+});

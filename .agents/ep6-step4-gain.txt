@@ -1,0 +1,7 @@
+1 0.15
+2.21 0.15
+6.85 1
+29.5 1
+30.6 1
+volume='if(gt(between(t,0.100,1.669)+between(t,2.190,6.666)+between(t,7.040,9.784)+between(t,9.960,12.785)+between(t,13.220,14.016)+between(t,14.170,15.683)+between(t,15.910,20.445)+between(t,20.770,23.959)+between(t,24.190,25.470)+between(t,25.870,27.609)+between(t,27.850,28.834)+between(t,30.970,32.064)+between(t,32.740,33.847)+between(t,34.660,40.891)+between(t,41.140,47.205),0),0.15,1.00)':eval=frame
+{ start: 0.1, end: 6.659999999999999 }

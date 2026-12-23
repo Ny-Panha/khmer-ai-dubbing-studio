@@ -130,6 +130,12 @@ function getSegmentChineseText(seg) {
  * @param {Object|null|undefined} seg
  * @returns {string}
  */
+// Audio provenance belongs to the spoken version only while its source script is unchanged.
+function getSegmentSpokenText(seg) {
+  const script = getSegmentKhmerText(seg) || String(seg?.text || '').trim();
+  return seg?.autoFitSpokenText && seg.autoShortenedFrom === script ? seg.autoFitSpokenText : script;
+}
+
 function getSegmentKhmerText(seg) {
   if (!seg || typeof seg !== 'object') return '';
   return firstNonEmptyText(
@@ -824,6 +830,7 @@ module.exports = {
   getSegmentEndSec,
   getSegmentChineseText,
   getSegmentKhmerText,
+  getSegmentSpokenText,
   syncSegmentTextAliasesOnPatch,
   reconcileSegmentTextAliasesFromPrev,
   normalizeSegmentGender,

@@ -4,7 +4,7 @@ import { Loader2, CheckCircle2, FileText, FileSpreadsheet, Upload, Mic, VolumeX,
 import { useDubbingFeature } from './useDubbingFeature';
 import {
   checkEpisodeHasScript,
-  checkEpisodeHasAudioReady,
+  hasVerifiedVoicePlacement,
   checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
@@ -908,7 +908,7 @@ export default function DubbingStepCardsBar({
               <button
                 type="button"
                 onClick={async () => {
-                  const unvoiced = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !checkEpisodeHasAudioReady(ep, null, null));
+                  const unvoiced = targetEpisodes.filter((ep) => checkEpisodeHasScript(ep) && !hasVerifiedVoicePlacement(ep));
                   if (unvoiced.length === 0) {
                     if (typeof openStudioDialog === 'function') {
                       await openStudioDialog({

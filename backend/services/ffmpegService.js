@@ -211,6 +211,9 @@ function detectActualCustomCuts(validClips = [], totalDuration = 0) {
   return false;
 }
 
+const { hasSlotLockedVoice } = require("./ffmpeg/autoFitSlotAudio");
+const verifiedSlotMaster = Symbol("verified slot master");
+
 async function renderDubbedVideoWithDucking(options = {}) {
   if (!options.__bypassVideoAds) {
     const rawClips = Array.isArray(options.videoClips) ? options.videoClips : [];
@@ -312,7 +315,8 @@ async function renderDubbedVideoWithDucking(options = {}) {
       }
     }
 
-    const activeMasterAudio = masterAudioPath || fullAudioPath;
+    const verifySlots = hasSlotLockedVoice(segments) && !options[verifiedSlotMaster];
+    const activeMasterAudio = verifySlots ? null : masterAudioPath || fullAudioPath;
     const hasValidMasterAudio = Boolean(activeMasterAudio && fs.existsSync(activeMasterAudio));
 
     const validSegments = segments
@@ -325,16 +329,16 @@ async function renderDubbedVideoWithDucking(options = {}) {
         duration: Number(seg.finalAudioDuration ?? seg.audioDurationSec ?? seg.audioDuration ?? seg.duration ?? 2.5),
       }));
 
-    if (!hasValidMasterAudio && validSegments.length === 0 && !allowOriginalAudio) {
+    if (!hasValidMasterAudio && !verifySlots && validSegments.length === 0 && !allowOriginalAudio) {
       throw new Error("មិនមាន File សំឡេងខ្មែរ TTS សម្រាប់យកមក Mix ឡើយ!");
     }
 
-    const isOriginalPassthrough = Boolean(!hasValidMasterAudio && validSegments.length === 0 && allowOriginalAudio);
+    const isOriginalPassthrough = Boolean(!verifySlots && !hasValidMasterAudio && validSegments.length === 0 && allowOriginalAudio);
 
     // Windows CLI Length Guard: If no master audio is pre-rendered and segment count > 20,
     // auto-assemble master narration audio using bounded hierarchical batching (BATCH_SIZE = 40)
     // to strictly prevent Windows CreateProcessW 32,767 character command-line overflow!
-    if (!isOriginalPassthrough && !hasValidMasterAudio && (validSegments.length > 20 || options.enableDemucs || hasCustomBgm || Boolean(separatedBgAudioPath))) {
+    if (!isOriginalPassthrough && !hasValidMasterAudio && (verifySlots || validSegments.length > 20 || options.enableDemucs || hasCustomBgm || Boolean(separatedBgAudioPath))) {
       console.log(`[FFmpegService] ⚠️ Master audio track not pre-rendered for ${validSegments.length} segments. Auto-assembling master narration track (fast WAV)...`);
       const autoMasterAudioPath = path.join(
         outDir,
@@ -342,7 +346,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
       );
       let builtPath = null;
       try {
-        builtPath = await createSynchronizedNarrationAudio(validSegments, autoMasterAudioPath);
+        builtPath = await createSynchronizedNarrationAudio(verifySlots ? segments : validSegments, autoMasterAudioPath, { signal: options.signal });
       } catch (autoSyncErr) {
         try { if (fs.existsSync(autoMasterAudioPath)) fs.unlinkSync(autoMasterAudioPath); } catch (_) { }
         throw new Error(`Failed to auto-assemble master narration audio for render: ${autoSyncErr.message}`);
@@ -351,6 +355,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
         return await renderDubbedVideoWithDucking({
           ...options,
           separatedBgAudioPath,
+          [verifiedSlotMaster]: true,
           masterAudioPath: builtPath,
           fullAudioPath: builtPath,
         });
@@ -440,7 +445,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const effectiveBgNormal = mixPolicy.effectiveBgNormal;
       const effectiveFightSfxOnly = mixPolicy.effectiveFightSfxOnly;
       const { protectedIntervals: allProtectedIntervals } = extractProtectedNonSpeechIntervals(segments);
-      const spokenSegmentsForDucking = validSegments.filter((seg) => !isPureNonSpeechSegment(seg) && !isPureNonSpeechForBgm(seg));
+      const spokenSegmentsForDucking = mixPolicy.isSelectiveSmart ? segments : validSegments.filter((seg) => !isPureNonSpeechSegment(seg) && !isPureNonSpeechForBgm(seg));
       const duckFilterOpts = {
         cleanBgmMode: mixPolicy.cleanBgmMode,
         protectedIntervals: allProtectedIntervals,

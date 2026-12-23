@@ -60,9 +60,11 @@ test('Auto-Fit probes MP3 frames without ffprobe and falls back for other or inv
       resolvedAudio: mp3Path,
       slotDur: 1,
     }, allowedPath, probeDuration);
-    assert.equal(restoredTiming.restoredRawAudio, true);
-    assert.ok(Math.abs(restoredTiming.fileDur - (12 * 1152 / 44100)) < 0.001);
-    assert.equal(ffprobeCalls, 0, 'Raw MP3 restoration should also use the pure-JS parser');
+    assert.equal(restoredTiming.restoredRawAudio, false);
+    assert.deepEqual(fs.readFileSync(mp3Path), makeMpeg1Layer3Frames(10));
+    assert.equal(restoredTiming.fileSpeed, 1.5);
+    assert.ok(Math.abs(restoredTiming.fileDur - (10 * 1152 / 44100)) < 0.001);
+    assert.equal(ffprobeCalls, 0, 'Baked-speed probe should also use the pure-JS parser');
 
     await probeSingleAutoFitItem({
       seg: {},

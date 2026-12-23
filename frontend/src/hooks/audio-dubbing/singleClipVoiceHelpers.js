@@ -224,6 +224,11 @@ export function buildCommittedVoiceSeg({
     userShifted: Boolean(targetSeg.userShifted),
     trackRow: targetSeg.trackRow,
     trackId: targetSeg.trackId,
+    ...(regenerated.autoFitStatus ? {
+      audioStartSec: regenerated.audioStartSec, audioEndSec: regenerated.audioEndSec,
+      speed: regenerated.speed, appliedSpeed: regenerated.appliedSpeed, audioFileSpeed: regenerated.audioFileSpeed,
+      trackRow: regenerated.trackRow, trackId: regenerated.trackId,
+    } : {}),
     audioOutdated: false,
     voiceMismatch: false,
     ttsStatus: 'ready',

@@ -61,6 +61,9 @@ function buildActiveTtsProgressPayload(cleanSeries, cleanEpisode, total, activeJ
   const stageObj = batchStage || {};
   const effTotal = firstTruthy(job.total, stageObj.total, total, 0);
   const base = { success: true, isRunning: true, isDone: false, total: effTotal, seriesId: cleanSeries, episodeId: cleanEpisode };
+  if (stageObj.stage === "fitting") {
+    return { ...base, current: effTotal, percent: 95, lastFile: null, stage: "fitting" };
+  }
   if (stageObj.stage === "syncing" && !activeJob) {
     return { ...base, current: effTotal, percent: 98, lastFile: null, stage: "syncing" };
   }
@@ -117,6 +120,14 @@ async function handleTtsProgress(req, res) {
       }
     }
 
+    const stored = await readEpisodeMetadataAsync(cleanSeries, cleanEpisode, { skipDiskHydration: true, skipNormalize: true });
+    if (stored?.scriptData?.autoFitVersion === "decoded_slots_v1") {
+      isDone = Boolean(stored.fullAudioUrl && stored.scriptData.autoFitted && !stored.audioOutdated);
+      if (!isDone && stored.autoFitRuntime?.reviewNeeded) {
+        return res.json({ success: true, isRunning: false, isDone: false, isFailed: true, stage: "review",
+          status: "error", message: "Voice placement requires review", current, total, reviewCues: stored.autoFitRuntime.reviewCues });
+      }
+    }
     const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
     return res.json({
       success: true,
@@ -144,6 +155,7 @@ function handleTtsKill(req, res) {
     if (!key) {
       return res.status(400).json({ success: false, error: "Missing TTS cancellation scope" });
     }
+    require("./generateEpisodeVoice").cancelEpisodeVoice(key);
     return res.json({ success: true, result: cancelTtsJob(key) });
   } catch (err) {
     console.error("[TTS Kill] Error:", err);

@@ -17,18 +17,22 @@ function getSegmentStartTime(seg) {
     : Number(seg.startSec || 0);
 }
 
-function hasAudioOverlapWithNext(spoken, index) {
+function hasAudioOverlapWithNext(spoken, index, gapTolerance = 0.035) {
   if (index + 1 >= spoken.length) return false;
   const current = spoken[index];
   const curStart = getSegmentStartTime(current);
   const curDur = Number(current.finalAudioDuration ?? current.audioDurationSec ?? current.audioDuration ?? 0);
   const nextStart = getSegmentStartTime(spoken[index + 1]);
-  return curDur > 0 && curStart + curDur > nextStart - 0.035;
+  if (gapTolerance === 0) return Math.round((Number(current.audioEndSec) || (curStart + curDur)) * 1000) > Math.round(nextStart * 1000);
+  return curDur > 0 && curStart + curDur > nextStart - gapTolerance;
 }
 
 function isAutoFitV2Ready(ep, segments) {
-  if (ep.autoFitVersion === 'v3_natural_ripple' || ep.scriptData?.autoFitVersion === 'v3_natural_ripple') {
-    return true;
+  if ((ep.autoFitVersion || ep.scriptData?.autoFitVersion) === 'decoded_slots_v1' && !ep.autoFitted && !ep.scriptData?.autoFitted) return false;
+  if (['decoded_slots_v1', 'v3_natural_ripple'].includes(ep.autoFitVersion) || ep.scriptData?.autoFitVersion === 'v3_natural_ripple') {
+    if (segments.some((s) => s && !isSegmentMuted(s) && (s.autoFitStatus === 'too_long' || s.autoFitStatus === 'review'))) return false;
+    const spokenV3 = segments.filter((s) => s && !isSegmentMuted(s) && Boolean(firstTruthy(s.audioUrl, s.audioFile, s.audioPath))).sort((a, b) => getSegmentStartTime(a) - getSegmentStartTime(b));
+    return !spokenV3.some((_, index) => hasAudioOverlapWithNext(spokenV3, index, 0));
   }
   const spoken = segments.filter(
     (s) => s && !isSegmentMuted(s) && Boolean(firstTruthy(s.audioUrl, s.audioFile, s.audioPath))
@@ -303,6 +307,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
   const brokenScan = scanEpisodeBrokenSegments(ep);
   const segAudioState = precomputedAudioState || computeEpisodeSegmentAudioState(ep, segments);
   const hasAudioReady = segmentCount > 0 &&
+    ((ep.autoFitVersion || ep.scriptData?.autoFitVersion) !== "decoded_slots_v1" || Boolean(ep.autoFitted || ep.scriptData?.autoFitted)) &&
     !hasNonSpeechCleanupPending(segments, ep, segAudioState) &&
     brokenScan.totalBrokenCount === 0 &&
     !segAudioState.hasAudioOutdated &&
@@ -361,9 +366,11 @@ function buildOptionalEpisodeFlags(ep, separationPresetsReady, slimRv, segAudioS
     ? (summaryStats?.ar === 1 ? false : Boolean(segAudioState.hasAudioOutdated || ep.audioOutdated))
     : Boolean(ep.audioOutdated);
 
-  if (effectiveAudioGenerated) out.audioGenerated = true;
+  const waitingForPlacement = (ep.autoFitVersion || ep.scriptData?.autoFitVersion) === 'decoded_slots_v1' &&
+    !(ep.autoFitted || ep.scriptData?.autoFitted);
+  if (effectiveAudioGenerated && !waitingForPlacement) out.audioGenerated = true;
   if (effectiveHasAudio) out.hasAudio = true;
-  if (effectiveAudioOutdated) out.audioOutdated = true;
+  if (effectiveAudioOutdated || waitingForPlacement) out.audioOutdated = true;
   const hasLegacyOnlyTurbo = separationPresetsReady.length === 0 &&
     String(ep.separationPreset || 'turbo').toLowerCase() === 'turbo' &&
     isLegacyLeakyTurboStem(ep.cleanBgmPath || ep.bgmAudioUrl);
@@ -433,7 +440,7 @@ function buildEpisodeSummary(ep) {
     try {
       const { getEpisodeVoiceBankMirrorStatus } = require('../ttsService');
       const ms = getEpisodeVoiceBankMirrorStatus(segments);
-      if (ms.total > 0) {
+      if (ms.total > 0 && (segAudioState.hasAnyAudio || ms.mirrored > 0)) {
         summaryStats.mirrorStatus = { mirrored: ms.mirrored, total: ms.total, ready: ms.ready };
       }
     } catch (_) {}

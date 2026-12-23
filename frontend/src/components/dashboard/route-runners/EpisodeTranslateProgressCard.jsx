@@ -503,7 +503,7 @@ export default function EpisodeTranslateProgressCard({
                       whiteSpace: 'nowrap',
                       flexShrink: 0,
                     }}
-                    title={`OCR ${t.stages?.ocrSec ?? 0}s · ASR ${t.stages?.asrSec ?? 0}s · Acoustic ${t.stages?.acousticSec ?? 0}s · SpkID ${t.stages?.speakerIdSec ?? 0}s · Trans ${t.stages?.translateSec ?? 0}s · Calls ${t.geminiCalls ?? 0} · Retries ${t.retryCount ?? 0}`}
+                    title={`OCR ${t.stages?.ocrSec ?? 0}s · ASR ${t.stages?.asrSec ?? 0}s${t.mode === 'fast' ? '' : ` · Acoustic ${t.stages?.acousticSec ?? 0}s · SpkID ${t.stages?.speakerIdSec ?? 0}s`} · Trans ${t.stages?.translateSec ?? 0}s · Calls ${t.geminiCalls ?? 0} · Retries ${t.retryCount ?? 0}`}
                   >
                     {t.modeLabel || (t.mode === 'fast' ? 'Script Fast' : 'Script Full')} · {Number(t.totalSec || 0).toFixed(1)}s
                   </span>

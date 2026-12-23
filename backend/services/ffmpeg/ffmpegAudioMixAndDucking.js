@@ -10,6 +10,7 @@ const { isSegmentMuted, resolveInnerThoughtEffectConfig } = require("../../model
 const {
   isPureNonSpeechForBgm,
   extractProtectedNonSpeechIntervals,
+  extractSelectiveDialogueIntervals,
   mergeAndPadSelectiveIntervals,
 } = require("../selectiveCleanBgmService");
 const {
@@ -942,13 +943,13 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
   const isSmart = String(opts.cleanBgmMode || "").trim().toLowerCase() === "smart";
   const padBeforeSec = Number.isFinite(Number(opts.padBeforeSeconds))
     ? Math.max(0, Number(opts.padBeforeSeconds))
-    : (isSmart ? 0.04 : 0.1);
+    : (isSmart ? 0 : 0.1);
   const padAfterSec = Number.isFinite(Number(opts.padAfterSeconds))
     ? Math.max(0, Number(opts.padAfterSeconds))
-    : (isSmart ? 0.06 : 0.1);
+    : (isSmart ? 0 : 0.1);
   const mergeGapSec = Number.isFinite(Number(opts.mergeGapSeconds))
     ? Math.max(0, Number(opts.mergeGapSeconds))
-    : (isSmart ? 0.12 : 0.3);
+    : (isSmart ? 0 : 0.3);
   const protectNonSpeech = opts.protectNonSpeech !== false;
 
   const mutedClipWindows = (Array.isArray(videoClips) ? videoClips : [])
@@ -994,7 +995,7 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
     return buildUnDuckedFilter();
   }
 
-  const rawIntervals = spokenSegments.map((seg) => {
+  const rawIntervals = isSmart ? extractSelectiveDialogueIntervals(spokenSegments) : spokenSegments.map((seg) => {
     const startSec = resolveSegmentStartSec(seg, 0);
     const isTrimmed = Boolean(seg.audioTrimmed || seg.userTrimmed);
     let duration = null;
@@ -1037,11 +1038,22 @@ function buildDynamicDuckingFilter(segments, bgDuckVolume = 0.40, bgNormalVolume
     mergeGapMs: mergeGapSec * 1000,
     // 25ms protected frame guard (> 23.22ms 1024-sample PCM frame at 44.1kHz) prevents FFmpeg
     // `volume=...:eval=frame` boundary frames from ducking adjacent zero-gap protected laugh cues.
-    crossfadeMs: hasProtected ? 50 : 0,
+    crossfadeMs: hasProtected && !isSmart ? 50 : 0,
     protectedIntervals,
   });
   if (mergedIntervals.length === 0) {
     return buildUnDuckedFilter();
+  }
+  if (isSmart) {
+    // Frame-based volume spills across short gaps. Evaluate half-open source windows per sample.
+    const filters = [buildUnDuckedFilter()];
+    const ratio = bgNormalVolume > 0 ? bgDuckVolume / bgNormalVolume : 0;
+    for (let i = 0; i < mergedIntervals.length; i += MAX_TERMS_PER_VOLUME_EXPR) {
+      const condition = mergedIntervals.slice(i, i + MAX_TERMS_PER_VOLUME_EXPR)
+        .map(({ start, end }) => `gte(t,${start})*lt(t,${end})`).join("+");
+      filters.push(`aeval='val(ch)*if(${condition},${ratio},1)':c=same`);
+    }
+    return filters.join(",");
   }
   const timePrecision = hasProtected ? 3 : 2;
   const timeWindows = mergedIntervals.map(
@@ -1787,6 +1799,8 @@ async function createSynchronizedNarrationAudio(segments, outputAudioPath, optio
   if (!segments || segments.length === 0) {
     throw new Error("No segments provided for synchronization");
   }
+  const { hasSlotLockedVoice, createSlotLockedMaster } = require("./autoFitSlotAudio");
+  if (hasSlotLockedVoice(segments)) return createSlotLockedMaster(segments, outputAudioPath, options);
   const validSegs = await validateAudioSegments(segments);
   if (validSegs.length === 0) {
     throw new Error("No valid audio files found for segments");

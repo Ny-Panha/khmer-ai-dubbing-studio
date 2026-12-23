@@ -199,8 +199,12 @@ test('Phase 2A: P0 fixes verified (batchExportService isMergeMode order, scriptR
 
 test('Phase 2A: audioRoutes autofit-speed blocks arbitrary rawAudioPath outside allowed audio directories', async (t) => {
   const audioSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audio/audioAutoFitHandler.js'), 'utf8');
-  assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedRawCandidate\)/);
-  assert.match(audioSrc, /isAllowedAutoFitAudioPath\(resolvedAudio\)/);
+  const persistenceSrc = fs.readFileSync(path.resolve(__dirname, '../routes/audio/audioAutoFitPersistence.js'), 'utf8');
+  assert.match(audioSrc, /resolveAutoFitSegmentAudioPath\(seg, scope, isAllowedAutoFitAudioPath\)/);
+  assert.match(persistenceSrc, /resolved && allow\(resolved\)/);
+  assert.match(persistenceSrc, /scopedResolved && allow\(scopedResolved\)/);
+  assert.match(persistenceSrc, /resolvedUnscoped && allow\(resolvedUnscoped\)/);
+  assert.match(persistenceSrc, /resolvedCache && allow\(resolvedCache\)/);
 
   // Live HTTP test: even if client sends rawAudioPath pointing to backend/server.js, it is NOT copied over target mp3
   const audioRoutes = require('../routes/audioRoutes');

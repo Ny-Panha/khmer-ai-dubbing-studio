@@ -169,8 +169,15 @@ export function getEpisodesBrokenSummary(episodes = []) {
   return scanSeriesBrokenSegments(episodes);
 }
 
+export function hasVerifiedVoicePlacement(ep) {
+  const version = ep?.autoFitVersion || ep?.scriptData?.autoFitVersion;
+  return version === 'decoded_slots_v1' && Boolean(ep.autoFitted || ep.scriptData?.autoFitted) &&
+    !ep.audioOutdated && checkEpisodeHasAudioReady(ep);
+}
+
 export function checkEpisodeHasAudioReady(ep, completedTtsEpIds = null, ttsLiveStats = null) {
   if (!ep) return false;
+  if ((ep.autoFitVersion || ep.scriptData?.autoFitVersion) === 'decoded_slots_v1' && !ep.autoFitted && !ep.scriptData?.autoFitted) return false;
   if (ttsLiveStats && ttsLiveStats[ep.id]?.isDone) return true;
   const isSummary = Boolean(ep.isSummary === true && ep.summaryStats && !Array.isArray(ep.scriptData?.segments));
   if (isSummary) {
@@ -388,7 +395,14 @@ export function checkEpisodeHasAutoFitReady(ep) {
   }
   const segments = getStoredEpisodeSegments(ep);
   if (!segments || segments.length === 0) return false;
+  if ((ep.autoFitVersion || ep.scriptData?.autoFitVersion) === 'decoded_slots_v1') return hasVerifiedVoicePlacement(ep);
   const isV3Fit = ep.autoFitVersion === 'v3_natural_ripple' || ep.scriptData?.autoFitVersion === 'v3_natural_ripple';
+  if (isV3Fit && segments.some((s) => s && !s.muted && !s.isMuted && (s.autoFitStatus === 'too_long' || s.autoFitStatus === 'review'))) return false;
+  if (isV3Fit) {
+    const start = (s) => Number.isFinite(Number(s.audioStartSec)) ? Number(s.audioStartSec) : Number(s.startSec || 0);
+    const spoken = segments.filter((s) => s && !s.muted && !s.isMuted && Boolean(s.audioUrl || s.audioFile || s.audioPath)).sort((a, b) => start(a) - start(b));
+    if (spoken.some((s, i) => i + 1 < spoken.length && Math.round((Number(s.audioEndSec) || (start(s) + Number(s.finalAudioDuration ?? s.audioDurationSec ?? s.audioDuration ?? 0))) * 1000) > Math.round(start(spoken[i + 1]) * 1000))) return false;
+  }
   // If episode was not yet fitted with the 2-Stage 1.50x + Smart Ripple VOICE 1 engine,
   // check for any trimmed clips, overruns, VOICE 2 staggers, or overlaps so Run 1-by-1 picks it up automatically.
   if (!isV3Fit) {

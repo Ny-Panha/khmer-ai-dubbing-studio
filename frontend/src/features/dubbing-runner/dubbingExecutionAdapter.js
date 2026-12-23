@@ -380,7 +380,7 @@ export function resolveSequentialStepContinuation(stepType, stepResult, aborted 
   }
   if (
     stepResult?.reviewNeeded &&
-    (stepType === 'translate' || stepType === 'repair' || stepType === 'voice' || stepType === 'autofit')
+    (stepType === 'translate' || stepType === 'repair' || stepType === 'voice' || stepType === 'autofit' || stepType === 'all3')
   ) {
     return 'continue_review';
   }

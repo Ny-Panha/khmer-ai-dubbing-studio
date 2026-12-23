@@ -1,3 +1,4 @@
+const { hasSlotLockedVoice } = require("../../services/ffmpeg/autoFitSlotAudio");
 const fs = require("fs");
 const path = require("path");
 const {
@@ -30,8 +31,15 @@ const AUTOFIT_PERSIST_FIELDS = [
   "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
   "audioFileSpeed", "audioFileDurationSec",
   "finalAudioDuration", "rawAudioDur", "originalAudioDuration", "audioUrl",
-  "audioTrimmed", "userTrimmed", "audioOverrun", "trackRow", "trackId", "userShifted",
+  "audioTrimmed", "userTrimmed", "audioOverrun", "autoFitStatus", "slotPlacementBlocked", "autoFitReviewReasons", "autoFitReTtsAttempts", "overflowSec",
+  "trackRow", "trackId", "userShifted", "syncWarning", "safetyMarginSec", "overlapRisk", "overlapPreventionStatus",
   "speed", "appliedSpeed", "userCustomSpeed", "speedPending", "audioOutdated", "ttsStatus",
+];
+
+const AUTOFIT_SHORTENED_FIELDS = [
+  "khmer", "khmerText", "khmerTranslatedText", "textKh", "textHash", "autoShortenedFrom", "autoFitSpokenText", "voiceAudioVariants", "deliveryVariants",
+  "audioPath", "audioFile", "audioFileName", "audioSignature",
+  "actualVoiceId", "rawVoiceId",
 ];
 
 function clearWaveformFields(seg) {
@@ -61,6 +69,15 @@ function mergeFittedSegmentIntoStored(segment, fitted) {
     if (fitted[field] === undefined) continue;
     if ((field === "audioUrl" || field === "audioPath") && !fitted[field] && next[field]) continue;
     next[field] = fitted[field];
+  }
+  if (fitted.autoShortenedFrom !== undefined && (fitted.audioPath !== segment.audioPath || fitted.autoShortenedFrom !== segment.autoShortenedFrom)) {
+    for (const field of AUTOFIT_SHORTENED_FIELDS) {
+      if (fitted[field] === undefined) continue;
+      if ((field === "audioPath" || field === "audioFile" || field === "audioFileName") && !fitted[field]) continue;
+      next[field] = fitted[field];
+    }
+    delete next.rawAudioPath;
+    delete next.rawAudioFile;
   }
   if (!fitted.audioOverrun) {
     delete next.overrunRatio;
@@ -141,6 +158,9 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     return updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
     if (options?.abortState?.aborted) return false;
     if (!latestEp?.scriptData || !Array.isArray(latestEp.scriptData.segments)) return false;
+    if (options.expectedRevision !== undefined && options.expectedRevision !== Number(latestEp.scriptData.updatedAt || 0)) {
+      throw new Error("Script changed during Auto-Fit; current edits have been preserved.");
+    }
 
     const fittedByIdentity = new Map(updatedSegments.map((segment) => [
       String(firstTruthy(segment._uid, segment.id, segment.segmentId)),
@@ -176,6 +196,16 @@ async function persistAutoFitSegmentsLocked(seriesId, episodeId, updatedSegments
     latestEp.scriptData.autoFitted = true;
     latestEp.scriptData.autoFitVersion = "v3_natural_ripple";
     latestEp.scriptData.updatedAt = Math.max(Date.now(), Number(latestEp.scriptData.updatedAt || 0) + 1);
+    options.persistedRevision = latestEp.scriptData.updatedAt;
+    if (options.invalidateMaster) {
+      latestEp.autoFitted = latestEp.scriptData.autoFitted = false;
+      latestEp.autoFitVersion = latestEp.scriptData.autoFitVersion = "decoded_slots_v1";
+      latestEp.audioGenerated = false;
+      latestEp.audioOutdated = latestEp.isAudioOutdated = true;
+      latestEp.fullAudioUrl = null;
+      latestEp.fullAudioPath = null;
+      latestEp.masterAudioSignature = null;
+    }
     if (options?.fullAudioPath) latestEp.fullAudioPath = options.fullAudioPath;
     if (options?.fullAudioUrl) latestEp.fullAudioUrl = options.fullAudioUrl;
     if (options?.clearAudioOutdated) {
@@ -203,7 +233,7 @@ function buildAutoFitSyncSegment(seg, scope = null) {
     renderedEnd: typeof seg.renderedEnd === "number" ? seg.renderedEnd : undefined,
     audioEndSec: seg.audioEndSec,
     audioDurationSec: seg.audioDurationSec,
-    audioOffset: 0,
+    audioOffset: seg.audioOffset ?? 0,
     audioTrimmed: Boolean(seg.audioTrimmed),
     userTrimmed: Boolean(seg.userTrimmed),
   };
@@ -216,12 +246,12 @@ function resolveAutoFitMasterTarget(seriesId, episodeId, updatedSegments, fitTs)
   const mediaScope = buildAutoFitMediaScope(cleanSeries, isEpisode ? cleanEpisode : null);
   const syncSegs = updatedSegments
     .filter((s) => !shouldSkipNonSpeechTts(s) && !isSegmentMuted(s))
-    .map((s) => buildAutoFitSyncSegment(s, mediaScope))
+    .map((s) => buildAutoFitSyncSegment(s, mediaScope) || (hasSlotLockedVoice(updatedSegments) ? { ...s, audioPath: null } : null))
     .filter(Boolean);
   const relAudioUrl = isEpisode
     ? `/uploads/projects/${cleanSeries}/episodes/${cleanEpisode}/audio/${fullAudioFilename}?t=${fitTs}`
     : `/uploads/projects/${cleanSeries}/audio/${fullAudioFilename}?t=${fitTs}`;
-  return { cleanSeries, cleanEpisode, fullAudioPath, relAudioUrl, syncSegs };
+  return { cleanSeries, cleanEpisode, fullAudioPath, relAudioUrl: hasSlotLockedVoice(syncSegs) ? relAudioUrl + "&slotVerified=1" : relAudioUrl, syncSegs };
 }
 
 function inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors = false } = {}) {
@@ -244,7 +274,7 @@ function inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors = false } 
       console.warn(`[Auto-Fit Speed] Could not inspect existing master audio: ${audioStatErr.message}`);
     }
   }
-  const canReuseMaster = Boolean(masterSig && existingMasterIsValid && existingMasterSig === masterSig);
+  const canReuseMaster = Boolean(!hasSlotLockedVoice(syncSegs) && masterSig && existingMasterIsValid && existingMasterSig === masterSig);
   return { masterSig, signaturePath, canReuseMaster };
 }
 
@@ -254,7 +284,8 @@ async function resyncAutoFitMasterNarration(
   updatedSegments,
   fitTs,
   progressKey,
-  createAudio = createSynchronizedNarrationAudio
+  createAudio = createSynchronizedNarrationAudio,
+  { expectedRevision, abortState } = {}
 ) {
   appendAutoFitProgressLog(progressKey, seriesId, episodeId, {
     progress: 90,
@@ -262,14 +293,16 @@ async function resyncAutoFitMasterNarration(
     logMessage: `🎙️ Hierarchical Audio Sync: Dividing ${updatedSegments.length} segments into batches of 40...`,
   });
 
+  let stagedPath;
   try {
     const { fullAudioPath, relAudioUrl, syncSegs } = resolveAutoFitMasterTarget(seriesId, episodeId, updatedSegments, fitTs);
     if (syncSegs.length === 0) return null;
 
     const { masterSig, signaturePath, canReuseMaster } = inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors: true });
+    if (expectedRevision !== undefined) stagedPath = fullAudioPath + "." + require("node:crypto").randomUUID() + ".mp3";
     if (!canReuseMaster) {
-      await createAudio(syncSegs, fullAudioPath);
-      if (masterSig) {
+      await createAudio(syncSegs, stagedPath || fullAudioPath);
+      if (masterSig && !stagedPath) {
         try {
           fs.writeFileSync(signaturePath, masterSig, "utf8");
         } catch (_err) {
@@ -280,6 +313,19 @@ async function resyncAutoFitMasterNarration(
 
     await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, (latestEp) => {
       if (!latestEp) return false;
+      if (stagedPath) {
+        if (abortState?.aborted || latestEp.scriptData?.updatedAt !== expectedRevision) {
+          throw new Error("The Auto-Fit selection changed before the master was published.");
+        }
+        fs.renameSync(stagedPath, fullAudioPath);
+        if (masterSig) {
+          try { fs.writeFileSync(signaturePath, masterSig, "utf8"); } catch (_) { /* optional cache */ }
+        }
+      }
+      if (stagedPath && latestEp.autoFitVersion === "decoded_slots_v1") {
+        latestEp.autoFitted = latestEp.scriptData.autoFitted = true;
+        if (latestEp.autoFitRuntime?.status === "publishing") latestEp.autoFitRuntime.status = "completed";
+      }
       latestEp.fullAudioPath = fullAudioPath;
       latestEp.fullAudioUrl = relAudioUrl;
       latestEp.audioGenerated = true;
@@ -300,6 +346,8 @@ async function resyncAutoFitMasterNarration(
   } catch (syncErr) {
     console.warn(`[Auto-Fit Speed] Notice re-syncing master narration: ${syncErr.message}`);
     return null;
+  } finally {
+    if (stagedPath) await fs.promises.rm(stagedPath, { force: true });
   }
 }
 

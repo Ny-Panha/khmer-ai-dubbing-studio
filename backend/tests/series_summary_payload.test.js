@@ -45,3 +45,41 @@ test('series summary drops heavy episode fields and stays below 30 KB for 55 epi
     assert.equal('videoClips' in episode, false);
   }
 });
+
+test('v3 Auto-Fit summary rejects unresolved too-long speech', () => {
+  const episode = { id: 'ep_6', autoFitted: true, autoFitVersion: 'v3_natural_ripple', scriptData: { segments: [{ id: 8, startSec: 9, endSec: 10, audioUrl: 'voice.wav', autoFitStatus: 'too_long' }] } };
+  const readiness = () => buildSeriesSummary({ id: 'test', episodes: [episode] }).episodes[0].summaryStats.af;
+  assert.equal(readiness(), 0);
+  episode.scriptData.segments[0].autoFitStatus = 'fitted';
+  assert.equal(readiness(), 1);
+});
+
+test('v3 frontend readiness rejects unresolved too-long speech', async () => {
+  const { checkEpisodeHasAutoFitReady } = await import('../../frontend/src/components/dashboard/geminiRouteHelpers.js');
+  const episode = { autoFitted: true, autoFitVersion: 'v3_natural_ripple', scriptData: { segments: [{ audioUrl: 'voice.wav', autoFitStatus: 'too_long' }] } };
+  assert.equal(checkEpisodeHasAutoFitReady(episode), false);
+  episode.scriptData.segments[0].autoFitStatus = 'fit';
+  assert.equal(checkEpisodeHasAutoFitReady(episode), true);
+  episode.scriptData.segments = [{ startSec: 0.3, audioStartSec: 0.3, audioUrl: 'b.wav', finalAudioDuration: 0.1, autoFitStatus: 'fit' }, { startSec: 0.1, audioStartSec: 0.1, audioUrl: 'a.wav', finalAudioDuration: 0.201, autoFitStatus: 'fit' }];
+  assert.equal(checkEpisodeHasAutoFitReady(episode), false);
+  episode.scriptData.segments[1].finalAudioDuration = 0.2;
+  assert.equal(checkEpisodeHasAutoFitReady(episode), true);
+  episode.scriptData.segments[1].audioEndSec = 0.301;
+  assert.equal(checkEpisodeHasAutoFitReady(episode), false);
+  });
+test('v3 summary rejects measured overlaps even with fit status', () => {
+  const segments = [
+    { id: 2, startSec: 0.3, audioStartSec: 0.3, audioUrl: 'b.wav', finalAudioDuration: 0.1, autoFitStatus: 'fit' },
+    { id: 1, startSec: 0.1, audioStartSec: 0.1, audioUrl: 'a.wav', finalAudioDuration: 0.201, autoFitStatus: 'fit' }
+    ];
+    const episode = { id: 'ep_6', autoFitted: true, autoFitVersion: 'v3_natural_ripple', scriptData: { segments } };
+    const ready = () => buildSeriesSummary({ id: 'test', episodes: [episode] }).episodes[0].summaryStats.af;
+    assert.equal(ready(), 0);
+    segments[1].finalAudioDuration = 0.2;
+    assert.equal(ready(), 1);
+    segments[1].audioEndSec = 0.301;
+    assert.equal(ready(), 0);
+    segments[1].audioEndSec = 0.3;
+    assert.equal(ready(), 1);
+  });
+  

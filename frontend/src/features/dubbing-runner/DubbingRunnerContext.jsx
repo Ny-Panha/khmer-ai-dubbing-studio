@@ -5,6 +5,7 @@ import { fetchInteractiveApi, fetchResilientGet } from '../../services/api/clien
 import {
   checkEpisodeHasScript,
   checkEpisodeHasAudioReady,
+  hasVerifiedVoicePlacement,
   checkEpisodeHasAnyVoiceAudio,
   checkEpisodeHasDemucsReady,
   checkEpisodeHasAutoFitReady,
@@ -663,10 +664,10 @@ export function DubbingRunnerProvider({
           if (voiceRes?.skipped && checkEpisodeHasAudioReady(freshEp, null, null)) {
             stepsStatus.voice = { status: 'completed' };
           } else {
-            stepsStatus.voice = { status: 'failed' };
+            stepsStatus.voice = { status: voiceRes?.reviewNeeded ? 'review_needed' : 'failed' };
             return {
               ...createStepResult({
-                status: STEP_STATUS.FAILED,
+                status: voiceRes?.reviewNeeded ? STEP_STATUS.REVIEW_NEEDED : STEP_STATUS.FAILED,
                 error: voiceRes?.error || voiceRes?.reason || 'Voice generation failed',
               }),
               failedStep: 'voice',
@@ -931,7 +932,7 @@ export function DubbingRunnerProvider({
       if (options.force) {
         queue = candidates.filter((ep) => checkEpisodeHasScript(ep));
       } else {
-        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && !checkEpisodeHasAudioReady(ep, null, null));
+        queue = candidates.filter((ep) => checkEpisodeHasScript(ep) && !hasVerifiedVoicePlacement(ep));
       }
 
       if (queue.length === 0) {
@@ -968,7 +969,7 @@ export function DubbingRunnerProvider({
         queue = candidates.filter((ep) => {
           const hasScript = checkEpisodeHasScript(ep);
           const textBroken = getEpisodeBrokenSummary(ep)?.textBrokenCount || 0;
-          const hasAudio = checkEpisodeHasAudioReady(ep, null, null);
+          const hasAudio = hasVerifiedVoicePlacement(ep);
           const hasDemucs = checkEpisodeHasDemucsReady(ep, null, null, targetSepPreset);
           return !(hasScript && textBroken === 0 && hasAudio && hasDemucs);
         });
