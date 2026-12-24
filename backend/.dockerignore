@@ -1,0 +1,14 @@
+node_modules
+uploads
+outputs
+temp
+tests
+.env
+.env.*
+*.log
+*.tmp
+models/sense-voice
+services/models
+__pycache__
+*.pyc
+.git

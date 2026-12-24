@@ -34,6 +34,7 @@ const {
   readGlobalVideoEditSettings,
   writeGlobalVideoEditSettings,
 } = require("../services/globalLogoSettingsService");
+const { isRemoteVoiceOnlyMode } = require("../middleware/remoteVoiceAuth");
 
 const router = express.Router();
 
@@ -78,6 +79,14 @@ const upload = multer({
  */
 router.get("/health", (req, res) => {
   res.set("Cache-Control", "no-store");
+  if (isRemoteVoiceOnlyMode()) {
+    return res.json({
+      status: "ok",
+      app: "Khmer AI Video Dubbing Studio Voice API",
+      version: "2.0.0",
+      mode: "remote_voice_only",
+    });
+  }
   const keys = extractAllGeminiKeys();
   const invalidKeys = getGlobalInvalidKeys();
   const activeKeys = keys.filter((k) => !invalidKeys.has(k));

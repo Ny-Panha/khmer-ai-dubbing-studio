@@ -40,9 +40,13 @@ function attachAbortKill(proc, signal, onAbortCallback) {
 }
 
 function resolveBinary(cmdName, fallbackPath) {
+  const envKey = `${String(cmdName || "").toUpperCase()}_PATH`;
+  const envPath = process.env[envKey];
+  if (envPath && fs.existsSync(envPath)) return envPath;
   try {
     const { execSync } = require("child_process");
-    const sysPath = execSync(`where ${cmdName}`, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split(/\r?\n/)[0].trim();
+    const lookupCmd = process.platform === "win32" ? `where ${cmdName}` : `which ${cmdName}`;
+    const sysPath = execSync(lookupCmd, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).split(/\r?\n/)[0].trim();
     if (sysPath && fs.existsSync(sysPath)) return sysPath;
   } catch (_) {}
   return fallbackPath;

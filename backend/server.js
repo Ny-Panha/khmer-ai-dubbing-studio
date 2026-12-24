@@ -44,6 +44,7 @@ const { killAllProcesses } = require("./utils/processRegistry.js");
 const { shutdownPersistentWorker } = require("./services/pythonEdgeTts.js");
 const { cancelAllBatchExportJobs } = require("./services/batchExportService.js");
 const { validateJsonBodyEnvelope } = require("./middleware/validateRequest.js");
+const { createRemoteVoiceGuard, isRemoteVoiceOnlyMode } = require("./middleware/remoteVoiceAuth.js");
 const mediaStreamMiddleware = require("./middleware/mediaStream.js");
 const systemRoutes = require("./routes/systemRoutes.js");
 const scriptRoutes = require("./routes/scriptRoutes.js");
@@ -53,14 +54,21 @@ const jobRoutes = require("./routes/jobRoutes.js");
 const seriesRoutes = require("./routes/seriesRoutes.js");
 const downloadRoutes = require("./routes/downloadRoutes.js");
 const srtTranslatorRoutes = require("./routes/srtTranslatorRoutes.js");
+const { createVoiceJobRouter } = require("./routes/voiceJobRoutes.js");
+const { defaultVoiceJobService } = require("./services/voiceJobService.js");
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const { remoteVoiceGuard, requireVoiceJobsAuth } = createRemoteVoiceGuard();
 
-// Scoped JSON body parsers: 5MB standard limit, 50MB strictly for project/subtitle/series sync endpoints
+// Scoped JSON body parsers: 1MB for remote voice jobs, 5MB standard, 50MB strictly for studio sync endpoints
+const voiceJobJsonParser = express.json({ limit: "1mb" });
 const standardJsonParser = express.json({ limit: "5mb" });
 const highPayloadJsonParser = express.json({ limit: "50mb" });
 const highPayloadUrlEncodedParser = express.urlencoded({ extended: true, limit: "50mb" });
+
+// Enforce remote API-key auth & rate limits before /uploads and all /api routes (pure localhost unchanged)
+app.use(remoteVoiceGuard);
 
 // Handle upload CORS and preflights before the global CORS middleware.
 app.use("/uploads", mediaStreamMiddleware);
@@ -98,12 +106,14 @@ const HIGH_PAYLOAD_ROUTE_PREFIXES = [
   "/api/render-video",
   "/api/render-batch",
 ];
+app.use("/api/voice-jobs", voiceJobJsonParser);
 app.use(HIGH_PAYLOAD_ROUTE_PREFIXES, highPayloadJsonParser, highPayloadUrlEncodedParser);
 app.use(standardJsonParser);
 app.use(express.urlencoded({ extended: true, limit: "5mb" }));
 app.use(validateJsonBodyEnvelope);
 
 // Modular API Routes
+app.use("/api/voice-jobs", createVoiceJobRouter({ authMiddleware: requireVoiceJobsAuth }));
 app.use("/api", systemRoutes);
 app.use("/api", scriptRoutes);
 app.use("/api", audioRoutes);
@@ -163,15 +173,17 @@ if (require.main === module) {
   }
 
   // Startup Demucs Cleanup: Non-blocking sweep for orphaned Python demucs workers left by a previous crash/restart
-  // (runs asynchronously so port 5000 binds immediately without 1-3s ECONNREFUSED/502 startup downtime)
-  try {
-    const audioSeparationService = require("./services/audioSeparationService");
-    if (typeof audioSeparationService.killAllDemucsSystemProcessesAsync === "function") {
-      audioSeparationService.killAllDemucsSystemProcessesAsync().catch(() => {});
-    } else {
-      audioSeparationService.killAllDemucsSystemProcesses();
-    }
-  } catch (_) {}
+  // (skipped in REMOTE_VOICE_ONLY mode where Demucs is not installed/used)
+  if (!isRemoteVoiceOnlyMode()) {
+    try {
+      const audioSeparationService = require("./services/audioSeparationService");
+      if (typeof audioSeparationService.killAllDemucsSystemProcessesAsync === "function") {
+        audioSeparationService.killAllDemucsSystemProcessesAsync().catch(() => {});
+      } else {
+        audioSeparationService.killAllDemucsSystemProcesses();
+      }
+    } catch (_) {}
+  }
 
   // Register canonical pipeline worker BEFORE listening so queued/recovered jobs start cleanly in worker slots
   ensurePipelineWorkerRegistered(productionJobQueue);
@@ -182,6 +194,7 @@ if (require.main === module) {
       isServerReady = true;
       console.log(`🚀 Khmer AI Dubbing Backend running on http://${HOST === "0.0.0.0" ? "localhost" : HOST}:${PORT}`);
       if (!startupVoiceBankSyncScheduled &&
+          !isRemoteVoiceOnlyMode() &&
           process.env.NODE_ENV !== "test" &&
           !process.env.NODE_TEST_CONTEXT) {
         startupVoiceBankSyncScheduled = true;
@@ -220,6 +233,10 @@ if (require.main === module) {
 
     try {
       cancelAllBatchExportJobs();
+    } catch (_) {}
+
+    try {
+      defaultVoiceJobService.shutdown();
     } catch (_) {}
 
     try {

@@ -1,0 +1,65 @@
+# Paid Render Blueprint — DragonDub Studio Remote Voice Backend (Singapore)
+# Plan: 0.5c-512mb (~$7/month always-on Starter: 0.5 CPU, 512 MB RAM)
+# NOTE: Standalone from telegram_vip_bot/render.yaml — do NOT modify telegram_vip_bot/.
+# Deploy is disabled for autoDeploy until confirmed by owner.
+
+services:
+  - type: web
+    name: dragondub-voice-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    region: singapore
+    plan: 0.5c-512mb
+    autoDeploy: false
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: UV_THREADPOOL_SIZE
+        value: "4"
+      # Security: fail-closed API-key auth + voice-only route allowlist (no open public access)
+      - key: VOICE_AUTH_REQUIRED
+        value: "true"
+      - key: REMOTE_VOICE_ONLY
+        value: "true"
+      # Secret — owner fills this in Render Dashboard (never commit real key!)
+      # Generate with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+      - key: VOICE_API_KEY
+        sync: false
+      # Optional comma-separated browser origins (leave blank for Jarvis server-to-server calls)
+      - key: ALLOWED_ORIGINS
+        sync: false
+      # TTS / Edge-TTS tuning for 512 MB RAM Starter instance
+      - key: TTS_CONCURRENCY
+        value: "2"
+      - key: TTS_VOICE_BANK_MIRROR_BOTH
+        value: "false"
+      # Voice job queue & payload limits
+      - key: VOICE_JOB_CONCURRENCY
+        value: "1"
+      - key: VOICE_JOB_MAX_QUEUE
+        value: "10"
+      - key: VOICE_JOB_MAX_CUES
+        value: "150"
+      - key: VOICE_JOB_MAX_CUE_CHARS
+        value: "600"
+      - key: VOICE_JOB_MAX_TOTAL_CHARS
+        value: "25000"
+      - key: VOICE_JOB_TTL_MS
+        value: "1800000"
+      - key: VOICE_JOB_MAX_STORED
+        value: "40"
+      # Per-client rate limits (per minute)
+      - key: VOICE_RATE_LIMIT_SUBMIT_PER_MIN
+        value: "12"
+      - key: VOICE_RATE_LIMIT_PER_MIN
+        value: "120"
+      - key: VOICE_AUTH_FAIL_LIMIT_PER_MIN
+        value: "20"
+      # Optional — only needed if you later enable Gemini-based routes (not required for Jarvis Edge-TTS voice)
+      - key: GEMINI_API_KEY
+        sync: false
