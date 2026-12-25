@@ -12,7 +12,11 @@ const {
   createWebAppServer,
   computeFilteredRevenue,
   computeAdminStats,
-  filterAndSortMembers
+  filterAndSortMembers,
+  resolveAdminNotifyChatIds,
+  callTelegramWithRetry,
+  notifyAdminsPaymentSubmitted,
+  notifyAdminsPaymentApproved
 } = require('./webappServer');
 const {
   WEBAPP_BUTTON_LABEL,
@@ -42,7 +46,15 @@ function makeTempDb() {
   };
 }
 
-async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T00:00:00Z'), nowProvider = null }) {
+async function startTestServer({
+  db,
+  bot = null,
+  nowDate = new Date('2026-12-08T00:00:00Z'),
+  nowProvider = null,
+  adminChatId = String(ADMIN_USER.id),
+  adminIds = '',
+  retryOptions = { attempts: 3, baseDelayMs: 0 }
+}) {
   const server = createWebAppServer({
     db,
     bot,
@@ -58,8 +70,10 @@ async function startTestServer({ db, bot = null, nowDate = new Date('2026-12-08T
       adminUsername: 'ny_panha'
     },
     vipChannelId: '-1001234567890',
-    adminChatId: String(ADMIN_USER.id),
+    adminChatId,
+    adminIds,
     nowProvider: nowProvider || (() => nowDate),
+    retryOptions,
     logger: { log: () => {}, warn: () => {}, error: () => {} }
   });
 
@@ -1650,4 +1664,236 @@ test('Drama Request API: submit ok, validation, HTML escaping, rate limits, dupl
     await srv.close();
     ctx.cleanup();
   }
+});
+
+test('Payment submit + approve sends Telegram admin chat message with retry, photo-to-text fallback, and all required fields', async () => {
+  const ctx = makeTempDb();
+  const nowDate = new Date('2026-12-25T01:45:00.000Z');
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+
+  let sendPhotoAttempts = 0;
+  let forcePhotoFailAlways = false;
+  const sentPhotos = [];
+  const sentMessages = [];
+  const editedTexts = [];
+  const editedCaptions = [];
+
+  const mockBot = {
+    sendPhoto: async (chatId, media, opts) => {
+      sendPhotoAttempts += 1;
+      if (forcePhotoFailAlways || sendPhotoAttempts === 1) {
+        throw new Error('EFATAL: AggregateError');
+      }
+      sentPhotos.push({ chatId: String(chatId), media, opts });
+      return { message_id: 7000 + sentPhotos.length, photo: [{ file_id: `fid_${sentPhotos.length}` }] };
+    },
+    sendMessage: async (chatId, text, opts) => {
+      sentMessages.push({ chatId: String(chatId), text, opts });
+      return { message_id: 8000 + sentMessages.length };
+    },
+    editMessageCaption: async (caption, opts) => {
+      editedCaptions.push({ caption, opts });
+      return true;
+    },
+    editMessageText: async (text, opts) => {
+      editedTexts.push({ text, opts });
+      return true;
+    },
+    unbanChatMember: async () => true,
+    createChatInviteLink: async () => ({ invite_link: 'https://t.me/+AdminNotifyInvite' })
+  };
+
+  // Use adminIds with empty adminChatId to prove ADMIN_IDS-only deployments still notify all admins
+  const srv = await startTestServer({
+    db: ctx.db,
+    bot: mockBot,
+    nowDate,
+    adminChatId: '',
+    adminIds: `${ADMIN_USER.id},900009`,
+    retryOptions: { attempts: 3, baseDelayMs: 0 }
+  });
+
+  const buyerInit = signTelegramInitData({
+    auth_date: nowSec - 5,
+    user: { id: 555001, first_name: 'Rithy', last_name: 'Test', username: 'rithy_vip' }
+  }, TEST_BOT_TOKEN);
+  const adminInit = signTelegramInitData({
+    auth_date: nowSec - 5,
+    user: ADMIN_USER
+  }, TEST_BOT_TOKEN);
+
+  try {
+    // Case 1: First sendPhoto hits transient EFATAL: AggregateError -> retries & delivers to BOTH admins
+    const slip1 = Buffer.from(`receipt-case-1-${'A'.repeat(100)}`).toString('base64');
+    const sub1 = await fetch(`${srv.baseUrl}/api/webapp/me/submit-receipt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': buyerInit },
+      body: JSON.stringify({
+        planId: '3m',
+        imageBase64: `data:image/png;base64,${slip1}`,
+        transactionId: 'ABA2026001'
+      })
+    });
+    assert.equal(sub1.status, 200);
+    const sub1Json = await sub1.json();
+    assert.equal(sub1Json.ok, true);
+    assert.equal(sub1Json.adminNotifiedCount, 2);
+    assert.equal(sendPhotoAttempts, 3, '1 failed attempt + 1 retry for admin 1 + 1 send for admin 2');
+    assert.equal(sentPhotos.length, 2);
+    assert.deepEqual(sentPhotos.map(p => p.chatId).sort(), ['900001', '900009']);
+
+    // Verify ALL 6 required fields on payment submit notification
+    const submitCaption = sentPhotos[0].opts.caption;
+    assert.ok(submitCaption.includes('Rithy Test'), 'submit must include name');
+    assert.ok(submitCaption.includes('@rithy_vip'), 'submit must include username');
+    assert.ok(submitCaption.includes('Dragon Town VIP — 3 ខែ'), 'submit must include plan');
+    assert.ok(submitCaption.includes('$2.50'), 'submit must include amount');
+    assert.ok(submitCaption.includes('25/12/2026'), 'submit must include time');
+    assert.ok(submitCaption.includes('កំពុងរង់ចាំ (Pending)'), 'submit must include pending status');
+
+    // Approve payment #1 -> BOTH admins receive a Telegram sendMessage with all 6 required fields + old captions edited
+    const app1 = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+      body: JSON.stringify({ paymentId: sub1Json.payment.id, planId: '3m' })
+    });
+    assert.equal(app1.status, 200);
+    const app1Json = await app1.json();
+    assert.equal(app1Json.ok, true);
+    assert.equal(app1Json.adminNotifiedCount, 2);
+    assert.equal(editedCaptions.length, 2);
+
+    const adminApproveMsgs = sentMessages.filter(m => m.chatId === '900001' || m.chatId === '900009');
+    assert.equal(adminApproveMsgs.length, 2);
+    for (const msg of adminApproveMsgs) {
+      assert.ok(msg.text.includes('Rithy Test'), 'approve must include name');
+      assert.ok(msg.text.includes('@rithy_vip'), 'approve must include username');
+      assert.ok(msg.text.includes('Dragon Town VIP — 3 ខែ'), 'approve must include plan');
+      assert.ok(msg.text.includes('$2.50'), 'approve must include amount');
+      assert.ok(msg.text.includes('25/12/2026'), 'approve must include time');
+      assert.ok(msg.text.includes('អនុម័តរួចរាល់ (Approved)'), 'approve must include approved status');
+    }
+
+    // Case 2: Persistent sendPhoto failure -> falls back to sendMessage so admin STILL gets notified + local photo preserved
+    forcePhotoFailAlways = true;
+    sentMessages.length = 0;
+    editedTexts.length = 0;
+
+    const slip2 = Buffer.from(`receipt-case-2-${'B'.repeat(100)}`).toString('base64');
+    const sub2 = await fetch(`${srv.baseUrl}/api/webapp/me/submit-receipt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': buyerInit },
+      body: JSON.stringify({
+        planId: '6m',
+        imageBase64: `data:image/png;base64,${slip2}`
+      })
+    });
+    assert.equal(sub2.status, 200);
+    const sub2Json = await sub2.json();
+    assert.equal(sub2Json.adminNotifiedCount, 2);
+
+    const fallbackMsgs = sentMessages.filter(m => m.chatId === '900001' || m.chatId === '900009');
+    assert.equal(fallbackMsgs.length, 2, 'Fallback text message must arrive in every admin chat');
+    assert.ok(fallbackMsgs[0].text.includes('Rithy Test'));
+    assert.ok(fallbackMsgs[0].text.includes('@rithy_vip'));
+    assert.ok(fallbackMsgs[0].text.includes('Dragon Town VIP — 6 ខែ'));
+    assert.ok(fallbackMsgs[0].text.includes('$4.50'));
+    assert.ok(fallbackMsgs[0].text.includes('កំពុងរង់ចាំ (Pending)'));
+    assert.ok(fallbackMsgs[0].opts?.reply_markup?.inline_keyboard?.length > 0);
+
+    // Local receipt photo must still be available in Mini App when sendPhoto fell back to text
+    const photoPreviewRes = await fetch(`${srv.baseUrl}/api/webapp/admin/payment-photo/${sub2Json.payment.id}`, {
+      headers: { 'X-Telegram-Init-Data': adminInit }
+    });
+    assert.equal(photoPreviewRes.status, 200);
+
+    // Approve payment #2 -> edits fallback text messages via editMessageText AND sends fresh approval notification
+    sentMessages.length = 0;
+    const app2 = await fetch(`${srv.baseUrl}/api/webapp/admin/payments/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': adminInit },
+      body: JSON.stringify({ paymentId: sub2Json.payment.id, planId: '6m' })
+    });
+    assert.equal(app2.status, 200);
+    const app2Json = await app2.json();
+    assert.equal(app2Json.adminReceiptUpdated, true);
+    assert.equal(app2Json.adminNotifiedCount, 2);
+    assert.equal(editedTexts.length, 2);
+
+    const approve2Msgs = sentMessages.filter(m => m.chatId === '900001' || m.chatId === '900009');
+    assert.equal(approve2Msgs.length, 2);
+    assert.ok(approve2Msgs[0].text.includes('$4.50'));
+    assert.ok(approve2Msgs[0].text.includes('អនុម័តរួចរាល់ (Approved)'));
+  } finally {
+    await srv.close();
+    ctx.cleanup();
+  }
+});
+
+test('callTelegramWithRetry fails fast on 403 and notifyAdminsPaymentSubmitted/Approved deduplicate admin recipients', async () => {
+  let forbiddenCalls = 0;
+  await assert.rejects(
+    () => callTelegramWithRetry(
+      async () => {
+        forbiddenCalls += 1;
+        const err = new Error('ETELEGRAM: 403 Forbidden: bot was blocked by the user');
+        err.response = { statusCode: 403 };
+        throw err;
+      },
+      { attempts: 3, baseDelayMs: 0 }
+    ),
+    /403 Forbidden/
+  );
+  assert.equal(forbiddenCalls, 1, '403 Forbidden must not be retried');
+
+  const recipients = resolveAdminNotifyChatIds({
+    adminChatId: '1625903743',
+    adminIdSet: new Set(['1625903743', '900009'])
+  });
+  assert.deepEqual(recipients, ['1625903743', '900009']);
+
+  const delivered = [];
+  const botStub = {
+    sendPhoto: async (chatId, fileId, opts) => {
+      delivered.push({ type: 'photo', chatId, fileId, caption: opts.caption });
+      return { message_id: 101 };
+    },
+    sendMessage: async (chatId, text) => {
+      delivered.push({ type: 'message', chatId, text });
+      return { message_id: 102 };
+    }
+  };
+
+  const subRes = await notifyAdminsPaymentSubmitted({
+    bot: botStub,
+    adminChatId: '1625903743',
+    adminIdSet: new Set(['1625903743']),
+    payment: { id: 'pay_bot_1', userId: '333', name: 'Vicheka', username: 'vicheka' },
+    plan: { id: '1m', title: 'Dragon Town VIP — 1 ខែ', days: 30, priceUsd: '1.00' },
+    photoSource: 'tg_file_id_1',
+    source: 'bot',
+    now: new Date('2026-12-25T02:00:00Z'),
+    retryOptions: { attempts: 2, baseDelayMs: 0 }
+  });
+  assert.equal(subRes.notifiedCount, 1);
+  assert.equal(delivered.filter(d => d.type === 'photo').length, 1);
+  assert.ok(delivered[0].caption.includes('Vicheka'));
+  assert.ok(delivered[0].caption.includes('@vicheka'));
+  assert.ok(delivered[0].caption.includes('$1.00'));
+  assert.ok(delivered[0].caption.includes('Pending'));
+
+  const appRes = await notifyAdminsPaymentApproved({
+    bot: botStub,
+    adminChatId: '1625903743',
+    adminIdSet: new Set(['1625903743']),
+    payment: { id: 'pay_bot_1', userId: '333', name: 'Vicheka', username: 'vicheka' },
+    plan: { id: '1m', title: 'Dragon Town VIP — 1 ខែ', days: 30, priceUsd: '1.00' },
+    source: 'bakong_md5',
+    now: new Date('2026-12-25T02:01:00Z'),
+    retryOptions: { attempts: 2, baseDelayMs: 0 }
+  });
+  assert.equal(appRes.notifiedCount, 1);
+  const appMsg = delivered.find(d => d.type === 'message');
+  assert.ok(appMsg.text.includes('Vicheka'));
+  assert.ok(appMsg.text.includes('Bakong (Approved)'));
 });

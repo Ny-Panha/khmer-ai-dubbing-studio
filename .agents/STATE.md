@@ -489,6 +489,25 @@
 - **Active Environment:** `E:\khmer_ai_dubbing_studio` port `5000` still running old `node server.js` PID `8356` (not restarted yet). Muse4AI running on `127.0.0.1:47821`.
 - **Next Steps:** User pastes `MUSE4AI_API_KEY` (scope `generate`, recommend rotating since key appeared in screenshot) into `E:\khmer_ai_dubbing_studio\backend\.env` manually. Then restart backend `5000`, verify `/api/health` shows `muse4aiConfigured: true` & `muse4aiReachable: true`, run Step 1 on 1 EP with `Muse4AI @translator` vs `Gemini` side-by-side (segments, bookish hits, long lines, time/chunk, `fallbackReasons`), and test live close-app fallback once.
 
+## Last Session — Antigravity IDE 2026-12-25 07:45 UTC+7
+
+- **Branch:** `vip_payment_admin_notification` pushed fast-forward to `origin/main` (local `E:/khmer_ai_dubbing_studio` uncommitted Studio edits left completely untouched).
+- **Root Cause Found (Render Live Logs + Code Audit):**
+  1. Render service `telegram-vip-bot-hc12` (`srv-dcbjug59fdbs73bqnf80`, Node `v24.22.1`) hit `EFATAL: AggregateError` on `bot.sendPhoto` during Mini App receipt submission (`2026-12-24T01:20:08Z`) and drama request notification (`2026-12-24T01:22:05Z`) because `node-telegram-bot-api` did not force IPv4 (`dns.setDefaultResultOrder('ipv4first')`, `net.setDefaultAutoSelectFamily(false)`, `request.agentOptions.family: 4`). When `sendPhoto` failed, payment was still saved to DB (visible in Mini App) with zero retry and no `sendMessage` fallback to Admin chat.
+  2. Payment submit only targeted single `ADMIN_CHAT_ID` (ignoring `ADMIN_IDS`/`ADMIN_ID`) and omitted an explicit status field; payment approve in Mini App, Bot callback, and Bakong auto-verify never sent a fresh Telegram summary message to Admin chat.
+- **Summary of Changes (`telegram_vip_bot/` only):**
+  - `telegram_vip_bot/ui.js`: Added `buildAdminPaymentSubmitCaption` and `buildAdminPaymentApprovedMessage` (HTML-escaped, <1024 chars, all 6 fields: name, username, plan, amount, time, status).
+  - `telegram_vip_bot/webappServer.js`: Added `callTelegramWithRetry` (retries transient `EFATAL`/`AggregateError`/5xx/429, fast-fails 400/403), `notifyAdminsPaymentSubmitted` (sends to all `ADMIN_CHAT_ID` + `ADMIN_IDS` recipients with retry + automatic `sendMessage` text fallback when `sendPhoto` fails while preserving `localReceiptBase64`), `notifyAdminsPaymentApproved` (sends fresh Telegram message to all admin chats on approval), and `updateAdminSubmittedPaymentMessages` (updates both photo and text-fallback cards). Wired into `POST /api/webapp/me/submit-receipt`, `POST /api/webapp/admin/payments/approve`, `POST /api/webapp/admin/payments/reject`, and `notifyAdminsNewDramaRequest`.
+  - `telegram_vip_bot/bot.js`: Added Node 24 IPv4 hardening (`dns.setDefaultResultOrder('ipv4first')`, `net.setDefaultAutoSelectFamily(false)`, `TelegramBot` `request: { family: 4, agentOptions: { keepAlive: true, family: 4 } }`), wrapped `photo`/`document` receipt handlers in `try/catch`, wired `notifyAdminsPaymentSubmitted` for Bot chat receipt uploads, and wired `notifyAdminsPaymentApproved` for Bot inline approve + Bakong auto-approve.
+  - `telegram_vip_bot/ui.test.js`, `telegram_vip_bot/verification_and_expiry.test.js`, `telegram_vip_bot/webapp.test.js`: Added tests covering submit/approve message fields, HTML escaping, retry on `EFATAL: AggregateError`, photo-to-text fallback, multi-admin `ADMIN_IDS` delivery, 403 fast-fail, and `bot.js` IPv4 hardening.
+- **Verification:**
+  - `node --check` on all 6 modified files: **PASS**.
+  - `npm --prefix telegram_vip_bot test`: **45/45 PASS, 0 fail** (verified offline end-to-end test payment submit + approve messages arrive in admin chat with name, username, plan, amount, time, status, including `EFATAL: AggregateError` retry and text fallback).
+  - `git diff --check`: **PASS** (0 whitespace issues).
+  - Live Render Telegram test: Deploying to Render `telegram-vip-bot-hc12` via `origin/main` push; ready for live payment submit + approve check.
+- **Active Environment:** Worktree branch `vip_payment_admin_notification` pushed to `origin/main`; Render `telegram-vip-bot-hc12` (`https://telegram-vip-bot-hc12.onrender.com`) auto-deploying from `main`.
+- **Next Steps:** Verify Render deploy is live and test one live payment submit + approve in Telegram to confirm push notification arrives in Admin chat (`1625903743`).
+
 ## Last Session - Codex CLI 2026-12-23 16:44 ICT - PARTIAL
 
 Summary - Generate Voice now checks decoded 48 kHz stereo PCM against each original script slot, uses a maximum speed of 1.25x, and can shorten spoken Khmer and retry synthesis twice. Script aliases and voice identity remain separate from the spoken take. Single, batch, all-steps and manual Auto-Fit use the shared fit check. Failed or held clips cannot push their neighbors to another track. Review blocks publishing, sync and export. Reopening the episode checks shortened takes against the spoken text. No Git branch, stash, commit or push. Existing work preserved on feature/step1-script-ocr-asr at 5ed61af.
