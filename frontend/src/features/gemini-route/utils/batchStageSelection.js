@@ -547,6 +547,7 @@ export function buildStageRedoDispatch(params = {}) {
       force: true,
       forceRegen: true,
       confirmed: true,
+      overwriteEditedClips: true,
     },
     counts: {
       total: plan.redoTargets.length,
@@ -570,12 +571,12 @@ function resolveRedoDialogCopy(stageKey, { count, breakdownText, isOcrOnly, pres
     all: {
       badge: 'REDO ALL STEPS',
       title: 'ធ្វើឡើងវិញទាំងអស់ (Script + សំឡេង AI + Clean BGM)?',
-      message: `នឹងដំណើរការធ្វើឡើងវិញ (Force) លើទាំង ${count} ភាគដែលបានជ្រើស${breakdownText} — ទិន្នន័យចាស់នៃភាគទាំងនេះនឹងត្រូវបង្កើតជាន់ឡើងវិញ។`,
+      message: `នឹងដំណើរការធ្វើឡើងវិញ (Force) លើទាំង ${count} ភាគដែលបានជ្រើស${breakdownText} — ទិន្នន័យចាស់នៃភាគទាំងនេះ (រួមទាំងឃ្លាដែលបានកែដោយដៃ) នឹងត្រូវបង្កើតជាន់ឡើងវិញ។`,
     },
     translate: {
       badge: isOcrOnly ? 'RE-RUN .SRT' : 'RE-TRANSLATE',
       title: isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT) ឡើងវិញ?' : 'បកប្រែ Script ឡើងវិញ?',
-      message: `នឹង${isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT)' : 'បកប្រែ Script'}ឡើងវិញលើទាំង ${count} ភាគដែលបានជ្រើស${breakdownText}។ Script ចាស់នៃភាគដែលបានជ្រើសនឹងត្រូវសរសេរជាន់ឡើងវិញ។`,
+      message: `នឹង${isOcrOnly ? 'ចាប់ Subtitle ចិន (.SRT)' : 'បកប្រែ Script'}ឡើងវិញលើទាំង ${count} ភាគដែលបានជ្រើស${breakdownText}។ Script ចាស់នៃភាគដែលបានជ្រើស (រួមទាំងឃ្លាដែលបានកែដោយដៃ) នឹងត្រូវសរសេរជាន់ឡើងវិញ។`,
     },
     tts: {
       badge: 'RE-VOICE',
@@ -631,4 +632,168 @@ export async function runPendingScriptGroups(unscripted, broken, options, run) {
     if (!result?.completed || options.generationMode !== 'fast_ocr') return result;
   }
   if (broken.length && !options.ocrOnly) return run('repair', broken, options);
+}
+
+/**
+ * Build a minimal episode state patch that clears old output/status for a forced rerun ("Again / ធ្វើឡើងវិញ")
+ * of the selected step BEFORE execution begins, so done counts drop immediately and cards flip to Running/Queued.
+ */
+export function buildEpisodeForceRerunClearPatch(ep, stepType = 'all3', options = {}) {
+  if (!ep || typeof ep !== 'object') return null;
+  const normalizedStage = normalizeBatchStageKey(stepType);
+  const preset = String(options?.separationPreset || ep.separationPreset || 'turbo').trim().toLowerCase();
+  const patch = {};
+  const nextSummary = ep.summaryStats && typeof ep.summaryStats === 'object'
+    ? { ...ep.summaryStats }
+    : null;
+  let summaryChanged = false;
+
+  const applyDemucsClear = () => {
+    const prevArtifacts = ep.separationArtifacts && typeof ep.separationArtifacts === 'object'
+      ? { ...ep.separationArtifacts }
+      : null;
+    if (prevArtifacts) {
+      delete prevArtifacts[preset];
+      patch.separationArtifacts = prevArtifacts;
+    }
+    const prevReady = Array.isArray(ep.separationPresetsReady) ? ep.separationPresetsReady : [];
+    const remainingPresets = prevReady.filter((p) => String(p || '').trim().toLowerCase() !== preset);
+    patch.separationPresetsReady = remainingPresets;
+    const activePreset = String(ep.separationPreset || 'turbo').trim().toLowerCase();
+    if (remainingPresets.length === 0 || activePreset === preset) {
+      const fallbackPreset = remainingPresets[0] || null;
+      const fallbackArt = (fallbackPreset && prevArtifacts && prevArtifacts[fallbackPreset]) || null;
+      patch.bgmAudioUrl = fallbackArt?.bgmAudioUrl || null;
+      patch.cleanBgmUrl = fallbackArt?.bgmAudioUrl || null;
+      patch.cleanBgmPath = fallbackArt?.cleanBgmPath || null;
+      patch.isDemucsDone = Boolean(fallbackArt);
+      patch.hasDemucs = Boolean(fallbackArt);
+      patch.cleanBgmMode = fallbackArt?.cleanBgmMode || null;
+      if (fallbackPreset) {
+        patch.separationPreset = fallbackPreset;
+      }
+    }
+  };
+
+  const applyAutoFitClear = () => {
+    patch.autoFitted = false;
+    patch.autoFitVersion = null;
+    patch.autoFitClearedForRerun = true;
+    if (ep.scriptData && typeof ep.scriptData === 'object') {
+      patch.scriptData = {
+        ...(patch.scriptData || ep.scriptData),
+        autoFitted: false,
+        autoFitVersion: null,
+      };
+    }
+    if (nextSummary) {
+      nextSummary.af = 0;
+      summaryChanged = true;
+    }
+  };
+
+  const applyVoiceClear = () => {
+    patch.audioGenerated = false;
+    patch.hasAudio = false;
+    patch.fullAudioUrl = null;
+    patch.fullAudioPath = null;
+    patch.masterAudioSignature = null;
+    patch.audioOutdated = true;
+    patch.isAudioOutdated = true;
+    patch.autoFitted = false;
+    patch.autoFitClearedForRerun = true;
+    if (ep.scriptData && typeof ep.scriptData === 'object') {
+      const baseScript = patch.scriptData || ep.scriptData;
+      const nextSegs = Array.isArray(baseScript.segments)
+        ? baseScript.segments.map((seg) => (
+            seg && typeof seg === 'object'
+              ? { ...seg, audioOutdated: true, ttsStatus: seg.skipTts || seg.skipTTS ? seg.ttsStatus : 'outdated' }
+              : seg
+          ))
+        : undefined;
+      patch.scriptData = {
+        ...baseScript,
+        autoFitted: false,
+        ...(nextSegs ? { segments: nextSegs } : {}),
+      };
+    }
+    if (nextSummary) {
+      const spokenTotal = Number(nextSummary.sc ?? nextSummary.n ?? 0) || 0;
+      nextSummary.ar = 0;
+      nextSummary.vr = 0;
+      nextSummary.vm = spokenTotal;
+      nextSummary.af = 0;
+      summaryChanged = true;
+    }
+  };
+
+  const applyCompactClear = () => {
+    patch.autoCompacted = false;
+    if (ep.scriptData && typeof ep.scriptData === 'object') {
+      patch.scriptData = {
+        ...(patch.scriptData || ep.scriptData),
+        autoCompacted: false,
+      };
+    }
+    if (nextSummary) {
+      nextSummary.cm = 0;
+      summaryChanged = true;
+    }
+  };
+
+  const applyTranslateClear = () => {
+    patch.hasScript = false;
+    patch.segmentCount = 0;
+    patch.scriptData = null;
+    patch.scriptSegments = [];
+    patch.audioGenerated = false;
+    patch.hasAudio = false;
+    patch.fullAudioUrl = null;
+    patch.fullAudioPath = null;
+    patch.autoFitted = false;
+    patch.autoFitClearedForRerun = true;
+    if (nextSummary) {
+      nextSummary.n = 0;
+      nextSummary.tb = 0;
+      nextSummary.vb = 0;
+      nextSummary.b = 0;
+      nextSummary.av = 0;
+      nextSummary.ar = 0;
+      nextSummary.vr = 0;
+      nextSummary.sc = 0;
+      nextSummary.vm = 0;
+      nextSummary.af = 0;
+      nextSummary.cm = 0;
+      nextSummary.ocr = 0;
+      summaryChanged = true;
+    }
+  };
+
+  if (normalizedStage === 'demucs') {
+    applyDemucsClear();
+  } else if (normalizedStage === 'tts') {
+    applyVoiceClear();
+  } else if (normalizedStage === 'autofit') {
+    applyAutoFitClear();
+  } else if (normalizedStage === 'compact') {
+    applyCompactClear();
+  } else if (normalizedStage === 'translate') {
+    applyTranslateClear();
+  } else if (normalizedStage === 'all') {
+    applyTranslateClear();
+    applyDemucsClear();
+  } else {
+    return null;
+  }
+
+  if (summaryChanged && nextSummary) {
+    patch.summaryStats = nextSummary;
+  }
+  return patch;
+}
+
+export function applyEpisodeForceRerunClear(ep, stepType = 'all3', options = {}) {
+  const patch = buildEpisodeForceRerunClearPatch(ep, stepType, options);
+  if (!patch) return ep;
+  return { ...ep, ...patch };
 }

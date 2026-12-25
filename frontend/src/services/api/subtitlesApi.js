@@ -105,6 +105,7 @@ export async function importFullSrtSplitApi({
   defaultGender = 'male',
   importMode = 'auto',
   subtitleLanguage = 'auto',
+  translationProvider = 'auto',
   genderCsvContent = null,
 }) {
   const res = await fetch('/api/dubbing/import-full-srt-split', {
@@ -117,6 +118,7 @@ export async function importFullSrtSplitApi({
       defaultGender,
       importMode,
       subtitleLanguage,
+      translationProvider,
       ...(genderCsvContent ? { genderCsvContent } : {}),
     }),
   });

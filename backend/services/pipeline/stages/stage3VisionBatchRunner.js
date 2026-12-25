@@ -552,51 +552,17 @@ function mergeFuzzyOcrCuePair(first, second) {
   return merged;
 }
 
-function deduplicateFuzzyOcrCues(rawCues = [], { maxGapSec = 1.5, windowGapSec = 2.5 } = {}) {
-  if (!Array.isArray(rawCues) || rawCues.length < 2) {
-    return Array.isArray(rawCues) ? [...rawCues] : [];
-  }
-  const sorted = [...rawCues].sort((a, b) => (Number(a?.startSec) || 0) - (Number(b?.startSec) || 0));
-  const merged = [];
-  const gapBetween = (a, b) => (Number(b?.startSec) || 0) - (Number(a?.endSec ?? a?.startSec) || 0);
-  const canMerge = (a, b, maxGap) => gapBetween(a, b) <= maxGap &&
-    isFuzzyChineseOcrDuplicate(getOcrCueText(a), getOcrCueText(b));
+const { mergeSubtitleRuns } = require('../../../utils/subtitleRuns');
 
-  for (let i = 0; i < sorted.length;) {
-    const current = sorted[i];
-    if (merged.length === 0) {
-      merged.push(current);
-      i += 1;
-      continue;
-    }
-
-    const previous = merged[merged.length - 1];
-    const next = sorted[i + 1];
-    const collapseWindow = next &&
-      gapBetween(previous, next) <= windowGapSec &&
-      canMerge(previous, next, windowGapSec) &&
-      (canMerge(previous, current, windowGapSec) || canMerge(current, next, windowGapSec));
-
-    if (collapseWindow) {
-      merged[merged.length - 1] = mergeFuzzyOcrCuePair(
-        mergeFuzzyOcrCuePair(previous, current),
-        next
-      );
-      i += 2;
-      continue;
-    }
-
-    if (canMerge(previous, current, maxGapSec)) {
-      merged[merged.length - 1] = mergeFuzzyOcrCuePair(previous, current);
-      i += 1;
-      continue;
-    }
-
-    merged.push(current);
-    i += 1;
-  }
-
-  return merged;
+function deduplicateFuzzyOcrCues(rawCues = []) {
+  if (!Array.isArray(rawCues)) return [];
+  const sorted = [...rawCues].sort((a, b) => a.startSec - b.startSec);
+  return mergeSubtitleRuns(sorted, {
+    importOnly: sorted.some(c => c.source === 'external_srt'),
+    combine: mergeFuzzyOcrCuePair,
+    flicker: (a, b) => isSingleCharOcrFlickerMatch(a, b) ||
+      (Math.min(a.length, b.length) >= 10 && a.length !== b.length && isFuzzyChineseOcrDuplicate(a, b)),
+  });
 }
 
 function computeNormalizedLevenshtein(s1 = '', s2 = '') {
@@ -1310,13 +1276,12 @@ async function executeSingleVisionBatch(batchFrames, {
 function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
   if (!Array.isArray(rawCues) || rawCues.length === 0) return [];
 
-  // Consolidate continuous non-dialogue introduction/title events (including OCR fluctuations & edge fragments)
-  // BEFORE boundary deduplication while strictly preserving genuine repeated dialogue.
-  const preConsolidated = consolidateContinuousIntroductionCues(rawCues, {
+  // Compare raw edges before the title classifier rounds timestamps and applies minimum durations.
+  const runs = deduplicateFuzzyOcrCues(rawCues);
+  const sorted = consolidateContinuousIntroductionCues(runs, {
     maxGapSec: 0.75,
     dropNonSpokenMetadata: true,
   });
-  const sorted = deduplicateFuzzyOcrCues(preConsolidated);
   const deduped = [];
 
   const defGen = (defaultGender || 'male').toLowerCase() === 'female' ? 'female' : 'male';
@@ -1375,74 +1340,6 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
     }
 
     const prev = deduped[deduped.length - 1];
-    const prevText = String(prev.originalChineseText || prev.chineseText || prev.textZh || '').trim();
-    const isExactText = isExactChineseSubtitleMatch(prevText, cueText);
-    const isFlickerMatch = !isExactText && isSingleCharOcrFlickerMatch(prevText, cueText);
-    const hasDistinctSourceIds = Boolean(prev.sourceCueId && cue.sourceCueId && prev.sourceCueId !== cue.sourceCueId);
-    const hasConflictingExplicitGender = Boolean(
-      (prev.voiceAssignmentSource === 'srt_gender_tag' || prev.voiceAssignmentSource === 'csv_gender_import') &&
-      (cue.voiceAssignmentSource === 'srt_gender_tag' || cue.voiceAssignmentSource === 'csv_gender_import') &&
-      prev.voiceGender &&
-      cue.voiceGender &&
-      prev.voiceGender !== cue.voiceGender
-    );
-    const allowCrossChunkMerge = !hasDistinctSourceIds || isCrossChunkOriginPair(prev, cue);
-
-    if (!hasConflictingExplicitGender && (isExactText || isFlickerMatch)) {
-      const timeDiff = cStart - prev.startSec;
-      const isChunkBoundaryRepeat = (Math.abs(timeDiff) <= 0.3) || (cStart < prev.endSec);
-      const gap = parseFloat((cStart - prev.endSec).toFixed(2));
-      const isContinuous = gap <= 0.25;
-
-      if ((!hasDistinctSourceIds && isContinuous) || (allowCrossChunkMerge && isChunkBoundaryRepeat)) {
-        const prevDur = Math.max(0, (prev.endSec || 0) - (prev.startSec || 0));
-        const cueDur = Math.max(0, cEnd - cStart);
-        if (cEnd > prev.endSec) {
-          prev.endSec = parseFloat(Number(cEnd).toFixed(2));
-          prev.duration = parseFloat(Math.max(0.35, prev.endSec - prev.startSec).toFixed(2));
-          if (typeof prev.sourceEndSec === 'number') {
-            prev.sourceEndSec = Math.max(prev.sourceEndSec, prev.endSec);
-          }
-        }
-        const preferCueText = cueText.length > prevText.length ||
-          (isFlickerMatch && shouldPreferFlickerReplacement(prevText, cueText, prevDur, cueDur));
-        if (preferCueText) {
-          prev.textZh = cue.textZh || cueText;
-          prev.originalChineseText = cue.originalChineseText || cueText;
-          prev.chineseText = cue.chineseText || cueText;
-        }
-        if (!prev.sourceCueId && cue.sourceCueId) {
-          prev.sourceCueId = cue.sourceCueId;
-        }
-        if (cue.ocrConfidence === 'low') {
-          prev.ocrConfidence = 'low';
-          prev.reviewNeeded = true;
-          prev.ocrDisagreement = true;
-          prev.uncertainOcr = true;
-        }
-        if (prev.visualGender === 'unknown' && cue.visualGender && cue.visualGender !== 'unknown') {
-          prev.visualGender = cue.visualGender;
-        }
-        if (!prev.speakerVisualHint && cue.speakerVisualHint) {
-          prev.speakerVisualHint = cue.speakerVisualHint;
-        }
-        if (!prev.listenerVisualHint && cue.listenerVisualHint) {
-          prev.listenerVisualHint = normalizeListenerVisualHint(cue.listenerVisualHint);
-        }
-        if (!prev.sceneRelationHint && cue.sceneRelationHint) {
-          prev.sceneRelationHint = normalizeSceneRelationHint(cue.sceneRelationHint);
-        }
-        if (!prev.addressee && cue.addressee) prev.addressee = cue.addressee;
-        if (!prev.addresseeId && cue.addresseeId) prev.addresseeId = cue.addresseeId;
-        if (!prev.relationshipType && cue.relationshipType) prev.relationshipType = cue.relationshipType;
-        if (!prev.pronounPair && cue.pronounPair) prev.pronounPair = cue.pronounPair;
-        if ((!prev.deliveryType || prev.deliveryType === 'dialogue') && cue.deliveryType && cue.deliveryType !== 'dialogue') {
-          prev.deliveryType = cue.deliveryType;
-        }
-        continue;
-      }
-    }
-
     // Prevent overlaps between adjacent cues with different text
     if (cStart < prev.endSec) {
       prev.endSec = parseFloat(Math.max(prev.startSec + 0.35, cStart).toFixed(2));
@@ -1538,10 +1435,10 @@ function deduplicateFastOcrCues(rawCues = [], defaultGender = 'male') {
       ...seg,
       id: idx + 1,
       segmentId: idx + 1,
-      start: formatSecondsToTimecode(seg.startSec).substring(0, 5),
-      end: formatSecondsToTimecode(seg.endSec).substring(0, 5),
-      startTime: formatSecondsToTimecode(seg.startSec).substring(0, 5),
-      endTime: formatSecondsToTimecode(seg.endSec).substring(0, 5),
+      start: formatSecondsToTimecode(seg.startSec),
+      end: formatSecondsToTimecode(seg.endSec),
+      startTime: formatSecondsToTimecode(seg.startSec),
+      endTime: formatSecondsToTimecode(seg.endSec),
       sourceStartSec: seg.startSec,
       sourceEndSec: seg.endSec,
       speechStartSec: seg.startSec,

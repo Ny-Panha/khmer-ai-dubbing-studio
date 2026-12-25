@@ -34,6 +34,39 @@ const EPISODE_SIDECAR_OVERRIDE_KEYS = new Set([
 const seriesCreationLocks = new Map();
 const seriesMetadataCache = new Map();
 const loggedHydratedEpisodes = new Set();
+const activeEpisodeVoiceLocks = new Map();
+
+function buildEpisodeVoiceLockKey(seriesId, episodeId) {
+  return `${sanitizeProjectName(seriesId)}:${sanitizeEpisodeId(episodeId)}`;
+}
+
+function acquireEpisodeVoiceLock(seriesId, episodeId) {
+  if (!seriesId || !episodeId) return () => {};
+  const key = buildEpisodeVoiceLockKey(seriesId, episodeId);
+  activeEpisodeVoiceLocks.set(key, (activeEpisodeVoiceLocks.get(key) || 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = (activeEpisodeVoiceLocks.get(key) || 1) - 1;
+    if (next <= 0) activeEpisodeVoiceLocks.delete(key);
+    else activeEpisodeVoiceLocks.set(key, next);
+  };
+}
+
+function isEpisodeVoiceActive(seriesId, episodeId) {
+  if (!seriesId || !episodeId) return false;
+  return (activeEpisodeVoiceLocks.get(buildEpisodeVoiceLockKey(seriesId, episodeId)) || 0) > 0;
+}
+
+function hasAnyActiveEpisodeVoice(seriesId) {
+  if (!seriesId) return false;
+  const prefix = `${sanitizeProjectName(seriesId)}:`;
+  for (const [key, count] of activeEpisodeVoiceLocks) {
+    if (count > 0 && key.startsWith(prefix)) return true;
+  }
+  return false;
+}
 
 function sanitizeProjectName(name) {
   if (!name) return 'drama_project';
@@ -223,6 +256,10 @@ module.exports = {
   seriesCreationLocks,
   seriesMetadataCache,
   loggedHydratedEpisodes,
+  activeEpisodeVoiceLocks,
+  acquireEpisodeVoiceLock,
+  isEpisodeVoiceActive,
+  hasAnyActiveEpisodeVoice,
   sanitizeProjectName,
   sanitizeEpisodeId,
   isTraversalIdentifier,

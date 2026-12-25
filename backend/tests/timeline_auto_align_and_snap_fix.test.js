@@ -44,15 +44,15 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     // Clip #1 stays at natural start 1.0 -> 3.0
     assert.equal(out[0].audioStartSec, 1.0);
     assert.equal(out[0].audioEndSec, 3.0);
-    // Clip #2 collided with #1 -> pushed to 3.0 + 0.12 = 3.12 -> 5.12
-    assert.equal(out[1].audioStartSec, 3.12);
-    assert.equal(out[1].audioEndSec, 5.12);
-    // Clip #3 collided with #2 -> pushed to 5.12 + 0.12 = 5.24 -> 7.74
-    assert.equal(out[2].audioStartSec, 5.24);
-    assert.equal(out[2].audioEndSec, 7.74);
-    // Clip #4 had no collision -> stays at natural anchor 10.0 -> 12.0
-    assert.equal(out[3].audioStartSec, 10.0);
-    assert.equal(out[3].audioEndSec, 12.0);
+    // Overlaps snap to 10 ms. The next scene keeps its own onset.
+    assert.equal(out[1].audioStartSec, 3.01);
+    assert.equal(out[1].audioEndSec, 5.01);
+    assert.equal(out[2].audioStartSec, 5.02);
+    assert.equal(out[2].audioEndSec, 7.52);
+    assert.equal(out[3].audioStartSec, 10);
+    assert.equal(out[3].audioEndSec, 12);
+    assert.deepEqual(out.map(s => [s.startSec, s.endSec]), segments.map(s => [s.startSec, s.endSec]));
+    assert.equal(res.report.snappedPairs, 2);
 
     assert.equal(res.report.packedFromOtherLanesCount, 3);
     assert.deepEqual(res.report.overrunClips, []);
@@ -106,11 +106,11 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     assert.equal(seg1.audioOverrun, false);
     assert.equal(seg1.trackRow, 0);
 
-    // Clip #2 keeps speed 1.5x and exact 3.0 / 1.5 = 2.0s duration, placed at 3.12 -> 5.12 (0.12s breathing gap)
+    // Clip #2 keeps speed 1.5x and exact 3.0 / 1.5 = 2.0s duration.
     assert.equal(seg2.speed, 1.5);
     assert.equal(seg2.appliedSpeed, 1.5);
-    assert.equal(seg2.audioStartSec, 3.12);
-    assert.equal(seg2.audioEndSec, 5.12);
+    assert.equal(seg2.audioStartSec, 3.01);
+    assert.equal(seg2.audioEndSec, 5.01);
     assert.equal(seg2.finalAudioDuration, 2.0);
     assert.equal(seg2.trackRow, 0);
 
@@ -119,7 +119,160 @@ describe('Bug 1: Auto-Align Non-Destructive VOICE 1 Pack & Align', () => {
     assert.equal(res2.applied, true);
     assert.equal(res2.report.alignedCount, 0);
     assert.equal(res2.state.segments[0].audioStartSec, 0.0);
-    assert.equal(res2.state.segments[1].audioStartSec, 3.12);
+    assert.equal(res2.state.segments[1].audioStartSec, 3.01);
+  });
+
+  it('uses stable audio start order across lanes without moving missing, muted or subtitle-only rows', () => {
+    const segments = [
+      { id: 1, startSec: 1, audioStartSec: 40, finalAudioDuration: 0.272, voiceGender: 'female', voiceId: 'F', audioUrl: '/1.mp3' },
+      { id: 2, startSec: 2, audioStartSec: 1.012, finalAudioDuration: 1.842, voiceGender: 'male', voiceId: 'M', audioUrl: '/2.mp3', trackRow: 1 },
+      { id: 3, startSec: 3, audioStartSec: 1.012, finalAudioDuration: 1.111, voiceGender: 'female', voiceId: 'F', audioUrl: '/3.mp3' },
+      { id: 4, startSec: 4, audioStartSec: 4, endSec: 30, muted: true, audioUrl: '/4.mp3' },
+      { id: 5, startSec: 5, endSec: 9, skipTts: true, audioUrl: '/5.mp3' },
+      { id: 6, startSec: 6, endSec: 10, subtitleOnly: true },
+      { id: 7, startSec: 7, endSec: 20, audioUrl: '' },
+      { id: 8, startSec: 8, endSec: 22 },
+    ];
+    const original = structuredClone(segments);
+    const { state, report } = autoAlign({ videoClips: [], segments });
+    assert.equal(report.totalCount, 3);
+    assert.deepEqual(segments, original);
+    assert.deepEqual(state.segments.slice(3), original.slice(3));
+    const identity = ({ id, voiceGender, voiceId, audioUrl }) => [id, voiceGender, voiceId, audioUrl];
+    assert.deepEqual(state.segments.map(identity), original.map(identity));
+    const byTime = state.segments.slice(0, 3).sort((a, b) => a.audioStartSec - b.audioStartSec);
+    assert.deepEqual(byTime.map(s => [s.id, s.audioStartSec, s.audioEndSec]), [
+      [2, 1.012, 2.854], [3, 2.864, 3.975], [1, 40, 40.272],
+    ]);
+    assert.deepEqual(autoAlign(state).state, state);
+  });
+
+  it('keeps 500 dialogue anchors independent, even with recurring short pauses', () => {
+    const segments = Array.from({ length: 500 }, (_, i) => ({
+      id: i + 1, audioStartSec: (123 + Math.floor(i / 2) * 4000 + (i % 2) * 1167) / 1000, finalAudioDuration: 1.107,
+      baseAudioDurationSec: 1.332, speed: 1.2, appliedSpeed: 1.2, trackRow: i % 3,
+    }));
+    const { state } = autoAlign({ videoClips: [], segments });
+    for (let i = 1; i < state.segments.length; i++) {
+      const prev = state.segments[i - 1];
+      const clip = state.segments[i];
+      const gap = Math.round(clip.audioStartSec * 1000) - Math.round(prev.audioEndSec * 1000);
+      if (i % 2) {
+        assert.equal(gap, 10, 'a 60ms pause snaps');
+      } else {
+        assert.equal(clip.audioStartSec, segments[i].audioStartSec);
+        assert.equal(gap, 1776);
+      }
+      assert.equal(clip.finalAudioDuration, 1.107);
+    }
+    assert.equal(autoAlign(state).report.alignedCount, 0);
+  });
+
+  it('preserves a 61ms pause and restores original dialogue timing from a previously packed timeline', () => {
+    const segments = [
+      { id: 1, sourceStartSec: 0, sourceEndSec: 1, startSec: 0, endSec: 1, audioStartSec: 0, audioEndSec: 1, finalAudioDuration: 1 },
+      { id: 2, sourceStartSec: 1.061, sourceEndSec: 2.5, startSec: 1.01, endSec: 2.01, audioStartSec: 1.01, audioEndSec: 2.01, finalAudioDuration: 1 },
+      { id: 3, sourceStartSec: 172.13, sourceEndSec: 173.83, startSec: 2.02, endSec: 3.536, audioStartSec: 2.02, audioEndSec: 3.536, finalAudioDuration: 1.516 },
+    ];
+    const { state, report } = autoAlign({ videoClips: [], segments });
+    assert.equal(report.snappedPairs, 0);
+    assert.deepEqual(state.segments.map(s => [s.startSec, s.endSec, s.audioStartSec, s.audioEndSec]), [
+      [0, 1, 0, 1], [1.061, 2.5, 1.061, 2.061], [172.13, 173.83, 172.13, 173.646],
+    ]);
+    assert.deepEqual(autoAlign(state).state, state);
+  });
+
+  it('recovers a stale manual flag on a fully packed track but respects a real manual position and edited script ends', () => {
+    const segments = [0, 1.01, 2.02].map((start, i) => ({
+      id: i + 1, startSec: start, endSec: start + 1, audioStartSec: start, audioEndSec: start + 1,
+      sourceStartSec: i * 5, sourceEndSec: i * 5 + 1.2, finalAudioDuration: 1, userShifted: i === 1,
+    }));
+    const recovered = autoAlign({ videoClips: [], segments });
+    assert.deepEqual(recovered.state.segments.map(s => s.audioStartSec), [0, 5, 10]);
+    assert.deepEqual(recovered.report.untouchedClipNumbers, []);
+    assert.deepEqual(autoAlign(recovered.state).state, recovered.state);
+
+    const edited = segments.map((s, i) => {
+      const start = [0, 5.25, 10][i];
+      return { ...s, startSec: start, audioStartSec: start, endSec: start + 1, audioEndSec: start + 1 };
+    });
+    const normal = autoAlign({ videoClips: [], segments: edited });
+    assert.deepEqual(normal.state.segments.map(s => s.audioStartSec), [0, 5.25, 10]);
+    assert.deepEqual(normal.state.segments.map(s => s.endSec), [1, 6.25, 11]);
+  });
+
+  it('warns when restoring a packed track reduces a large error but cannot get within 100ms', () => {
+    const segments = [0, 5, 5.8].map((source, i) => ({
+      id: i + 1, startSec: i * 1.01, endSec: i * 1.01 + 1,
+      audioStartSec: i * 1.01, audioEndSec: i * 1.01 + 1, finalAudioDuration: 1,
+      sourceStartSec: source, sourceEndSec: source + 1,
+    }));
+    const result = autoAlign({ videoClips: [], segments });
+    assert.deepEqual(result.state.segments.map(s => s.audioStartSec), [0, 5, 6.01]);
+    assert.deepEqual(result.report.timingReviewClipNumbers, [3]);
+    assert.deepEqual(autoAlign(result.state).state, result.state);
+  });
+
+  it('rejects a partial recovery if a retained group would cross an earlier restored clip', () => {
+    const segments = [0, 1.3, 2.37, 3.05].map((source, i) => ({
+      id: i + 1, startSec: i * 1.01, endSec: i * 1.01 + 1,
+      audioStartSec: i * 1.01, audioEndSec: i * 1.01 + 1, finalAudioDuration: 1,
+      sourceStartSec: source, sourceEndSec: source + 1,
+    }));
+    const state = { videoClips: [], segments };
+    const result = autoAlign(state);
+    assert.equal(result.applied, false);
+    assert.match(result.reason, /#2.*#3/);
+    assert.deepEqual(result.state, state);
+  });
+
+  it('refits an overlapping Auto-Fit file to the next onset without changing manual speeds or later scenes', () => {
+    const segments = [
+      { id: 1, startSec: 1, endSec: 2.01, audioStartSec: 1, finalAudioDuration: 1.1,
+        audioFileDurationSec: 1.1, audioFileSpeed: 1.1, appliedSpeed: 1.1, autoFitted: true },
+      { id: 2, startSec: 2.01, endSec: 3, audioStartSec: 2.01, finalAudioDuration: 1.1, speed: 1.1,
+        audioFileDurationSec: 1.1, audioFileSpeed: 1.1, autoFitted: true, userCustomSpeed: true },
+      { id: 3, startSec: 3, audioStartSec: 3, finalAudioDuration: 2 },
+      { id: 4, startSec: 12, audioStartSec: 12, finalAudioDuration: 1 },
+    ];
+    const { state, report } = autoAlign({ videoClips: [], segments });
+    const [first, second, third, fourth] = state.segments;
+    assert.deepEqual(report.refittedClipNumbers, [1]);
+    assert.equal(first.audioFileSpeed, 1.1);
+    assert.equal(first.audioEndSec, 2);
+    assert.equal(second.audioStartSec, 2.01);
+    assert.equal(second.speed, 1.1);
+    assert.equal(third.audioStartSec, 3.12);
+    assert.equal(fourth.audioStartSec, 12);
+    assert.deepEqual(autoAlign(state).state, state);
+  });
+
+  it('keeps the original timeline if an unfit voice would ripple a timed onset over 100ms late', () => {
+    const state = { videoClips: [], segments: [
+      { id: 8, sourceStartSec: 0, startSec: 0, audioStartSec: 0, finalAudioDuration: 1.3, audioUrl: '/8.mp3' },
+      { id: 9, sourceStartSec: 1, startSec: 1, audioStartSec: 1, finalAudioDuration: 1, audioUrl: '/9.mp3' },
+    ] };
+    const original = structuredClone(state);
+    const result = autoAlign(state);
+    assert.equal(result.applied, false);
+    assert.match(result.reason, /#8.*#9/);
+    assert.deepEqual(result.state, original);
+    assert.deepEqual(state, original);
+  });
+
+  it('keeps an impossible group intact and still corrects near pairs before and after it', () => {
+    const segments = [0, 1.04, 5, 6, 6.2, 7.2, 12, 13.04].map((start, i) => ({
+      id: i + 1, sourceStartSec: start, startSec: start, endSec: start + 1,
+      audioStartSec: start, finalAudioDuration: 1, audioUrl: '/' + i + '.mp3',
+    }));
+    const result = autoAlign({ videoClips: [], segments });
+    assert.equal(result.applied, true);
+    assert.deepEqual(result.report.untouchedClipNumbers, [3, 4, 5, 6]);
+    assert.equal(result.report.snappedPairs, 2);
+    assert.deepEqual(result.state.segments.slice(2, 6), segments.slice(2, 6));
+    assert.equal(result.state.segments[1].audioStartSec, 1.01);
+    assert.equal(result.state.segments[7].audioStartSec, 13.01);
+    assert.deepEqual(autoAlign(result.state).state, result.state);
   });
 
   it('useClipOperations toast reports clean VOICE 1 alignment without overrun shortened wording', () => {

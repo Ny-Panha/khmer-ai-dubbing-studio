@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback, useSyncExternalStore } from 'react';
 import {
   DEFAULT_BATCH_DIRECTION,
   composeEffectivePrompt,
@@ -10,9 +10,10 @@ import {
   readSavedLocalOption,
   writeSavedLocalOption,
 } from './geminiRouteBatchHelpers';
+import { saveSeriesTranslationProviderApi } from '../../../services/api/mediaApi';
+import { getTranslationProvider, selectTranslationProvider, subscribeToTranslationProvider } from '../../../utils/translationProvider.js';
 
 const PIPELINE_MODES = ['standard', 'fast_ocr', 'ocr_only'];
-const TRANSLATION_PROVIDERS = ['auto', 'openai', 'gemini'];
 const SEPARATION_PRESETS = ['turbo', 'ffmpeg_fast', 'fight_sfx'];
 const CLEAN_BGM_MODES = ['smart', 'full'];
 
@@ -128,15 +129,35 @@ function resolveScopePromptDefaults(activeEpisode, activeSeries) {
   return { presetIds: parsed.presetIds, customText: parsed.customText, dramaGenre: defaultGenre };
 }
 
-export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
+export function useBatchSetupPreferences(activeEpisodeOrOptions, activeSeriesArg, isOpenArg) {
+  const isOptionsObj = Boolean(
+    activeEpisodeOrOptions &&
+    typeof activeEpisodeOrOptions === 'object' &&
+    ('activeSeries' in activeEpisodeOrOptions || 'activeEpisode' in activeEpisodeOrOptions || 'isOpen' in activeEpisodeOrOptions)
+  );
+  const activeEpisode = isOptionsObj ? activeEpisodeOrOptions.activeEpisode : activeEpisodeOrOptions;
+  const activeSeries = isOptionsObj ? activeEpisodeOrOptions.activeSeries : activeSeriesArg;
+  const isOpen = isOptionsObj ? activeEpisodeOrOptions.isOpen : isOpenArg;
+
   const [pipelineMode, setPipelineMode] = useState(() =>
     readSavedLocalOption('dragondub_pipeline_mode', PIPELINE_MODES, 'standard')
   );
-  const [translationProvider, setTranslationProvider] = useState(() =>
-    readSavedLocalOption('dragondub_translation_provider', TRANSLATION_PROVIDERS, 'auto')
-  );
   // Keep ffmpeg_fast and fight_sfx manual-only per series session: never silently persist them across series
   const activeSeriesKey = activeSeries?.id || '';
+  const [healthAiStatus, setHealthAiStatus] = useState(null);
+  const translationProvider = useSyncExternalStore(
+    subscribeToTranslationProvider,
+    () => getTranslationProvider(activeSeries, activeSeriesKey, healthAiStatus?.translationProvider)
+  );
+  const setTranslationProvider = useCallback((nextProvider) => {
+    const valid = selectTranslationProvider(activeSeriesKey, nextProvider);
+    if (valid) {
+      saveSeriesTranslationProviderApi({ seriesId: activeSeriesKey, translationProvider: valid })
+        .catch((err) => {
+          console.warn('[GeminiRoute] Save translationProvider notice:', err?.message || err);
+        });
+    }
+  }, [activeSeriesKey]);
   const [separationPresetOverride, setSeparationPresetOverride] = useState({ seriesKey: activeSeriesKey, preset: 'turbo' });
   const separationPreset = separationPresetOverride.seriesKey === activeSeriesKey
     ? separationPresetOverride.preset
@@ -153,15 +174,10 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   const [narratorGender, setNarratorGender] = useState('male');
   const [isScriptSetupExpanded, setIsScriptSetupExpanded] = useState(false);
   const [isDirectionExpanded, setIsDirectionExpanded] = useState(false);
-  const [healthAiStatus, setHealthAiStatus] = useState(null);
 
   useEffect(() => {
     writeSavedLocalOption('dragondub_pipeline_mode', pipelineMode);
   }, [pipelineMode]);
-
-  useEffect(() => {
-    writeSavedLocalOption('dragondub_translation_provider', translationProvider);
-  }, [translationProvider]);
 
   useEffect(() => {
     writeSavedLocalOption('dragondub_clean_bgm_mode', cleanBgmMode);
@@ -170,16 +186,42 @@ export function useBatchSetupPreferences(activeEpisode, activeSeries, isOpen) {
   useEffect(() => {
     if (!isOpen) return undefined;
     let cancelled = false;
-    fetch('/api/health')
-      .then((r) => r.json())
-      .then((data) => {
-        if (!cancelled && data && typeof data === 'object') setHealthAiStatus(data);
-      })
-      .catch((err) => {
-        console.warn('[GeminiRoute] Health check notice:', err?.message || err);
-      });
+    let retryTimer = null;
+    let attempts = 0;
+    const MAX_RETRIES = 5;
+
+    const loadHealthStatus = () => {
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      fetch('/api/health', { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json();
+        })
+        .then((data) => {
+          if (!cancelled && data && typeof data === 'object' && data.status === 'ok') {
+            attempts = 0;
+            setHealthAiStatus(data);
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          console.warn('[GeminiRoute] Health check notice:', err?.message || err);
+          if (attempts < MAX_RETRIES) {
+            attempts += 1;
+            const delayMs = Math.min(8000, attempts * 2000);
+            retryTimer = setTimeout(loadHealthStatus, delayMs);
+          }
+        });
+    };
+
+    loadHealthStatus();
+
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
     };
   }, [isOpen]);
 

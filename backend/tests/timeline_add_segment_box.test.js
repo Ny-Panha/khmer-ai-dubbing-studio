@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 
-test('+ ឃ្លា Add Segment: renders draft/no-audio segments on VOICE lanes and computes slotSpan cleanly', () => {
+test('+ ឃ្លា Add Segment: renders draft/no-audio segments on VOICE lanes and computes slotSpan cleanly', async () => {
   const canvasPath = path.resolve(__dirname, '../../frontend/src/components/timeline/TimelineTracksCanvas.jsx');
   const editorPath = path.resolve(__dirname, '../../frontend/src/components/timeline/TimelineEditor.jsx');
   const opsPath = path.resolve(__dirname, '../../frontend/src/hooks/useClipOperations.js');
@@ -26,8 +26,13 @@ test('+ ឃ្លា Add Segment: renders draft/no-audio segments on VOICE lanes
   assert.ok(opsCode.includes('trackRow: targetRow'), 'handleAddSegmentAtTime must assign collision-free VOICE trackRow');
 
   // 3. Duration calculation falls back to slotSpan before hardcoded 2.5s
-  assert.ok(editorCode.includes('const slotSpan ='), 'TimelineEditor must fall back to slotSpan for no-audio segments');
+  assert.ok(editorCode.includes('getSegmentTimelineDuration(seg, fallbackDur)'), 'Editor passes the fallback duration to the shared helper');
   assert.ok(canvasCode.includes('const slotSpan ='), 'TimelineTracksCanvas must fall back to slotSpan for no-audio segments');
+  const { resolveRenderedVoiceDuration } = await import('../../frontend/src/utils/audioSyncUtils.js');
+  const { getSegmentTimelineDuration } = await import('../../frontend/src/utils/timestampUtils.js');
+  const draft = { userAdded: true, startSec: 3.1, endSec: 4.334 };
+  assert.equal(getSegmentTimelineDuration(draft, 1.234), 1.234);
+  assert.equal(resolveRenderedVoiceDuration(draft, { slotSpan: 1.234 }), 1.234);
 });
 
 test('+ ឃ្លា Add Segment: places new clip on VOICE 2 when VOICE 1 collides at playhead (Nha EP2 00:08.43 scenario)', async () => {

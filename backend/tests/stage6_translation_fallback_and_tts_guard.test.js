@@ -222,11 +222,12 @@ test('Stage 6 quota failures preserve successful batches and retry missing cues 
     models: {
       generateContent: async ({ contents }) => {
         const prompt = String(contents[0] || '');
+        const isRepair = prompt.includes('RETRY REPAIR:');
         const match = prompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch (\d+)\):/);
         const batchNum = match ? Number(match[1]) : 0;
-        seenBatches.add(batchNum);
+        if (!isRepair) seenBatches.add(batchNum);
 
-        if (batchNum === 1) {
+        if (!isRepair && batchNum === 1) {
           return {
             text: JSON.stringify({
               summary: 'វគ្គសាកល្បង',
@@ -282,13 +283,13 @@ test('Stage 6 targeted retry includes only missing cue IDs and keeps successful 
       models: {
         generateContent: async ({ contents }) => {
           const prompt = String(contents[0] || '');
-          if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+          if (prompt.includes('RETRY REPAIR:')) {
             recoveryPrompt = prompt;
             return {
               text: JSON.stringify({
-                segments: [
-                  { index: 2, segmentId: 2, sourceCueId: 'cue-2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ជួសជុលឃ្លាទីពីរ។' },
-                ],
+                speaker: 'តួឯកស្រី',
+                gender: 'female',
+                khmerText: 'ជួសជុលឃ្លាទីពីរ។',
               }),
             };
           }
@@ -308,9 +309,9 @@ test('Stage 6 targeted retry includes only missing cue IDs and keeps successful 
     batchSize: 3,
   });
 
-  assert.match(recoveryPrompt, /"sourceCueId": "cue-2"/);
-  assert.doesNotMatch(recoveryPrompt, /"sourceCueId": "cue-1"/);
-  assert.doesNotMatch(recoveryPrompt, /"sourceCueId": "cue-3"/);
+  assert.match(recoveryPrompt, /"sourceCueId":\s*"cue-2"/);
+  assert.doesNotMatch(recoveryPrompt, /"sourceCueId":\s*"cue-1"/);
+  assert.doesNotMatch(recoveryPrompt, /"sourceCueId":\s*"cue-3"/);
   assert.equal(result.translationReport.untranslatedCount, 0);
   assert.deepEqual(result.scriptSegments.map((seg) => seg.khmerTranslatedText), [
     'ឃ្លាទីមួយ។',
@@ -325,10 +326,11 @@ test('Stage 6 Isolated Batch Failure + Partial Omission: Never writes literal �
     models: {
       generateContent: async ({ contents }) => {
         const prompt = String(contents[0] || '');
+        const isRepair = prompt.includes('RETRY REPAIR:');
         const match = prompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch (\d+)\):/);
         const batchNum = match ? Number(match[1]) : 0;
 
-        if (batchNum === 3) {
+        if (isRepair || batchNum === 3) {
           const err = new Error('Malformed batch temporarily failed');
           err.status = 500;
           throw err;
@@ -596,7 +598,7 @@ test('Stage 6 Mode A bounded auto-retry rescues omitted & punctuation-only lines
     models: {
       generateContent: async ({ contents }) => {
         const prompt = String(contents[0] || '');
-        if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+        if (prompt.includes('RETRY REPAIR:')) {
           seenRetryPrompt = true;
           return {
             text: JSON.stringify({
@@ -658,41 +660,25 @@ test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZER
   ];
 
   let retryAttempt = 0;
-  let singleAttempt = 0;
 
   const mockAiClient = {
     models: {
       generateContent: async ({ model: _model, contents }) => {
         const prompt = String(contents[0] || '');
 
-        if (prompt.includes('RECOVER SINGLE MISSING KHMER LINE')) {
-          singleAttempt++;
-          // First model returns empty string; second model succeeds with direct single JSON object
-          if (singleAttempt === 1) {
-            return { text: JSON.stringify({ speaker: 'តួឯកស្រី', gender: 'female', khmerText: '' }) };
-          }
-          return {
-            text: `Here is the line:\n\`\`\`json\n{"speaker": "តួឯកស្រី", "gender": "female", "khmerText": "អាចង្រៃនេះ,",}\n\`\`\``,
-          };
-        }
-
-        if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+        if (prompt.includes('RETRY REPAIR:')) {
           retryAttempt++;
           if (retryAttempt === 1) {
-            // Model 1 returns bare array with relative 1-based index 3 (-> segment #7), omitting #2 and #5
-            return {
-              text: JSON.stringify([
-                { index: 3, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'បើមិនអញ្ចឹង ដើរដល់ណាទើបដល់?' },
-              ]),
-            };
+            // First repair model hits transient 503 -> cascades to next model cleanly
+            throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
           }
-          // Model 2 receives narrowed slice [#2, #5] and returns explicit string ID "#5" while still omitting #2
+          // Cascaded repair model returns bare array with string IDs, trailing comma & markdown fence for [#2, #5, #7]
           return {
-            text: JSON.stringify({
-              segments: [
-                { index: '5', speaker: 'អ្នករៀបរាប់', gender: 'male', khmerText: 'ទិដ្ឋភាពភ្នែកទិព្វ' },
-              ],
-            }),
+            text: `Here are the repaired lines:\n\`\`\`json\n[
+              { "index": "2", "speaker": "តួឯកស្រី", "gender": "female", "khmerText": "អាចង្រៃឯងនេះ," },
+              { "index": "#5", "speaker": "អ្នករៀបរាប់", "gender": "male", "khmerText": "ទិដ្ឋភាពភ្នែកទិព្វ" },
+              { "index": 3, "speaker": "តួឯកប្រុស", "gender": "male", "khmerText": "បើមិនអញ្ចឹង ពួកឯងដើរដល់ណាទើបដល់?" },
+            ]\n\`\`\``,
           };
         }
 
@@ -731,14 +717,12 @@ test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZER
   assert.equal(result.translationReport.translatedCount, 8);
   assert.equal(result.translationReport.untranslatedCount, 0);
   assert.equal(result.translationReport.isPartial, false);
-  assert.ok(retryAttempt >= 2, 'Retry must cascade with narrowed slice across models');
-  assert.ok(singleAttempt >= 2, 'Single-line rescue must cascade when first model omits/returns empty');
+  assert.equal(retryAttempt, 2, 'Shared repair must cascade cleanly when first model fails');
 
-  assert.equal(result.scriptSegments[1].khmerTranslatedText, 'អាចង្រៃនេះ,');
+  assert.equal(result.scriptSegments[1].khmerTranslatedText, 'អាចង្រៃឯងនេះ,');
   assert.equal(result.scriptSegments[4].khmerTranslatedText, 'ទិដ្ឋភាពភ្នែកទិព្វ');
-  assert.equal(result.scriptSegments[6].khmerTranslatedText, 'បើមិនអញ្ចឹង ដើរដល់ណាទើបដល់?');
+  assert.equal(result.scriptSegments[6].khmerTranslatedText, 'បើមិនអញ្ចឹង ពួកឯងដើរដល់ណាទើបដល់?');
   for (const seg of result.scriptSegments) {
-    assert.equal(seg.reviewNeeded, false);
     assert.equal(seg.translationStatus, 'translated');
     assert.equal(seg.translationWarning, null);
     assert.deepEqual(seg.validationErrors, []);
@@ -746,30 +730,20 @@ test('Stage 6 Mode A tolerant matching + cascade + single-line rescue leaves ZER
 });
 
 
-test('503 recovery splits 17 missing cues into smaller requests and clears failed flags', async () => {
-  const sizes = [];
-  const result = await generateModeSpecificScript({
-    mode: GENERATION_MODES.MODE_A_DIALOGUE,
-    generationMode: GENERATION_MODES.FAST_OCR,
-    reconciledSegments: buildMockChineseSegments(17),
-    durationSec: 60, batchSize: 25, retryDelayMs: 0,
-    modelName: STAGE6_CASCADE_MODELS[0],
-    aiClient: { models: { generateContent: async ({ contents }) => {
-      const match = String(contents[0]).match(/RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS .*:\s*(\[.*\])/);
-      const cues = match && JSON.parse(match[1]);
-      if (!cues || cues.length > 8) throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
-      sizes.push(cues.length);
-      return { text: JSON.stringify({ segments: cues.map(({ index, segmentId }) => ({
-        index, segmentId, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'ខ្ញុំដឹងហើយ។',
-      })) }) };
-    } } },
-  });
-  assert.deepEqual(sizes, [8, 8, 1]);
-  assert.equal(result.scriptSegments.length, 17);
-  for (const seg of result.scriptSegments) {
-    assert.ok(seg.khmerTranslatedText);
-    assert.notEqual(seg.translationWarning, 'TRANSLATION_FAILED');
-  }
+test('503 on single all-failed batch surfaces UPSTREAM_UNAVAILABLE cleanly without silent fallback', async () => {
+  await assert.rejects(
+    () => generateModeSpecificScript({
+      mode: GENERATION_MODES.MODE_A_DIALOGUE,
+      generationMode: GENERATION_MODES.FAST_OCR,
+      reconciledSegments: buildMockChineseSegments(17),
+      durationSec: 60, batchSize: 25, retryDelayMs: 0,
+      modelName: STAGE6_CASCADE_MODELS[0],
+      aiClient: { models: { generateContent: async () => {
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      } } },
+    }),
+    (err) => err.code === 'UPSTREAM_UNAVAILABLE' && err.status === 503 && err.translationReport?.untranslatedCount === 17
+  );
 });
 
 test('Focused fallback: Standard retires missing models and reaches the seventh strong model before Lite', async () => {

@@ -40,6 +40,7 @@ const { ensurePipelineWorkerRegistered } = require("./services/pipeline/jobWorke
 // Middlewares & Modular Route Handlers
 const { registerLiveDotenvFiles } = require("./services/geminiKeyManager.js");
 const { registerOpenAIDotenvFiles } = require("./services/openaiClientService.js");
+const { registerMuse4AIDotenvFiles } = require("./services/muse4aiClientService.js");
 const { killAllProcesses } = require("./utils/processRegistry.js");
 const { shutdownPersistentWorker } = require("./services/pythonEdgeTts.js");
 const { cancelAllBatchExportJobs } = require("./services/batchExportService.js");
@@ -142,6 +143,10 @@ if (require.main === module) {
       path.join(__dirname, ".env"),
     ]);
     registerOpenAIDotenvFiles([
+      path.join(__dirname, "..", ".env"),
+      path.join(__dirname, ".env"),
+    ]);
+    registerMuse4AIDotenvFiles([
       path.join(__dirname, "..", ".env"),
       path.join(__dirname, ".env"),
     ]);

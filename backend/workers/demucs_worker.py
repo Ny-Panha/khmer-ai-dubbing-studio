@@ -1095,15 +1095,32 @@ def apply_adaptive_speech_bleed_cancellation(
                 beta = torch.clamp(cr_sm / (vp_sm + 1e-6), 0.0, float(max_beta)) * vocal_act
                 z_nv[:, sb_bleed, :] = z_nv_s - (beta * z_voc_s)
 
-                # Stage B: Speech-gated residual Wiener polish (200-4500 Hz)
+                # Stage B: Speech-gated residual Wiener polish (200-4500 Hz) with percussive fight-SFX protection
                 mag_nv_p = z_nv[:, sb_polish, :].abs()
                 mag_voc_p = z_voc[:, sb_polish, :].abs()
                 v_p_db = 10.0 * torch.log10((mag_voc_p ** 2).mean(dim=1, keepdim=True) + 1e-12)
                 v_p_act = torch.clamp((v_p_db - (-44.0)) / 18.0, 0.0, 1.0)
                 ratio = mag_voc_p / (mag_voc_p + mag_nv_p + 1e-6)
+                eff_alpha = float(polish_alpha)
+                if z_nv.shape[-1] >= 13 and mag_nv_p.shape[1] >= 13:
+                    mag_nv_mono = z_nv.abs().mean(dim=0, keepdim=True)
+                    pad_t = torch_f.pad(mag_nv_mono, (6, 6, 0, 0), mode="reflect")[0]
+                    h_med = pad_t.unfold(-1, 13, 1).median(dim=-1).values
+                    pad_f = torch_f.pad(mag_nv_mono, (0, 0, 6, 6), mode="reflect")[0]
+                    p_med = pad_f.unfold(-2, 13, 1).median(dim=-1).values
+                    p_mask_nv = (p_med ** 2) / ((p_med ** 2) + ((h_med * 1.35) ** 2) + 1e-10)
+                    nv_frame_db = 10.0 * torch.log10(
+                        ((mag_nv_p / (n_fft * 0.5)) ** 2).mean(dim=1, keepdim=True) + 1e-12
+                    )
+                    nv_energy_gate = torch.clamp((nv_frame_db - (-44.0)) / 10.0, 0.0, 1.0)
+                    perc_protect = (
+                        torch.clamp((p_mask_nv[sb_polish, :] - 0.58) / 0.24, 0.0, 1.0)[None, :, :]
+                        * nv_energy_gate
+                    )
+                    eff_alpha = float(polish_alpha) * (1.0 - 0.85 * perc_protect)
                 att = torch.where(
                     v_p_act > 0.01,
-                    torch.clamp(1.0 - (float(polish_alpha) * v_p_act * (ratio ** 1.25)), min_gain, 1.0),
+                    torch.clamp(1.0 - (eff_alpha * v_p_act * (ratio ** 1.25)), min_gain, 1.0),
                     1.0,
                 )
                 z_nv[:, sb_polish, :] *= att
@@ -1194,6 +1211,134 @@ def apply_adaptive_speech_bleed_cancellation(
         min_freq=min_freq,
         max_freq=max_freq,
     )
+
+
+def apply_safe_fight_sfx_rescue(
+    nv_wav_path,
+    voc_wav_path,
+    out_wav_path,
+):
+    """
+    Zero-speech-leak fight/impact SFX rescue for audio-separator (Voc_FT / RoFormer) stems.
+    Rescues ONLY strictly non-speech impact bands misrouted into vocals.wav:
+    - Sub-bass punch/explosion thump (< 85 Hz, strictly below adult human F0 & formants)
+    - High-band (> 5200 Hz) strictly percussive broadband impacts (sword clashes, slaps, shatters)
+    Never touches 85-5200 Hz so Chinese speech remains deeply suppressed.
+    """
+    nv, sr = sf.read(nv_wav_path, dtype="float32")
+    voc, _ = sf.read(voc_wav_path, dtype="float32")
+
+    orig_len = len(nv)
+    is_1d = (nv.ndim == 1)
+    if orig_len == 0 or orig_len < 2048:
+        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
+            shutil.copy2(nv_wav_path, out_wav_path)
+        return False
+
+    if nv.ndim == 1:
+        nv = nv[:, None]
+    if voc.ndim == 1:
+        voc = voc[:, None]
+    if len(voc) < orig_len:
+        voc = np.pad(voc, ((0, orig_len - len(voc)), (0, 0)))
+    elif len(voc) > orig_len:
+        voc = voc[:orig_len]
+    if voc.shape[1] != nv.shape[1]:
+        voc = np.repeat(voc, nv.shape[1], axis=1) if voc.shape[1] == 1 else voc[:, :nv.shape[1]]
+
+    n_fft = 2048
+    hop = 512
+    try:
+        torch_mod = importlib.import_module("torch")
+        F_nn = torch_mod.nn.functional
+        torch_mod.set_num_threads(max(1, min(6, compute_usable_cpu_cores())))
+        with torch_mod.no_grad():
+            x_nv_t = torch_mod.from_numpy(np.ascontiguousarray(nv.T, dtype=np.float32))
+            x_voc_t = torch_mod.from_numpy(np.ascontiguousarray(voc.T, dtype=np.float32))
+            win_t = torch_mod.hann_window(n_fft, dtype=torch_mod.float32)
+            freqs = torch_mod.fft.rfftfreq(n_fft, 1.0 / sr)
+            sub_w = torch_mod.clamp((85.0 - freqs) / 20.0, 0.0, 1.0)
+            sub_band = freqs < 85.0
+            hi_band = freqs > 5200.0
+
+            out_t = torch_mod.empty_like(x_nv_t)
+            chunk_samples = max(n_fft * 4, int(sr * 30))
+            pad_samples = max(n_fft * 2, int(sr * 0.5))
+
+            pos = 0
+            while pos < orig_len:
+                s = max(0, pos - pad_samples)
+                e = min(orig_len, pos + chunk_samples + pad_samples)
+                xc = x_nv_t[:, s:e]
+                vc = x_voc_t[:, s:e]
+
+                z_nv_st = torch_mod.stft(xc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                z_voc_st = torch_mod.stft(vc, n_fft=n_fft, hop_length=hop, window=win_t, return_complex=True)
+                mag_voc_mono = z_voc_st.abs().mean(dim=0, keepdim=True)
+                n_frames = mag_voc_mono.shape[-1]
+
+                rescue_mask = torch_mod.zeros((freqs.shape[0], n_frames), dtype=torch_mod.float32)
+
+                # 1. Sub-bass impact thump (< 85 Hz) gated to genuine impact energy (> -46 dB)
+                if bool(sub_band.any()):
+                    sub_pow = ((mag_voc_mono[0, sub_band, :] / (n_fft * 0.5)) ** 2).mean(dim=0)
+                    sub_db = 10.0 * torch_mod.log10(sub_pow + 1e-12)
+                    sub_gate = torch_mod.clamp((sub_db - (-48.0)) / 10.0, 0.0, 1.0)
+                    rescue_mask = torch_mod.maximum(
+                        rescue_mask,
+                        (sub_w[:, None] * 0.90) * sub_gate[None, :],
+                    )
+
+                # 2. High-band (> 5200 Hz) sharp broadband percussive combat transients
+                if n_frames >= 13 and bool(hi_band.any()):
+                    pad_t = F_nn.pad(mag_voc_mono, (6, 6, 0, 0), mode="reflect")[0]
+                    h_med = pad_t.unfold(-1, 13, 1).median(dim=-1).values
+                    pad_f = F_nn.pad(mag_voc_mono, (0, 0, 6, 6), mode="reflect")[0]
+                    p_med = pad_f.unfold(-2, 13, 1).median(dim=-1).values
+                    p_mask_voc = (p_med ** 2) / ((p_med ** 2) + ((h_med * 1.55) ** 2) + 1e-10)
+
+                    hi_mag = mag_voc_mono[0, hi_band, :] + 1e-8
+                    hi_flat = torch_mod.exp(torch_mod.log(hi_mag).mean(dim=0)) / (hi_mag.mean(dim=0) + 1e-8)
+                    hi_pow = ((mag_voc_mono[0, hi_band, :] / (n_fft * 0.5)) ** 2).mean(dim=0)
+                    hi_db = 10.0 * torch_mod.log10(hi_pow + 1e-12)
+                    hi_gate = (
+                        torch_mod.clamp((hi_flat - 0.45) / 0.15, 0.0, 1.0)
+                        * torch_mod.clamp((hi_db - (-44.0)) / 10.0, 0.0, 1.0)
+                    )
+                    hi_perc = (
+                        torch_mod.clamp((p_mask_voc[hi_band, :] - 0.74) / 0.16, 0.0, 1.0)
+                        * 0.75
+                        * hi_gate[None, :]
+                    )
+                    rescue_mask[hi_band, :] = torch_mod.maximum(rescue_mask[hi_band, :], hi_perc)
+
+                if n_frames >= 3:
+                    rescue_mask = F_nn.avg_pool1d(rescue_mask.unsqueeze(0), 3, 1, 1).squeeze(0)
+
+                z_target_add = z_voc_st * rescue_mask[None, :, :]
+                existing_ratio = z_nv_st.abs() / (z_target_add.abs() + 1e-6)
+                idempotent_scale = torch_mod.clamp(1.0 - existing_ratio, 0.0, 1.0)
+                voc_sfx = torch_mod.istft(
+                    z_target_add * idempotent_scale,
+                    n_fft=n_fft,
+                    hop_length=hop,
+                    window=win_t,
+                    length=e - s,
+                )
+                blended = torch_mod.clamp(xc + voc_sfx, -0.99, 0.99)
+                valid_end = min(orig_len, pos + chunk_samples)
+                out_t[:, pos:valid_end] = blended[:, (pos - s):(valid_end - s)]
+                pos += chunk_samples
+
+            out = np.ascontiguousarray(out_t.numpy().T, dtype=np.float32)
+            if is_1d:
+                out = out[:, 0]
+            sf.write(out_wav_path, out, sr)
+            return True
+    except Exception:
+        if os.path.abspath(nv_wav_path) != os.path.abspath(out_wav_path):
+            shutil.copy2(nv_wav_path, out_wav_path)
+        return False
 
 
 def apply_cross_adaptive_residual_suppression(
@@ -1819,24 +1964,33 @@ def main():
             )
         else:
             if selected_backend == "audio-separator":
-                # Phase-coherent adaptive speech-bleed cancellation (100-10500 Hz) + speech-gated
-                # residual polish eliminates remaining vocal whispers & high-band Chinese sibilants ("c/s/sh/ch")
-                # while keeping uncorrelated BGM, piano, footsteps, and combat SFX intact.
+                # Phase-coherent adaptive speech-bleed cancellation (100-9500 Hz) + percussive-protected
+                # residual polish (180-5000 Hz) eliminates vocal whispers & correlated Chinese sibilants
+                # while keeping uncorrelated BGM, high-band metallic/whoosh SFX (>5000 Hz), and fight impacts intact.
                 apply_adaptive_speech_bleed_cancellation(
                     src_no_vocals,
                     src_vocals,
                     suppressed_no_vocals,
                     min_freq=100,
-                    max_freq=10500,
+                    max_freq=9500,
                     max_beta=0.55,
                     smooth_frames=9,
                     polish_alpha=0.78,
                     polish_max_att_db=-16.0,
                     polish_min_freq=180,
-                    polish_max_freq=10500,
+                    polish_max_freq=5000,
                 )
-                rescue_source = suppressed_no_vocals
-                sfx_rescued = False
+                rescued_no_vocals = os.path.join(temp_work_dir, "no_vocals_rescued.wav")
+                sfx_rescued = apply_safe_fight_sfx_rescue(
+                    suppressed_no_vocals,
+                    src_vocals,
+                    rescued_no_vocals,
+                )
+                rescue_source = (
+                    rescued_no_vocals
+                    if sfx_rescued and os.path.exists(rescued_no_vocals)
+                    else suppressed_no_vocals
+                )
             else:
                 if args.suppress_residuals:
                     apply_cross_adaptive_residual_suppression(

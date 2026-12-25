@@ -293,7 +293,7 @@ function TimelineToolbar({
               type="button"
               onClick={() => onAutoAlignNoOverlap && onAutoAlignNoOverlap()}
               className="timeline-pill-tool tool-purple"
-              title="Auto-Align Voice: តម្រៀបសំឡេងតាម Track រៀងៗខ្លួនមិនឱ្យជាន់គ្នា"
+              title="Auto-Align Voice · រក្សាពេលនិយាយដើម។ Snap 0.01s តែឃ្លាជាន់គ្នា ឬចន្លោះ ≤ 0.06s"
               disabled={!scriptSegments || scriptSegments.length <= 1}
             >
               <Sparkles size={12} />

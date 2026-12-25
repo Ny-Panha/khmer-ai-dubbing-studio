@@ -199,6 +199,7 @@ export function useBatchSubtitleImport({
         episodeIds: targetEpisodeIds,
         defaultGender: narratorGender,
         importMode,
+        translationProvider,
       });
 
       if (res.success) {

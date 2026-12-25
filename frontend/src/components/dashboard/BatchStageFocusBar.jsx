@@ -187,6 +187,7 @@ export default function BatchStageFocusBar({
   onClearStageSelection,
   onSelectStageView,
   onExitStageFocus,
+  onBeforeStageRedo = null,
   openStudioDialog = null,
   genderScan = null,
   scanSubtitleOnly = null,
@@ -233,8 +234,8 @@ export default function BatchStageFocusBar({
   // Selected eligible episodes for Redo (NEVER skips already-done episodes, NEVER silently falls back when 0 selected)
   const effectiveTargetEpisodes = actionTargets.redoTargets;
   const redoCount = effectiveTargetEpisodes.length;
-  const redoDisabled = !actionTargets.canRedo || isBatchExecutionActive;
   const selectionLocked = isActiveStageSelectionLocked;
+  const redoDisabled = !actionTargets.canRedo || selectionLocked;
 
   const brokenTextCount = React.useMemo(() => {
     const scope = actionTargets.hasSelection ? actionTargets.selectedEpisodes : episodes;
@@ -404,8 +405,8 @@ export default function BatchStageFocusBar({
     return Boolean(await openStudioDialog(dialogCfg));
   };
 
-  const redoDisabledTitle = isBatchExecutionActive
-    ? 'កំពុងដំណើរការ Batch — សូមរង់ចាំឱ្យចប់សិន'
+  const redoDisabledTitle = selectionLocked
+    ? 'ជំហាននេះកំពុងដំណើរការ — សូមរង់ចាំឱ្យចប់សិន'
     : (actionTargets.selectedCount === 0
       ? 'សូមជ្រើសរើសភាគ (ទាំងអស់ ឬ បានធ្វើ) ជាមុនសិន ដើម្បីចុច ធ្វើឡើងវិញ'
       : (normalizedStage === 'autofit'
@@ -466,10 +467,13 @@ export default function BatchStageFocusBar({
 
   const handleRedoAll = async () => {
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('all3', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('all3', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
         forceRegen: true,
+        confirmed: true,
+        overwriteEditedClips: true,
         requireExplicitTargets: true,
       });
     }
@@ -525,10 +529,12 @@ export default function BatchStageFocusBar({
 
   const handleRedoTranslate = async () => {
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('translate', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('translate', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
         confirmed: true,
+        overwriteEditedClips: true,
         requireExplicitTargets: true,
       });
     }
@@ -588,6 +594,7 @@ export default function BatchStageFocusBar({
 
   const handleRedoTts = async () => {
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('voice', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('voice', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
@@ -655,6 +662,7 @@ export default function BatchStageFocusBar({
       return;
     }
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('autofit', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('autofit', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
@@ -693,6 +701,7 @@ export default function BatchStageFocusBar({
 
   const handleRedoDemucs = async () => {
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('clean_bgm', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('clean_bgm', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
@@ -733,12 +742,43 @@ export default function BatchStageFocusBar({
 
   const handleRedoCompact = async () => {
     if (await confirmStageRedo()) {
+      onBeforeStageRedo?.('compact', effectiveTargetEpisodes.map((ep) => ep.id));
       triggerSequentialWithDialogFallback('compact', effectiveTargetEpisodes, {
         ...effectiveSetupOptions,
         force: true,
         requireExplicitTargets: true,
       });
     }
+  };
+
+  const renderActiveStageRunningBadge = (stepKey, accentColor) => {
+    const state = runnerStates?.[stepKey] || {};
+    const total = Number(state.totalEps) || 0;
+    const activeCount = Array.isArray(state.activeEpIds) ? state.activeEpIds.length : 0;
+    const completedCount = Array.isArray(state.completedEpIds) ? state.completedEpIds.length : 0;
+    const curIdx = Number(state.currentEpIndex) || (activeCount > 0 ? Math.min(total || 1, completedCount + 1) : 1);
+    const pct = Math.min(100, Math.max(0, Number(state.progress) || 0));
+    const countLabel = total > 0 ? `${curIdx}/${total}` : (activeCount > 0 ? `${activeCount}` : '...');
+    return (
+      <span
+        data-testid="top-stage-running-progress"
+        style={{
+          ...ACTION_BTN_STYLE,
+          cursor: 'default',
+          background: 'rgba(15, 23, 42, 0.72)',
+          border: `1px solid ${accentColor}`,
+          color: accentColor,
+          fontFamily: 'var(--font-mono)',
+          fontVariantNumeric: 'tabular-nums',
+        }}
+        title={state.message || 'កំពុងដំណើរការ...'}
+      >
+        <Loader2 size={11} className="animate-spin" color={accentColor} />
+        <span>
+          កំពុងរត់ {countLabel}{pct > 0 ? ` · ${pct}%` : ''}
+        </span>
+      </span>
+    );
   };
 
   return (
@@ -915,6 +955,7 @@ export default function BatchStageFocusBar({
             {normalizedStage === 'all' && (
               isAllRunning ? (
                 <>
+                  {renderActiveStageRunningBadge('all3', '#C7D2FE')}
                   <button
                     type="button"
                     data-testid="top-btn-stop-all"
@@ -962,6 +1003,7 @@ export default function BatchStageFocusBar({
             {normalizedStage === 'translate' && (
               (isTranslateRunning || isRepairRunning) ? (
                 <>
+                  {renderActiveStageRunningBadge(isRepairRunning ? 'repair' : 'translate', isRepairRunning ? '#FDE68A' : '#7DD3FC')}
                   <button
                     type="button"
                     data-testid={isRepairRunning ? 'top-btn-stop-repair' : 'top-btn-stop-translate'}
@@ -1083,15 +1125,18 @@ export default function BatchStageFocusBar({
 
             {normalizedStage === 'compact' && (
               isCompactRunning ? (
-                <button
-                  type="button"
-                  data-testid="top-btn-stop-compact"
-                  onClick={() => stopStep('compact')}
-                  style={STOP_BTN_STYLE}
-                >
-                  <Square size={10} fill="currentColor" />
-                  <span>Stop</span>
-                </button>
+                <>
+                  {renderActiveStageRunningBadge('compact', '#E9D5FF')}
+                  <button
+                    type="button"
+                    data-testid="top-btn-stop-compact"
+                    onClick={() => stopStep('compact')}
+                    style={STOP_BTN_STYLE}
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -1125,8 +1170,9 @@ export default function BatchStageFocusBar({
             )}
 
             {normalizedStage === 'tts' && (
-              <>
-                {isVoiceRunning ? (
+              isVoiceRunning ? (
+                <>
+                  {renderActiveStageRunningBadge('voice', '#F9A8D4')}
                   <button
                     type="button"
                     data-testid="top-btn-stop-tts"
@@ -1136,50 +1182,53 @@ export default function BatchStageFocusBar({
                     <Square size={10} fill="currentColor" />
                     <span>Stop</span>
                   </button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      data-testid="top-btn-run-tts"
-                      onClick={handleRunTtsPending}
-                      style={{
-                        ...ACTION_BTN_STYLE,
-                        background: 'rgba(244, 114, 182, 0.16)',
-                        border: '1px solid rgba(244, 114, 182, 0.42)',
-                        color: '#F9A8D4',
-                      }}
-                      title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
-                    >
-                      <Play size={10} fill="currentColor" />
-                      <span>{runPendingLabel}</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="top-btn-revoice"
-                      disabled={redoDisabled}
-                      onClick={handleRedoTts}
-                      style={buildRedoButtonStyle(redoDisabled)}
-                      title={redoDisabled ? redoDisabledTitle : `បង្កើតសំឡេង AI ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
-                    >
-                      <RotateCcw size={10} />
-                      <span>{redoLabel}</span>
-                    </button>
-                  </>
-                )}
-              </>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    data-testid="top-btn-run-tts"
+                    onClick={handleRunTtsPending}
+                    style={{
+                      ...ACTION_BTN_STYLE,
+                      background: 'rgba(244, 114, 182, 0.16)',
+                      border: '1px solid rgba(244, 114, 182, 0.42)',
+                      color: '#F9A8D4',
+                    }}
+                    title={`${todoCount === 0 ? 'គ្រប់ភាគទាំងអស់មានសំឡេង AI រួចរាល់ 100% ហើយ (បើចង់ធ្វើឡើងវិញ សូមប្រើ "ធ្វើឡើងវិញ")' : 'រត់បង្កើតសំឡេង AI ភាគដែលមិនទាន់មាន (1-by-1)'} — ${runPendingCountTitle}`}
+                  >
+                    <Play size={10} fill="currentColor" />
+                    <span>{runPendingLabel}</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="top-btn-revoice"
+                    disabled={redoDisabled}
+                    onClick={handleRedoTts}
+                    style={buildRedoButtonStyle(redoDisabled)}
+                    title={redoDisabled ? redoDisabledTitle : `បង្កើតសំឡេង AI ឡើងវិញ (Force) លើ ${redoCount} ភាគដែលបានជ្រើស`}
+                  >
+                    <RotateCcw size={10} />
+                    <span>{redoLabel}</span>
+                  </button>
+                </>
+              )
             )}
 
             {normalizedStage === 'autofit' && (
               isAutoFitRunning ? (
-                <button
-                  type="button"
-                  data-testid="top-btn-stop-autofit"
-                  onClick={() => stopStep('autofit')}
-                  style={STOP_BTN_STYLE}
-                >
-                  <Square size={10} fill="currentColor" />
-                  <span>Stop</span>
-                </button>
+                <>
+                  {renderActiveStageRunningBadge('autofit', '#FDE68A')}
+                  <button
+                    type="button"
+                    data-testid="top-btn-stop-autofit"
+                    onClick={() => stopStep('autofit')}
+                    style={STOP_BTN_STYLE}
+                  >
+                    <Square size={10} fill="currentColor" />
+                    <span>Stop</span>
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -1346,15 +1395,18 @@ export default function BatchStageFocusBar({
                   </span>
                 )}
                 {isCleanBgmRunning ? (
-                  <button
-                    type="button"
-                    data-testid="top-btn-stop-demucs"
-                    onClick={() => stopStep('clean_bgm')}
-                    style={STOP_BTN_STYLE}
-                  >
-                    <Square size={10} fill="currentColor" />
-                    <span>Stop</span>
-                  </button>
+                  <>
+                    {renderActiveStageRunningBadge('clean_bgm', '#6EE7B7')}
+                    <button
+                      type="button"
+                      data-testid="top-btn-stop-demucs"
+                      onClick={() => stopStep('clean_bgm')}
+                      style={STOP_BTN_STYLE}
+                    >
+                      <Square size={10} fill="currentColor" />
+                      <span>Stop</span>
+                    </button>
+                  </>
                 ) : (
                   <>
                     <button

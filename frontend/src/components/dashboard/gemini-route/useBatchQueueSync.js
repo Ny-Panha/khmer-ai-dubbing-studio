@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import {
   checkEpisodeHasAudioReady,
   checkEpisodeHasDemucsReady,
@@ -12,6 +12,15 @@ import {
 } from './geminiRouteApiHelpers';
 
 const TERMINAL_REPAIR_STATUSES = new Set(['completed', 'partial', 'review_needed', 'failed', 'cancelled']);
+
+function areIdSetsEqual(a, b) {
+  if (a === b) return true;
+  if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
 
 function computeCompletedSets(episodes, liveTts, liveDemucs) {
   const audioDone = new Set();
@@ -161,7 +170,6 @@ export function useBatchQueueSync({
     activeTimersRef,
   } = refs;
 
-  const [quotaNowMs, setQuotaNowMs] = useState(() => Date.now());
   const episodesRef = useRef(episodes);
   const seenCompletedJobsRef = useRef(new Set());
   const hasInitializedSseRef = useRef(false);
@@ -189,11 +197,11 @@ export function useBatchQueueSync({
     activeSeriesIdRef,
   ]);
 
-  // Reconcile completed episodes cleanly from current episodes & server truth
+  // Reconcile completed episodes cleanly from current episodes & server truth without busting Set identity
   useEffect(() => {
     const { audioDone, demucsDone } = computeCompletedSets(episodes, ttsLiveStats, demucsLiveStats);
-    setCompletedTtsEpIds(audioDone);
-    setCompletedDemucsEpIds(demucsDone);
+    setCompletedTtsEpIds((prev) => (areIdSetsEqual(prev, audioDone) ? prev : audioDone));
+    setCompletedDemucsEpIds((prev) => (areIdSetsEqual(prev, demucsDone) ? prev : demucsDone));
   }, [episodes, ttsLiveStats, demucsLiveStats, setCompletedTtsEpIds, setCompletedDemucsEpIds]);
 
   // Direct server truth sync when modal opens (resets stale live stats + reconnects active Demucs)
@@ -256,13 +264,6 @@ export function useBatchQueueSync({
     setCompletedTtsEpIds,
     setCompletedDemucsEpIds,
   ]);
-
-  // Quota countdown 1s ticker while open
-  useEffect(() => {
-    if (!isOpen) return undefined;
-    const tickTimer = setInterval(() => setQuotaNowMs(Date.now()), 1000);
-    return () => clearInterval(tickTimer);
-  }, [isOpen]);
 
   // Close on Escape key when no nested confirm or quota modal is on top
   useEffect(() => {
@@ -393,5 +394,5 @@ export function useBatchQueueSync({
     setBatchInfo,
   ]);
 
-  return { quotaNowMs };
+  return { quotaNowMs: null };
 }

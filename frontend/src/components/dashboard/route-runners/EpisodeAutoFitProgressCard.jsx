@@ -221,13 +221,15 @@ function hasProgressUpdate(data) {
   return pct > 0 || (Array.isArray(data?.logs) && data.logs.length > 0) || data?.status === 'completed' || data?.status === 'error';
 }
 
-function useAutoFitProgressStream(isCurrentRunning, ep, seriesId) {
+function useAutoFitProgressStream(isCurrentRunning, ep, seriesId, runStartedAt = 0, parentExplicitlyRunning = false) {
   const [internalLiveStats, setInternalLiveStats] = useState(null);
 
   useEffect(() => {
+    setInternalLiveStats(null);
     if (!isCurrentRunning || !ep?.id) return;
     const sId = seriesId || ep?.seriesId || 'drama_project';
     const epId = ep.id;
+    const minUpdatedAt = runStartedAt > 0 ? runStartedAt : Date.now();
 
     const poll = async () => {
       try {
@@ -244,12 +246,18 @@ function useAutoFitProgressStream(isCurrentRunning, ep, seriesId) {
       step: 'autofit',
       seriesId: sId,
       episodeId: epId,
+      minUpdatedAt,
       poll,
       onProgress: (data) => {
-        if (hasProgressUpdate(data)) setInternalLiveStats(data);
+        if (!hasProgressUpdate(data)) return;
+        if (parentExplicitlyRunning && data?.status === 'completed') {
+          const eventUpdatedAt = Number(data?.updatedAt || 0);
+          if (eventUpdatedAt > 0 && eventUpdatedAt < minUpdatedAt) return;
+        }
+        setInternalLiveStats(data);
       },
     });
-  }, [isCurrentRunning, ep, seriesId]);
+  }, [isCurrentRunning, ep, seriesId, runStartedAt, parentExplicitlyRunning]);
 
   return internalLiveStats;
 }
@@ -303,7 +311,13 @@ export default function EpisodeAutoFitProgressCard({
   onRequestConfirm = null,
   isCurrentRunning = true,
 }) {
-  const internalLiveStats = useAutoFitProgressStream(isCurrentRunning, ep, seriesId);
+  const internalLiveStats = useAutoFitProgressStream(
+    isCurrentRunning,
+    ep,
+    seriesId,
+    Number(liveStats?.runStartedAt) || 0,
+    Boolean(isCurrentRunning && liveStats?.isDone === false)
+  );
   const currentLive = mergeAutoFitLiveStats(liveStats, internalLiveStats);
   const { isDone, isFailed, targetPercent, logs, statusMessage } = deriveCardState(currentLive, isCurrentRunning);
   const smoothProgress = useSmoothProgress(targetPercent);

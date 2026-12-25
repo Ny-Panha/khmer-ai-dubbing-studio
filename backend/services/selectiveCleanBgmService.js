@@ -29,7 +29,7 @@ const {
 const SELECTIVE_CLEAN_BGM_FILENAME = "selective_clean_bgm.wav";
 const SELECTIVE_CLEAN_BGM_META_FILENAME = "selective_clean_bgm.meta.json";
 const FULL_NO_VOCALS_FILENAME = "no_vocals_full.wav";
-const SELECTIVE_CLEAN_BGM_VERSION = "v3_inward_fades";
+const SELECTIVE_CLEAN_BGM_VERSION = "v5_sfx_preserve_level_comp";
 
 const DEFAULT_SELECTIVE_OPTIONS = Object.freeze({
   padBeforeMs: 0,
@@ -591,10 +591,47 @@ function clampInt16(val) {
   return val;
 }
 
+function softLimitInt16(val) {
+  const absVal = Math.abs(val);
+  const knee = 28000;
+  if (absVal <= knee) return clampInt16(Math.round(val));
+  const headroom = 32200 - knee;
+  const excess = (absVal - knee) / headroom;
+  const limited = knee + headroom * Math.tanh(excess);
+  return clampInt16(Math.round(val < 0 ? -limited : limited));
+}
+
+function sampleSfxGainAtFrame(frameIdx, sfxGainFrames, sfxGainFrameLen) {
+  if (!sfxGainFrames || sfxGainFrames.length === 0 || !sfxGainFrameLen || sfxGainFrameLen <= 0) {
+    return 1.0;
+  }
+  const pos = frameIdx / sfxGainFrameLen;
+  const idx0 = Math.floor(pos);
+  if (idx0 < 0) return sfxGainFrames[0] || 1.0;
+  if (idx0 >= sfxGainFrames.length - 1) return sfxGainFrames[sfxGainFrames.length - 1] || 1.0;
+  const frac = pos - idx0;
+  const g0 = sfxGainFrames[idx0] || 1.0;
+  const g1 = sfxGainFrames[idx0 + 1] || 1.0;
+  return g0 + (g1 - g0) * frac;
+}
+
+function hasActiveSfxGainInRange(startFrame, endFrame, sfxGainFrames, sfxGainFrameLen) {
+  if (!sfxGainFrames || sfxGainFrames.length === 0 || !sfxGainFrameLen || sfxGainFrameLen <= 0) {
+    return false;
+  }
+  const i0 = Math.max(0, Math.floor(startFrame / sfxGainFrameLen));
+  const i1 = Math.min(sfxGainFrames.length - 1, Math.ceil(endFrame / sfxGainFrameLen));
+  for (let i = i0; i <= i1; i += 1) {
+    if (sfxGainFrames[i] > 1.001) return true;
+  }
+  return false;
+}
+
 /**
  * Pure PCM Int16LE mixer for one chunk of interleaved frames.
  * - Outside spoken intervals: copies original audio bit-for-bit.
- * - Inside spoken intervals: copies Demucs no_vocals bit-for-bit.
+ * - Inside spoken intervals: copies Demucs no_vocals bit-for-bit (or applies smooth capped
+ *   stem level-loss compensation gain on verified SFX frames when `sfxGainFrames` is provided).
  * - Across 40ms edges: smooth raised-cosine crossfade.
  *
  * Returns updated rangeCursor for O(N) streaming across chunks.
@@ -603,7 +640,15 @@ function mixSelectiveInt16Buffers(
   origBuf,
   nvBuf,
   outBuf,
-  { frameOffset = 0, frameCount = 0, channels = 2, compiledRanges = [], rangeCursor = 0 } = {}
+  {
+    frameOffset = 0,
+    frameCount = 0,
+    channels = 2,
+    compiledRanges = [],
+    rangeCursor = 0,
+    sfxGainFrames = null,
+    sfxGainFrameLen = 0,
+  } = {}
 ) {
   const bytesPerFrame = channels * 2;
   const totalFrames = Math.min(
@@ -640,28 +685,49 @@ function mixSelectiveInt16Buffers(
     if (f < range.fadeInEnd) {
       const stopFrame = Math.min(chunkEnd, range.fadeInEnd);
       const span = Math.max(1, range.fadeInEnd - range.fadeInStart);
+      const useSfxGain = hasActiveSfxGainInRange(f, stopFrame, sfxGainFrames, sfxGainFrameLen);
       for (let cur = f; cur < stopFrame; cur += 1) {
         const phase = (cur - range.fadeInStart) / span;
         const w = 0.5 - 0.5 * Math.cos(Math.PI * phase);
         const invW = 1.0 - w;
+        const sfxG = useSfxGain ? sampleSfxGainAtFrame(cur, sfxGainFrames, sfxGainFrameLen) : 1.0;
         const baseByte = (cur - chunkStart) * bytesPerFrame;
         for (let ch = 0; ch < channels; ch += 1) {
           const off = baseByte + ch * 2;
           const oVal = origBuf.readInt16LE(off);
-          const nVal = nvBuf.readInt16LE(off);
-          outBuf.writeInt16LE(clampInt16(Math.round(oVal * invW + nVal * w)), off);
+          const nVal = nvBuf.readInt16LE(off) * sfxG;
+          const mixed = oVal * invW + nVal * w;
+          outBuf.writeInt16LE(sfxG > 1.001 ? softLimitInt16(mixed) : clampInt16(Math.round(mixed)), off);
         }
       }
       f = stopFrame;
       continue;
     }
 
-    // 3. Pure spoken interior -> bit-exact NO_VOCALS
+    // 3. Pure spoken interior -> bit-exact NO_VOCALS (or smooth capped SFX level compensation)
     if (f < range.fadeOutStart) {
       const stopFrame = Math.min(chunkEnd, range.fadeOutStart);
-      const byteStart = (f - chunkStart) * bytesPerFrame;
-      const byteEnd = (stopFrame - chunkStart) * bytesPerFrame;
-      nvBuf.copy(outBuf, byteStart, byteStart, byteEnd);
+      if (hasActiveSfxGainInRange(f, stopFrame, sfxGainFrames, sfxGainFrameLen)) {
+        for (let cur = f; cur < stopFrame; cur += 1) {
+          const sfxG = sampleSfxGainAtFrame(cur, sfxGainFrames, sfxGainFrameLen);
+          const baseByte = (cur - chunkStart) * bytesPerFrame;
+          if (sfxG <= 1.001) {
+            for (let ch = 0; ch < channels; ch += 1) {
+              const off = baseByte + ch * 2;
+              outBuf.writeInt16LE(nvBuf.readInt16LE(off), off);
+            }
+          } else {
+            for (let ch = 0; ch < channels; ch += 1) {
+              const off = baseByte + ch * 2;
+              outBuf.writeInt16LE(softLimitInt16(nvBuf.readInt16LE(off) * sfxG), off);
+            }
+          }
+        }
+      } else {
+        const byteStart = (f - chunkStart) * bytesPerFrame;
+        const byteEnd = (stopFrame - chunkStart) * bytesPerFrame;
+        nvBuf.copy(outBuf, byteStart, byteStart, byteEnd);
+      }
       f = stopFrame;
       continue;
     }
@@ -670,16 +736,19 @@ function mixSelectiveInt16Buffers(
     if (f < range.fadeOutEnd) {
       const stopFrame = Math.min(chunkEnd, range.fadeOutEnd);
       const span = Math.max(1, range.fadeOutEnd - range.fadeOutStart);
+      const useSfxGain = hasActiveSfxGainInRange(f, stopFrame, sfxGainFrames, sfxGainFrameLen);
       for (let cur = f; cur < stopFrame; cur += 1) {
         const phase = (cur - range.fadeOutStart) / span;
         const w = 0.5 + 0.5 * Math.cos(Math.PI * phase);
         const invW = 1.0 - w;
+        const sfxG = useSfxGain ? sampleSfxGainAtFrame(cur, sfxGainFrames, sfxGainFrameLen) : 1.0;
         const baseByte = (cur - chunkStart) * bytesPerFrame;
         for (let ch = 0; ch < channels; ch += 1) {
           const off = baseByte + ch * 2;
           const oVal = origBuf.readInt16LE(off);
-          const nVal = nvBuf.readInt16LE(off);
-          outBuf.writeInt16LE(clampInt16(Math.round(oVal * invW + nVal * w)), off);
+          const nVal = nvBuf.readInt16LE(off) * sfxG;
+          const mixed = oVal * invW + nVal * w;
+          outBuf.writeInt16LE(sfxG > 1.001 ? softLimitInt16(mixed) : clampInt16(Math.round(mixed)), off);
         }
       }
       f = stopFrame;
@@ -856,6 +925,692 @@ function readSelectiveMeta(metaPath) {
   }
 }
 
+function deserializeCompactIntervals(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return normalizeProtectedIntervals(raw);
+}
+
+function serializeCompactIntervals(intervals = []) {
+  return normalizeProtectedIntervals(intervals).map((iv) => [
+    Number(iv.start.toFixed(3)),
+    Number(iv.end.toFixed(3)),
+  ]);
+}
+
+/**
+ * Read preserved fight/SFX intervals from `selective_clean_bgm.meta.json` beside a
+ * Smart selective Clean BGM file so Preview, Proxy Preview, and Export share the
+ * exact same unducked SFX windows inside speech intervals.
+ */
+function readSelectiveSfxPreserveIntervals(bgmAudioPathOrDir) {
+  if (!bgmAudioPathOrDir || typeof bgmAudioPathOrDir !== "string") return [];
+  try {
+    const cleanPath = bgmAudioPathOrDir.split("?")[0].split("#")[0];
+    let metaPath = null;
+    if (path.basename(cleanPath).toLowerCase() === SELECTIVE_CLEAN_BGM_META_FILENAME) {
+      metaPath = cleanPath;
+    } else if (path.basename(cleanPath).toLowerCase() === SELECTIVE_CLEAN_BGM_FILENAME) {
+      metaPath = path.join(path.dirname(cleanPath), SELECTIVE_CLEAN_BGM_META_FILENAME);
+    } else if (fs.existsSync(cleanPath) && fs.statSync(cleanPath).isDirectory()) {
+      metaPath = path.join(cleanPath, SELECTIVE_CLEAN_BGM_META_FILENAME);
+    } else {
+      return [];
+    }
+    const meta = readSelectiveMeta(metaPath);
+    if (!meta || !Array.isArray(meta.sfxPreserveIntervals)) return [];
+    return deserializeCompactIntervals(meta.sfxPreserveIntervals);
+  } catch {
+    return [];
+  }
+}
+
+function computeNumericMedian(values) {
+  if (!values || values.length === 0) return -90;
+  const sorted = Array.from(values).sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function extractBooleanMaskIntervals(mask, { frameSec = 0.02, minFrames = 2, mergeGapFrames = 0 } = {}) {
+  if (!mask || mask.length === 0) return [];
+  const raw = [];
+  let startIdx = -1;
+  for (let i = 0; i < mask.length; i += 1) {
+    if (mask[i]) {
+      if (startIdx === -1) startIdx = i;
+    } else if (startIdx !== -1) {
+      if (i - startIdx >= minFrames) {
+        raw.push({ start: startIdx, end: i });
+      }
+      startIdx = -1;
+    }
+  }
+  if (startIdx !== -1 && mask.length - startIdx >= minFrames) {
+    raw.push({ start: startIdx, end: mask.length });
+  }
+  if (raw.length === 0) return [];
+  const merged = [raw[0]];
+  for (let i = 1; i < raw.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const cur = raw[i];
+    if (cur.start - prev.end <= mergeGapFrames) {
+      prev.end = Math.max(prev.end, cur.end);
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged.map((r) => ({
+    start: Number((r.start * frameSec).toFixed(3)),
+    end: Number((r.end * frameSec).toFixed(3)),
+  }));
+}
+
+const FFT_SIZE = 512;
+const FFT_HALF = FFT_SIZE >> 1;
+const FFT_HANN = (() => {
+  const w = new Float32Array(FFT_SIZE);
+  for (let i = 0; i < FFT_SIZE; i += 1) {
+    w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (FFT_SIZE - 1)));
+  }
+  return w;
+})();
+const FFT_BIT_REV = (() => {
+  const rev = new Uint16Array(FFT_SIZE);
+  const bits = 9; // log2(512)
+  for (let i = 0; i < FFT_SIZE; i += 1) {
+    let x = i;
+    let r = 0;
+    for (let b = 0; b < bits; b += 1) {
+      r = (r << 1) | (x & 1);
+      x >>= 1;
+    }
+    rev[i] = r;
+  }
+  return rev;
+})();
+const FFT_COS = (() => {
+  const c = new Float32Array(FFT_HALF);
+  for (let i = 0; i < FFT_HALF; i += 1) c[i] = Math.cos((-2 * Math.PI * i) / FFT_SIZE);
+  return c;
+})();
+const FFT_SIN = (() => {
+  const s = new Float32Array(FFT_HALF);
+  for (let i = 0; i < FFT_HALF; i += 1) s[i] = Math.sin((-2 * Math.PI * i) / FFT_SIZE);
+  return s;
+})();
+
+function runRadix2Fft512(re, im) {
+  for (let i = 0; i < FFT_SIZE; i += 1) {
+    const j = FFT_BIT_REV[i];
+    if (j > i) {
+      const tr = re[i]; re[i] = re[j]; re[j] = tr;
+      const ti = im[i]; im[i] = im[j]; im[j] = ti;
+    }
+  }
+  for (let size = 2; size <= FFT_SIZE; size <<= 1) {
+    const half = size >> 1;
+    const step = FFT_SIZE / size;
+    for (let i = 0; i < FFT_SIZE; i += size) {
+      for (let j = 0; j < half; j += 1) {
+        const twIdx = j * step;
+        const wr = FFT_COS[twIdx];
+        const wi = FFT_SIN[twIdx];
+        const k = i + j;
+        const l = k + half;
+        const tr = wr * re[l] - wi * im[l];
+        const ti = wr * im[l] + wi * re[l];
+        re[l] = re[k] - tr;
+        im[l] = im[k] - ti;
+        re[k] += tr;
+        im[k] += ti;
+      }
+    }
+  }
+}
+
+const MAX_SFX_COMP_GAIN_DB = 9.0;
+
+/**
+ * Pure frame-level analyzer for fight/footstep/gunshot/whoosh/impact SFX inside subtitle speech intervals.
+ *
+ * Separates two cases inside each speech interval:
+ * 1) `unspokenSfxIntervals`: sub-windows (>=40ms) where `vocals.wav` has NO active speech
+ *    (<= -38 dB across +/-40ms guard) while SFX/footstep/hit is active (>= -48 dB RMS or
+ *    >= -36 dB peak, and >= +8 dB above vocals). Kept 100% bit-exact original AND unducked.
+ * 2) `fightSfxIntervals`: sub-windows where separated `no_vocals_full.wav` carries fight,
+ *    footstep, gunshot, whoosh, or transient SFX detected by combined energy + crest/peak +
+ *    positive spectral flux above the speech-interval steady OST median, while rejecting
+ *    phase-locked vocal bleed (`nvVocSpCoh > 0.30` during speech-dominant frames).
+ *    Uses `no_vocals_full.wav` (Chinese speech stays closed), plays at 100% level (gain 1.0,
+ *    unducked), and computes smooth peak-safe stem level-loss compensation (`sfxCompGainLinear`,
+ *    capped <= +9 dB) toward original level while proving zero Chinese speech leak.
+ */
+function detectSpeechIntervalSfxFromFrames({
+  nvRmsDb = [],
+  nvPeakDb = [],
+  vocRmsDb = null,
+  origRmsDb = null,
+  nvFluxDb = null,
+  nvNormFlux = null,
+  nvVocSpCoh = null,
+  speechIntervals = [],
+  frameSec = 0.02,
+} = {}) {
+  const nFrames = Math.min(nvRmsDb.length, nvPeakDb.length);
+  if (nFrames === 0 || !Array.isArray(speechIntervals) || speechIntervals.length === 0) {
+    return {
+      unspokenSfxIntervals: [],
+      fightSfxIntervals: [],
+      sfxPreserveIntervals: [],
+      sfxCompGainLinear: null,
+      sfxCompFrameSec: frameSec,
+      maxSfxCompGainDb: 0,
+      avgSfxCompGainDb: 0,
+      maxPreservedSpeechCoh: 0,
+      speechNvMedianDb: -90,
+      sfxRmsThreshDb: -45,
+    };
+  }
+
+  const spMask = new Uint8Array(nFrames);
+  for (const iv of speechIntervals) {
+    const s = Math.max(0, Math.floor(Number(iv.start) / frameSec));
+    const e = Math.min(nFrames, Math.ceil(Number(iv.end) / frameSec));
+    for (let i = s; i < e; i += 1) spMask[i] = 1;
+  }
+
+  const spNvVals = [];
+  const hasFlux = Boolean(nvFluxDb && nvNormFlux && nvFluxDb.length >= nFrames && nvNormFlux.length >= nFrames);
+  const spFluxVals = [];
+  for (let i = 0; i < nFrames; i += 1) {
+    if (spMask[i]) {
+      spNvVals.push(nvRmsDb[i]);
+      if (hasFlux) spFluxVals.push(nvFluxDb[i]);
+    }
+  }
+  if (spNvVals.length === 0) {
+    return {
+      unspokenSfxIntervals: [],
+      fightSfxIntervals: [],
+      sfxPreserveIntervals: [],
+      sfxCompGainLinear: null,
+      sfxCompFrameSec: frameSec,
+      maxSfxCompGainDb: 0,
+      avgSfxCompGainDb: 0,
+      maxPreservedSpeechCoh: 0,
+      speechNvMedianDb: -90,
+      sfxRmsThreshDb: -45,
+    };
+  }
+
+  const speechNvMedianDb = Number(computeNumericMedian(spNvVals).toFixed(1));
+  const speechFluxMedianDb = hasFlux ? computeNumericMedian(spFluxVals) : -90;
+
+  // Lower adaptive thresholds so soft footsteps, gunshots, cloth rustles, and whooshes count
+  // while steady constant OST/music stays ducked under speech.
+  const rmsThresh = Math.max(-45.0, speechNvMedianDb + 10.0);
+  const peakThresh = Math.max(-34.0, speechNvMedianDb + 14.0);
+  const softRmsFloor = Math.max(-48.0, speechNvMedianDb + 6.0);
+  const crestPeakThresh = Math.max(-35.0, speechNvMedianDb + 12.0);
+  const fluxRmsFloor = Math.max(-50.0, speechNvMedianDb + 1.5);
+  const fluxPeakFloor = Math.max(-36.0, speechNvMedianDb + 6.0);
+  const fluxDbThresh = Math.max(-54.0, speechFluxMedianDb + 9.0);
+  const tailRmsFloor = Math.max(-48.0, speechNvMedianDb + 7.0);
+  const tailPeakFloor = Math.max(-35.0, speechNvMedianDb + 12.0);
+  const sharpSinglePeakThresh = Math.max(-26.0, speechNvMedianDb + 18.0);
+
+  const hasVocals = Boolean(vocRmsDb && vocRmsDb.length >= nFrames);
+  const hasOrig = Boolean(origRmsDb && origRmsDb.length >= nFrames);
+  const hasSpCoh = Boolean(nvVocSpCoh && nvVocSpCoh.length >= nFrames);
+
+  // 1. Unspoken SFX inside speech intervals (vocals <= -38 dB with +/-40ms guard)
+  const unspokenMask = new Uint8Array(nFrames);
+  if (hasVocals) {
+    const vocActiveGuarded = new Uint8Array(nFrames);
+    for (let i = 0; i < nFrames; i += 1) {
+      if (vocRmsDb[i] > -38.0) {
+        const lo = Math.max(0, i - 2);
+        const hi = Math.min(nFrames - 1, i + 2);
+        for (let j = lo; j <= hi; j += 1) vocActiveGuarded[j] = 1;
+      }
+    }
+    for (let i = 0; i < nFrames; i += 1) {
+      if (
+        spMask[i] &&
+        !vocActiveGuarded[i] &&
+        (nvRmsDb[i] >= -48.0 || nvPeakDb[i] >= -36.0) &&
+        (nvRmsDb[i] - vocRmsDb[i]) >= 8.0
+      ) {
+        unspokenMask[i] = 1;
+      }
+    }
+  }
+
+  // Anti-vocal-bleed guard: reject frames where speech-dominant vocals correlate positively
+  // with no_vocals_full across the 250-3800 Hz speech band.
+  const vocalBleedMask = new Uint8Array(nFrames);
+  if (hasVocals && hasSpCoh) {
+    for (let i = 0; i < nFrames; i += 1) {
+      if (
+        spMask[i] &&
+        vocRmsDb[i] > -35.0 &&
+        (vocRmsDb[i] - nvRmsDb[i]) > 12.0 &&
+        nvVocSpCoh[i] > 0.30
+      ) {
+        vocalBleedMask[i] = 1;
+      }
+    }
+  }
+
+  // 2. Broadened simultaneous SFX detection inside active speech (energy + transient + spectral flux)
+  const rawFightMask = new Uint8Array(nFrames);
+  for (let i = 0; i < nFrames; i += 1) {
+    if (!spMask[i] || vocalBleedMask[i]) continue;
+    const rms = nvRmsDb[i];
+    const pk = nvPeakDb[i];
+    const crest = pk - rms;
+    const isRmsBurst = rms >= rmsThresh;
+    const isPeakBurst = pk >= peakThresh && rms >= softRmsFloor;
+    const isSharpTransient = crest >= 9.0 && rms >= softRmsFloor && pk >= crestPeakThresh;
+    const isSpectralFluxSfx = hasFlux &&
+      nvNormFlux[i] >= 0.36 &&
+      nvFluxDb[i] >= fluxDbThresh &&
+      rms >= fluxRmsFloor &&
+      pk >= fluxPeakFloor;
+    if (isRmsBurst || isPeakBurst || isSharpTransient || isSpectralFluxSfx) {
+      rawFightMask[i] = 1;
+    }
+  }
+
+  const confirmedFightMask = new Uint8Array(nFrames);
+  for (let i = 0; i < nFrames; i += 1) {
+    if (!spMask[i] || vocalBleedMask[i]) continue;
+    let neighbors = 0;
+    const lo = Math.max(0, i - 1);
+    const hi = Math.min(nFrames - 1, i + 1);
+    for (let j = lo; j <= hi; j += 1) neighbors += rawFightMask[j];
+    const isStrongImpulse = rawFightMask[i] && (
+      nvPeakDb[i] >= sharpSinglePeakThresh ||
+      (hasFlux && nvNormFlux[i] >= 0.50 && nvPeakDb[i] >= crestPeakThresh)
+    );
+    if (neighbors >= 2 || isStrongImpulse) {
+      confirmedFightMask[i] = 1;
+    }
+  }
+
+  // Grow onset and decay tails through contiguous audible SFX frames so footsteps/whooshes don't chop
+  const grownMask = new Uint8Array(confirmedFightMask);
+  for (let i = 1; i < nFrames; i += 1) {
+    if (
+      spMask[i] &&
+      !vocalBleedMask[i] &&
+      grownMask[i - 1] &&
+      (nvRmsDb[i] >= tailRmsFloor || nvPeakDb[i] >= tailPeakFloor)
+    ) {
+      grownMask[i] = 1;
+    }
+  }
+  for (let i = nFrames - 2; i >= 0; i -= 1) {
+    if (
+      spMask[i] &&
+      !vocalBleedMask[i] &&
+      grownMask[i + 1] &&
+      (nvRmsDb[i] >= tailRmsFloor || nvPeakDb[i] >= tailPeakFloor)
+    ) {
+      grownMask[i] = 1;
+    }
+  }
+
+  // Pad +/-40ms (+/-2 frames) inside speech intervals so hit onset & tail stay 100% intact
+  const fightMask = new Uint8Array(nFrames);
+  for (let i = 0; i < nFrames; i += 1) {
+    if (!grownMask[i]) continue;
+    const lo = Math.max(0, i - 2);
+    const hi = Math.min(nFrames - 1, i + 2);
+    for (let j = lo; j <= hi; j += 1) {
+      if (spMask[j] && !vocalBleedMask[j]) fightMask[j] = 1;
+    }
+  }
+
+  // 3. Capped stem level-loss compensation on verified simultaneous SFX frames
+  // Restrict to `grownMask` (actual SFX frames, not quiet +/-40ms padding frames) so pure-speech edges get 0 dB gain.
+  const rawGainDb = new Float32Array(nFrames);
+  let maxPreservedSpeechCoh = 0;
+  if (hasOrig) {
+    for (let i = 0; i < nFrames; i += 1) {
+      if (!grownMask[i] || unspokenMask[i] || vocalBleedMask[i]) continue;
+      const nvRms = nvRmsDb[i];
+      const origRms = origRmsDb[i];
+      const gap = origRms - nvRms;
+      const isSpeechDom = hasVocals && vocRmsDb[i] > -35.0 && (vocRmsDb[i] - nvRms) >= 6.0;
+      const leakCoh = (hasSpCoh && isSpeechDom) ? Math.max(0, nvVocSpCoh[i]) : 0;
+      if (leakCoh > maxPreservedSpeechCoh) maxPreservedSpeechCoh = leakCoh;
+      if (gap <= 4.0 || nvRms >= -18.0) continue;
+      const cohFactor = leakCoh <= 0.15 ? 1.0 : Math.max(0, 1.0 - (leakCoh - 0.15) / 0.15);
+      if (cohFactor <= 0.01) continue;
+      const targetBoost = Math.min(MAX_SFX_COMP_GAIN_DB, Math.max(0, (gap - 4.0) * 0.75));
+      const maxByTarget = Math.max(0, Math.min(origRms - 2.5, -15.0) - nvRms);
+      const maxByPeak = Math.max(0, -2.0 - nvPeakDb[i]);
+      const quietCap = (hasVocals && nvRms < -42.0 && vocRmsDb[i] > -22.0) ? 6.5 : MAX_SFX_COMP_GAIN_DB;
+      rawGainDb[i] = Math.max(0, Math.min(targetBoost, maxByTarget, maxByPeak, quietCap) * cohFactor);
+    }
+  }
+
+  // Smooth attack/release gain envelope (never bleeds into unspoken or pure-speech frames)
+  const sfxCompGainLinear = new Float32Array(nFrames);
+  let prevDb = 0;
+  let maxCompDb = 0;
+  let sumCompDb = 0;
+  let compFrameCount = 0;
+  for (let i = 0; i < nFrames; i += 1) {
+    const targetDb = (grownMask[i] && !unspokenMask[i] && !vocalBleedMask[i]) ? rawGainDb[i] : 0;
+    const alpha = targetDb > prevDb ? 0.70 : 0.35;
+    let smoothed = prevDb + alpha * (targetDb - prevDb);
+    if (!fightMask[i] || unspokenMask[i] || vocalBleedMask[i] || smoothed < 0.05) {
+      smoothed = 0;
+    }
+    prevDb = smoothed;
+    if (smoothed > 0.05) {
+      if (smoothed > maxCompDb) maxCompDb = smoothed;
+      sumCompDb += smoothed;
+      compFrameCount += 1;
+      sfxCompGainLinear[i] = Math.pow(10, smoothed / 20);
+    } else {
+      sfxCompGainLinear[i] = 1.0;
+    }
+  }
+
+  const clampToSpeechBounds = (intervals) => {
+    const out = [];
+    for (const item of intervals) {
+      for (const sp of speechIntervals) {
+        const s = Math.max(item.start, sp.start);
+        const e = Math.min(item.end, sp.end);
+        if (e - s >= frameSec * 1.5) {
+          out.push({ start: Number(s.toFixed(3)), end: Number(e.toFixed(3)) });
+        }
+      }
+    }
+    return normalizeProtectedIntervals(out);
+  };
+
+  const unspokenSfxIntervals = clampToSpeechBounds(
+    extractBooleanMaskIntervals(unspokenMask, { frameSec, minFrames: 2, mergeGapFrames: 2 })
+  );
+  const fightSfxIntervals = clampToSpeechBounds(
+    extractBooleanMaskIntervals(fightMask, { frameSec, minFrames: 2, mergeGapFrames: 6 })
+  );
+  const sfxPreserveIntervals = normalizeProtectedIntervals([
+    ...unspokenSfxIntervals,
+    ...fightSfxIntervals,
+  ]);
+
+  return {
+    unspokenSfxIntervals,
+    fightSfxIntervals,
+    sfxPreserveIntervals,
+    sfxCompGainLinear: compFrameCount > 0 ? sfxCompGainLinear : null,
+    sfxCompFrameSec: frameSec,
+    maxSfxCompGainDb: Number(maxCompDb.toFixed(2)),
+    avgSfxCompGainDb: compFrameCount > 0 ? Number((sumCompDb / compFrameCount).toFixed(2)) : 0,
+    maxPreservedSpeechCoh: Number(maxPreservedSpeechCoh.toFixed(3)),
+    speechNvMedianDb,
+    sfxRmsThreshDb: Number(rmsThresh.toFixed(1)),
+  };
+}
+
+/**
+ * Stream-analyze separated `no_vocals_full.wav` (plus optional sibling `vocals.wav` and
+ * `originalAudioPath`) in 20ms PCM frames to locate unspoken SFX, simultaneous fight/footstep/
+ * gunshot/whoosh SFX (via energy + transient + spectral flux), and peak-safe stem level
+ * compensation gated by 100ms speech-band vocals coherence.
+ */
+async function analyzeStemSfxInsideSpeech({
+  noVocalsPath,
+  vocalsPath = null,
+  originalAudioPath = null,
+  speechIntervals = [],
+  sampleRate = 44100,
+  channels = 2,
+  frameMs = 20,
+} = {}) {
+  const empty = {
+    unspokenSfxIntervals: [],
+    fightSfxIntervals: [],
+    sfxPreserveIntervals: [],
+    sfxCompGainLinear: null,
+    sfxCompFrameSec: frameMs / 1000,
+    sfxCompFrameLen: Math.max(160, Math.round((sampleRate * frameMs) / 1000)),
+    maxSfxCompGainDb: 0,
+    avgSfxCompGainDb: 0,
+    maxPreservedSpeechCoh: 0,
+    speechNvMedianDb: -90,
+    sfxRmsThreshDb: -45,
+  };
+  if (!noVocalsPath || !fs.existsSync(noVocalsPath) || !Array.isArray(speechIntervals) || speechIntervals.length === 0) {
+    return empty;
+  }
+
+  const hasVocals = Boolean(vocalsPath && fs.existsSync(vocalsPath) && fs.statSync(vocalsPath).size > 44);
+  const hasOriginal = Boolean(originalAudioPath && fs.existsSync(originalAudioPath));
+  const frameFrames = Math.max(160, Math.round((sampleRate * frameMs) / 1000));
+  const frameSec = frameFrames / sampleRate;
+  const bytesPerFrame = channels * 2;
+  const frameBytes = frameFrames * bytesPerFrame;
+  const batchBytes = frameBytes * 50; // ~1s per read
+
+  const ffmpegBin = resolveFfmpegBinary();
+  const nvDec = spawnPcmDecoder(ffmpegBin, noVocalsPath, { sampleRate, channels });
+  const nvReader = createBufferedByteReader(nvDec.proc.stdout);
+  const vocDec = hasVocals ? spawnPcmDecoder(ffmpegBin, vocalsPath, { sampleRate, channels }) : null;
+  const vocReader = vocDec ? createBufferedByteReader(vocDec.proc.stdout) : null;
+  const origDec = hasOriginal ? spawnPcmDecoder(ffmpegBin, originalAudioPath, { sampleRate, channels }) : null;
+  const origReader = origDec ? createBufferedByteReader(origDec.proc.stdout) : null;
+
+  const nvRmsDb = [];
+  const nvPeakDb = [];
+  const vocRmsDb = hasVocals ? [] : null;
+  const origRmsDb = hasOriginal ? [] : null;
+  const nvFluxDb = [];
+  const nvNormFlux = [];
+  const spDotArr = hasVocals ? [] : null;
+  const spNvEArr = hasVocals ? [] : null;
+  const spVocEArr = hasVocals ? [] : null;
+
+  const INV_32768 = 1 / 32768;
+  const nvMonoBuf = new Float32Array(frameFrames);
+  const vocMonoBuf = hasVocals ? new Float32Array(frameFrames) : null;
+  const fftRe = new Float32Array(FFT_SIZE);
+  const fftIm = new Float32Array(FFT_SIZE);
+  const vocRe = hasVocals ? new Float32Array(FFT_SIZE) : null;
+  const vocIm = hasVocals ? new Float32Array(FFT_SIZE) : null;
+  const curMag = new Float32Array(FFT_HALF + 1);
+  const prevMag = new Float32Array(FFT_HALF + 1);
+  let hasPrevMag = false;
+  const fftCopyCount = Math.min(frameFrames, FFT_SIZE);
+  const fftSrcOffset = Math.max(0, Math.floor((frameFrames - fftCopyCount) / 2));
+  const spBinLo = Math.max(1, Math.ceil((250 * FFT_SIZE) / sampleRate));
+  const spBinHi = Math.min(FFT_HALF, Math.floor((3800 * FFT_SIZE) / sampleRate));
+
+  try {
+    while (true) {
+      const [nvBuf, vocBuf, origBuf] = await Promise.all([
+        nvReader.readUpTo(batchBytes),
+        vocReader ? vocReader.readUpTo(batchBytes) : Promise.resolve(null),
+        origReader ? origReader.readUpTo(batchBytes) : Promise.resolve(null),
+      ]);
+      const fullFrames = Math.floor(nvBuf.length / frameBytes);
+      if (fullFrames === 0) break;
+
+      for (let f = 0; f < fullFrames; f += 1) {
+        const base = f * frameBytes;
+        let sumSq = 0;
+        let peak = 0;
+        let vocSumSq = 0;
+        let origSumSq = 0;
+        const hasVocSlice = Boolean(vocBuf && base + frameBytes <= vocBuf.length);
+        const hasOrigSlice = Boolean(origBuf && base + frameBytes <= origBuf.length);
+        for (let s = 0; s < frameFrames; s += 1) {
+          const off = base + s * bytesPerFrame;
+          let nvMono = 0;
+          let vocMono = 0;
+          let origMono = 0;
+          for (let ch = 0; ch < channels; ch += 1) {
+            nvMono += nvBuf.readInt16LE(off + ch * 2);
+            if (hasVocSlice) vocMono += vocBuf.readInt16LE(off + ch * 2);
+            if (hasOrigSlice) origMono += origBuf.readInt16LE(off + ch * 2);
+          }
+          nvMono = (nvMono / channels) * INV_32768;
+          nvMonoBuf[s] = nvMono;
+          const absNv = Math.abs(nvMono);
+          if (absNv > peak) peak = absNv;
+          sumSq += nvMono * nvMono;
+          if (hasVocSlice) {
+            vocMono = (vocMono / channels) * INV_32768;
+            vocMonoBuf[s] = vocMono;
+            vocSumSq += vocMono * vocMono;
+          } else if (vocMonoBuf) {
+            vocMonoBuf[s] = 0;
+          }
+          if (hasOrigSlice) {
+            origMono = (origMono / channels) * INV_32768;
+            origSumSq += origMono * origMono;
+          }
+        }
+        const rms = Math.sqrt(sumSq / frameFrames);
+        nvRmsDb.push(20 * Math.log10(Math.max(rms, 1e-9)));
+        nvPeakDb.push(20 * Math.log10(Math.max(peak, 1e-9)));
+        if (vocRmsDb) {
+          const vRms = hasVocSlice ? Math.sqrt(vocSumSq / frameFrames) : 0;
+          vocRmsDb.push(20 * Math.log10(Math.max(vRms, 1e-9)));
+        }
+        if (origRmsDb) {
+          const oRms = hasOrigSlice ? Math.sqrt(origSumSq / frameFrames) : rms;
+          origRmsDb.push(20 * Math.log10(Math.max(oRms, 1e-9)));
+        }
+
+        // 512-pt Hann FFT for positive spectral flux and speech-band vocals coherence
+        fftRe.fill(0);
+        fftIm.fill(0);
+        for (let k = 0; k < fftCopyCount; k += 1) {
+          fftRe[k] = nvMonoBuf[fftSrcOffset + k] * FFT_HANN[k];
+        }
+        runRadix2Fft512(fftRe, fftIm);
+
+        let fluxSq = 0;
+        let fluxL1 = 0;
+        let magL1 = 0;
+        for (let k = 0; k <= FFT_HALF; k += 1) {
+          const m = Math.hypot(fftRe[k], fftIm[k]);
+          curMag[k] = m;
+          magL1 += m;
+          if (hasPrevMag) {
+            const d = m - prevMag[k];
+            if (d > 0) {
+              fluxSq += d * d;
+              fluxL1 += d;
+            }
+          }
+          prevMag[k] = m;
+        }
+        if (hasPrevMag) {
+          const flRms = Math.sqrt(fluxSq / (FFT_HALF + 1)) / FFT_SIZE;
+          nvFluxDb.push(20 * Math.log10(Math.max(flRms, 1e-9)));
+          nvNormFlux.push(fluxL1 / (magL1 + 1e-6));
+        } else {
+          nvFluxDb.push(-90);
+          nvNormFlux.push(0);
+          hasPrevMag = true;
+        }
+
+        if (hasVocals && vocRe && vocIm && spDotArr && spNvEArr && spVocEArr) {
+          if (hasVocSlice) {
+            vocRe.fill(0);
+            vocIm.fill(0);
+            for (let k = 0; k < fftCopyCount; k += 1) {
+              vocRe[k] = vocMonoBuf[fftSrcOffset + k] * FFT_HANN[k];
+            }
+            runRadix2Fft512(vocRe, vocIm);
+            let dot = 0;
+            let eNv = 0;
+            let eVoc = 0;
+            for (let k = spBinLo; k <= spBinHi; k += 1) {
+              dot += fftRe[k] * vocRe[k] + fftIm[k] * vocIm[k];
+              eNv += fftRe[k] * fftRe[k] + fftIm[k] * fftIm[k];
+              eVoc += vocRe[k] * vocRe[k] + vocIm[k] * vocIm[k];
+            }
+            spDotArr.push(dot);
+            spNvEArr.push(eNv);
+            spVocEArr.push(eVoc);
+          } else {
+            spDotArr.push(0);
+            spNvEArr.push(0);
+            spVocEArr.push(0);
+          }
+        }
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+
+    if (vocDec && !vocDec.proc.killed) {
+      try { vocDec.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    if (origDec && !origDec.proc.killed) {
+      try { origDec.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    await nvDec.exitPromise.catch(() => null);
+    if (vocDec) await vocDec.exitPromise.catch(() => null);
+    if (origDec) await origDec.exitPromise.catch(() => null);
+
+    // 5-frame (100ms) pooled speech-band coherence between no_vocals_full and vocals
+    let nvVocSpCoh = null;
+    if (spDotArr && spDotArr.length === nvRmsDb.length) {
+      const nf = spDotArr.length;
+      nvVocSpCoh = new Float32Array(nf);
+      for (let i = 0; i < nf; i += 1) {
+        const lo = Math.max(0, i - 2);
+        const hi = Math.min(nf - 1, i + 2);
+        let d = 0;
+        let en = 0;
+        let ev = 0;
+        for (let j = lo; j <= hi; j += 1) {
+          d += spDotArr[j];
+          en += spNvEArr[j];
+          ev += spVocEArr[j];
+        }
+        nvVocSpCoh[i] = d / (Math.sqrt(en * ev) + 1e-12);
+      }
+    }
+
+    const detected = detectSpeechIntervalSfxFromFrames({
+      nvRmsDb,
+      nvPeakDb,
+      vocRmsDb,
+      origRmsDb,
+      nvFluxDb,
+      nvNormFlux,
+      nvVocSpCoh,
+      speechIntervals,
+      frameSec,
+    });
+    return {
+      ...detected,
+      sfxCompFrameLen: frameFrames,
+    };
+  } catch {
+    if (!nvDec.proc.killed) {
+      try { nvDec.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    if (vocDec && !vocDec.proc.killed) {
+      try { vocDec.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    if (origDec && !origDec.proc.killed) {
+      try { origDec.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    }
+    return empty;
+  }
+}
+
 const LEGACY_SUBTITLE_HYBRID_STEM_WARNING =
   "Cache ចាស់គ្មាន no_vocals_full.wav (no_vocals.wav អាចជា subtitle-hybrid មានសំឡេងចិនលាយ) — ត្រូវរត់ Demucs ឡើងវិញ ១ ដងដើម្បីបង្កើត pure full stem។";
 
@@ -1012,10 +1767,15 @@ function isSelectiveCacheUpToDate(cacheDir, originalAudioPath, stemPath, speechI
     });
     const origMtime = Math.floor(fs.statSync(originalAudioPath).mtimeMs);
     const stemMtime = Math.floor(fs.statSync(stemPath).mtimeMs);
+    const siblingVocalsPath = path.join(path.dirname(stemPath), "vocals.wav");
+    const vocalsMtime = (fs.existsSync(siblingVocalsPath) && fs.statSync(siblingVocalsPath).size > 44)
+      ? Math.floor(fs.statSync(siblingVocalsPath).mtimeMs)
+      : null;
     return (
       meta.intervalsHash === expectedHash &&
       meta.sourceMtimeMs === origMtime &&
       meta.noVocalsMtimeMs === stemMtime &&
+      (meta.vocalsMtimeMs ?? null) === vocalsMtime &&
       fs.statSync(selectivePath).size > 44
     );
   } catch {
@@ -1033,12 +1793,14 @@ function isSelectiveCacheUpToDate(cacheDir, originalAudioPath, stemPath, speechI
 async function synthesizeSelectiveCleanBgm({
   originalAudioPath,
   noVocalsPath,
+  vocalsPath = null,
   outputPath = null,
   speechIntervals = [],
   protectedIntervals = [],
   mixedCueCount = 0,
   mixedSplitCount = 0,
   mixedUnSplitCount = 0,
+  analyzeSfx = true,
   force = false,
   padBeforeMs = DEFAULT_SELECTIVE_OPTIONS.padBeforeMs,
   padAfterMs = DEFAULT_SELECTIVE_OPTIONS.padAfterMs,
@@ -1092,6 +1854,13 @@ async function synthesizeSelectiveCleanBgm({
 
   const origStat = fs.statSync(originalAudioPath);
   const nvStat = fs.statSync(noVocalsPath);
+  const resolvedVocalsPath = vocalsPath || path.join(path.dirname(noVocalsPath), "vocals.wav");
+  const hasSiblingVocals = Boolean(
+    resolvedVocalsPath &&
+    fs.existsSync(resolvedVocalsPath) &&
+    fs.statSync(resolvedVocalsPath).size > 44
+  );
+  const vocalsMtimeMs = hasSiblingVocals ? Math.floor(fs.statSync(resolvedVocalsPath).mtimeMs) : null;
   const sourceStemFile = path.basename(noVocalsPath);
   const sourceStemKind = sourceStemFile === FULL_NO_VOCALS_FILENAME ? "no_vocals_full" : "legacy_no_vocals";
   const safeMixedCueCount = Number(mixedCueCount || 0);
@@ -1115,6 +1884,7 @@ async function synthesizeSelectiveCleanBgm({
       existingMeta.intervalsHash === intervalsHash &&
       existingMeta.sourceMtimeMs === Math.floor(origStat.mtimeMs) &&
       existingMeta.noVocalsMtimeMs === Math.floor(nvStat.mtimeMs) &&
+      (existingMeta.vocalsMtimeMs ?? null) === vocalsMtimeMs &&
       metaStemKind === sourceStemKind &&
       fs.statSync(resolvedOutPath).size > 44
     ) {
@@ -1131,11 +1901,23 @@ async function synthesizeSelectiveCleanBgm({
         spokenSeconds: existingMeta.spokenSeconds ?? 0,
         protectedIntervalCount: existingMeta.protectedIntervalCount ?? normalizedProtected.length,
         protectedDurationSec: existingMeta.protectedDurationSec ?? protectedDurationSec,
+        unspokenSfxIntervals: deserializeCompactIntervals(existingMeta.unspokenSfxIntervals),
+        fightSfxIntervals: deserializeCompactIntervals(existingMeta.fightSfxIntervals),
+        sfxPreserveIntervals: deserializeCompactIntervals(existingMeta.sfxPreserveIntervals),
+        unspokenSfxCount: existingMeta.unspokenSfxCount ?? 0,
+        fightSfxCount: existingMeta.fightSfxCount ?? 0,
+        sfxPreserveDurationSec: existingMeta.sfxPreserveDurationSec ?? 0,
+        maxSfxCompGainDb: existingMeta.maxSfxCompGainDb ?? 0,
+        avgSfxCompGainDb: existingMeta.avgSfxCompGainDb ?? 0,
+        maxPreservedSpeechCoh: existingMeta.maxPreservedSpeechCoh ?? 0,
+        speechNvMedianDb: existingMeta.speechNvMedianDb ?? null,
         mixedCueCount: existingMeta.mixedCueCount ?? safeMixedCueCount,
         mixedSplitCount: existingMeta.mixedSplitCount ?? safeMixedSplitCount,
         mixedUnSplitCount: existingMeta.mixedUnSplitCount ?? safeMixedUnSplitCount,
         totalSeconds: existingMeta.totalSeconds ?? 0,
         intervalsHash,
+        version: existingMeta.version,
+        updatedAt: existingMeta.updatedAt ?? null,
         processingTimeSec: 0,
       };
     }
@@ -1145,10 +1927,45 @@ async function synthesizeSelectiveCleanBgm({
   const bytesPerFrame = channels * 2;
   const chunkFrames = 65536;
   const chunkBytes = chunkFrames * bytesPerFrame;
-  const compiledRanges = compileSelectiveFrameRanges(mergedIntervals, {
+
+  const sfxAnalysis = (analyzeSfx !== false && mergedIntervals.length > 0)
+    ? await analyzeStemSfxInsideSpeech({
+        noVocalsPath,
+        vocalsPath: hasSiblingVocals ? resolvedVocalsPath : null,
+        originalAudioPath,
+        speechIntervals: mergedIntervals,
+        sampleRate,
+        channels,
+      })
+    : {
+        unspokenSfxIntervals: [],
+        fightSfxIntervals: [],
+        sfxPreserveIntervals: [],
+        sfxCompGainLinear: null,
+        sfxCompFrameLen: 0,
+        maxSfxCompGainDb: 0,
+        avgSfxCompGainDb: 0,
+        maxPreservedSpeechCoh: 0,
+        speechNvMedianDb: null,
+        sfxRmsThreshDb: null,
+      };
+
+  const cutProtected = sfxAnalysis.unspokenSfxIntervals.length > 0
+    ? normalizeProtectedIntervals([...normalizedProtected, ...sfxAnalysis.unspokenSfxIntervals])
+    : normalizedProtected;
+  const effectiveCutIntervals = sfxAnalysis.unspokenSfxIntervals.length > 0
+    ? mergeAndPadSelectiveIntervals(mergedIntervals, {
+        padBeforeMs: 0,
+        padAfterMs: 0,
+        mergeGapMs: 0,
+        crossfadeMs,
+        protectedIntervals: cutProtected,
+      })
+    : mergedIntervals;
+  const compiledRanges = compileSelectiveFrameRanges(effectiveCutIntervals, {
     sampleRate,
     crossfadeMs,
-    protectedIntervals: normalizedProtected,
+    protectedIntervals: cutProtected,
   });
 
   const ffmpegBin = resolveFfmpegBinary();
@@ -1214,6 +2031,8 @@ async function synthesizeSelectiveCleanBgm({
         channels,
         compiledRanges,
         rangeCursor,
+        sfxGainFrames: sfxAnalysis.sfxCompGainLinear || null,
+        sfxGainFrameLen: sfxAnalysis.sfxCompFrameLen || 0,
       });
 
       if (alignedBytes > writeBatchBytes) {
@@ -1256,7 +2075,10 @@ async function synthesizeSelectiveCleanBgm({
 
     const totalSeconds = Number((totalFramesWritten / sampleRate).toFixed(2));
     const spokenSeconds = Number(
-      mergedIntervals.reduce((acc, iv) => acc + Math.max(0, Math.min(totalSeconds, iv.end) - iv.start), 0).toFixed(2)
+      effectiveCutIntervals.reduce((acc, iv) => acc + Math.max(0, Math.min(totalSeconds, iv.end) - iv.start), 0).toFixed(2)
+    );
+    const sfxPreserveDurationSec = Number(
+      sfxAnalysis.sfxPreserveIntervals.reduce((acc, iv) => acc + Math.max(0, Math.min(totalSeconds, iv.end) - iv.start), 0).toFixed(2)
     );
     const processingTimeSec = Number(((Date.now() - startedAt) / 1000).toFixed(2));
     const meta = {
@@ -1265,10 +2087,20 @@ async function synthesizeSelectiveCleanBgm({
       sourceStemKind,
       sourceStemFile,
       intervalsHash,
-      intervalCount: mergedIntervals.length,
+      intervalCount: effectiveCutIntervals.length,
       spokenSeconds,
       protectedIntervalCount: normalizedProtected.length,
       protectedDurationSec,
+      unspokenSfxIntervals: serializeCompactIntervals(sfxAnalysis.unspokenSfxIntervals),
+      fightSfxIntervals: serializeCompactIntervals(sfxAnalysis.fightSfxIntervals),
+      sfxPreserveIntervals: serializeCompactIntervals(sfxAnalysis.sfxPreserveIntervals),
+      unspokenSfxCount: sfxAnalysis.unspokenSfxIntervals.length,
+      fightSfxCount: sfxAnalysis.fightSfxIntervals.length,
+      sfxPreserveDurationSec,
+      maxSfxCompGainDb: sfxAnalysis.maxSfxCompGainDb || 0,
+      avgSfxCompGainDb: sfxAnalysis.avgSfxCompGainDb || 0,
+      maxPreservedSpeechCoh: sfxAnalysis.maxPreservedSpeechCoh || 0,
+      speechNvMedianDb: sfxAnalysis.speechNvMedianDb,
       mixedCueCount: safeMixedCueCount,
       mixedSplitCount: safeMixedSplitCount,
       mixedUnSplitCount: safeMixedUnSplitCount,
@@ -1281,6 +2113,7 @@ async function synthesizeSelectiveCleanBgm({
       channels,
       sourceMtimeMs: Math.floor(origStat.mtimeMs),
       noVocalsMtimeMs: Math.floor(nvStat.mtimeMs),
+      vocalsMtimeMs,
       updatedAt: Date.now(),
     };
     try {
@@ -1298,15 +2131,27 @@ async function synthesizeSelectiveCleanBgm({
       isCached: false,
       sourceStemKind,
       sourceStemFile,
-      intervalCount: mergedIntervals.length,
+      intervalCount: effectiveCutIntervals.length,
       spokenSeconds,
       protectedIntervalCount: normalizedProtected.length,
       protectedDurationSec,
+      unspokenSfxIntervals: sfxAnalysis.unspokenSfxIntervals,
+      fightSfxIntervals: sfxAnalysis.fightSfxIntervals,
+      sfxPreserveIntervals: sfxAnalysis.sfxPreserveIntervals,
+      unspokenSfxCount: sfxAnalysis.unspokenSfxIntervals.length,
+      fightSfxCount: sfxAnalysis.fightSfxIntervals.length,
+      sfxPreserveDurationSec,
+      maxSfxCompGainDb: sfxAnalysis.maxSfxCompGainDb || 0,
+      avgSfxCompGainDb: sfxAnalysis.avgSfxCompGainDb || 0,
+      maxPreservedSpeechCoh: sfxAnalysis.maxPreservedSpeechCoh || 0,
+      speechNvMedianDb: sfxAnalysis.speechNvMedianDb,
       mixedCueCount: safeMixedCueCount,
       mixedSplitCount: safeMixedSplitCount,
       mixedUnSplitCount: safeMixedUnSplitCount,
       totalSeconds,
       intervalsHash,
+      version: SELECTIVE_CLEAN_BGM_VERSION,
+      updatedAt: meta.updatedAt,
       processingTimeSec,
     };
   } catch (err) {
@@ -1322,6 +2167,128 @@ async function synthesizeSelectiveCleanBgm({
     }
     throw err;
   }
+}
+
+/**
+ * Ensure an existing episode's Smart `selective_clean_bgm.wav` is automatically upgraded
+ * to the current `SELECTIVE_CLEAN_BGM_VERSION` WITHOUT rerunning Demucs whenever a pure
+ * `no_vocals_full.wav` stem exists on disk. Used uniformly by status load, Proxy Preview,
+ * and Final Export so stale v3/v4 selective files never play.
+ */
+async function ensureSelectiveCleanBgmUpToDate({
+  originalAudioPath,
+  bgmAudioPath,
+  segments = null,
+  speechIntervals = null,
+  protectedIntervals = null,
+  mixedCueCount = 0,
+  mixedSplitCount = 0,
+  mixedUnSplitCount = 0,
+  cleanBgmMode = "smart",
+} = {}) {
+  const normalizedMode = normalizeCleanBgmMode(cleanBgmMode, "smart");
+  if (
+    normalizedMode !== "smart" ||
+    !originalAudioPath ||
+    !fs.existsSync(originalAudioPath) ||
+    !bgmAudioPath ||
+    !fs.existsSync(bgmAudioPath)
+  ) {
+    return {
+      path: bgmAudioPath,
+      refreshed: false,
+      upToDate: false,
+      meta: null,
+      sfxPreserveIntervals: readSelectiveSfxPreserveIntervals(bgmAudioPath),
+    };
+  }
+
+  const cacheDir = path.dirname(bgmAudioPath);
+  const stemInfo = inspectCachedFullStem(cacheDir);
+  if (!stemInfo.hasPureFullStem || !stemInfo.pureFullStemPath) {
+    return {
+      path: bgmAudioPath,
+      refreshed: false,
+      upToDate: false,
+      meta: null,
+      sfxPreserveIntervals: readSelectiveSfxPreserveIntervals(bgmAudioPath),
+    };
+  }
+
+  let resolvedSpeech = Array.isArray(speechIntervals) ? speechIntervals : null;
+  let resolvedProtected = Array.isArray(protectedIntervals) ? protectedIntervals : null;
+  let resolvedMixed = Number(mixedCueCount || 0);
+  let resolvedMixedSplit = Number(mixedSplitCount || 0);
+  let resolvedMixedUnSplit = Number(mixedUnSplitCount || 0);
+
+  if ((!resolvedSpeech || !resolvedProtected) && Array.isArray(segments) && segments.length > 0) {
+    const bundle = extractProtectedNonSpeechIntervals(segments);
+    if (!resolvedSpeech) resolvedSpeech = bundle.dialogueSegmentsInfo;
+    if (!resolvedProtected) resolvedProtected = bundle.protectedIntervals;
+    resolvedMixed = bundle.mixedCueCount || 0;
+    resolvedMixedSplit = bundle.mixedSplitCount || 0;
+    resolvedMixedUnSplit = bundle.mixedUnSplitCount || 0;
+  }
+  resolvedSpeech = Array.isArray(resolvedSpeech) ? resolvedSpeech : [];
+  resolvedProtected = Array.isArray(resolvedProtected) ? resolvedProtected : [];
+
+  const selectivePath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
+  const metaPath = path.join(cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME);
+
+  if (resolvedSpeech.length === 0 && resolvedProtected.length === 0) {
+    return {
+      path: bgmAudioPath,
+      refreshed: false,
+      upToDate: false,
+      meta: readSelectiveMeta(metaPath),
+      sfxPreserveIntervals: readSelectiveSfxPreserveIntervals(selectivePath),
+    };
+  }
+
+  const upToDate = isSelectiveCacheUpToDate(
+    cacheDir,
+    originalAudioPath,
+    stemInfo.pureFullStemPath,
+    resolvedSpeech,
+    {
+      protectedIntervals: resolvedProtected,
+      mixedCueCount: resolvedMixed,
+    }
+  );
+  if (upToDate && fs.existsSync(selectivePath)) {
+    const meta = readSelectiveMeta(metaPath);
+    return {
+      path: selectivePath,
+      refreshed: false,
+      upToDate: true,
+      meta,
+      sfxPreserveIntervals: deserializeCompactIntervals(meta?.sfxPreserveIntervals),
+    };
+  }
+
+  const synth = await synthesizeSelectiveCleanBgm({
+    originalAudioPath,
+    noVocalsPath: stemInfo.pureFullStemPath,
+    outputPath: selectivePath,
+    speechIntervals: resolvedSpeech,
+    protectedIntervals: resolvedProtected,
+    mixedCueCount: resolvedMixed,
+    mixedSplitCount: resolvedMixedSplit,
+    mixedUnSplitCount: resolvedMixedUnSplit,
+  });
+  const finalPath = synth?.selectiveApplied && fs.existsSync(selectivePath)
+    ? selectivePath
+    : bgmAudioPath;
+  const meta = readSelectiveMeta(metaPath);
+  return {
+    path: finalPath,
+    refreshed: Boolean(synth?.selectiveApplied && !synth?.isCached),
+    upToDate: Boolean(synth?.selectiveApplied),
+    meta,
+    sfxPreserveIntervals: Array.isArray(synth?.sfxPreserveIntervals)
+      ? synth.sfxPreserveIntervals
+      : deserializeCompactIntervals(meta?.sfxPreserveIntervals),
+  };
 }
 
 module.exports = {
@@ -1344,8 +2311,12 @@ module.exports = {
   readWavHeaderInfo,
   buildWavHeaderBuffer,
   readSelectiveMeta,
+  readSelectiveSfxPreserveIntervals,
+  detectSpeechIntervalSfxFromFrames,
+  analyzeStemSfxInsideSpeech,
   isSelectiveCacheUpToDate,
   inspectCachedFullStem,
   resolveFullNoVocalsStemPath,
   synthesizeSelectiveCleanBgm,
+  ensureSelectiveCleanBgmUpToDate,
 };

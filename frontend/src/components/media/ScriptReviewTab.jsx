@@ -29,7 +29,8 @@ import {
   isSegmentGenderUncertain,
   resolveSegmentGenderBadgeState,
 } from '../../utils/speakerGenderUtils';
-import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
+import { buildDialogueContext } from '../../utils/dialogueTranslation.js';
+import { getTranslationProvider } from '../../utils/translationProvider.js';
 import {
   resolveSegmentAudioUrl,
   getSegmentRelativePlaybackRateForSegment,
@@ -145,7 +146,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
 
   const handleTranslateLine = async (e) => {
     e.stopPropagation();
-    if (isTranslating) return;
+    if (isTranslating || isNonSpeech) return;
     const textToTranslate = (seg.chineseText || seg.originalChineseText || seg.originalText || seg.original || '').trim();
     if (!textToTranslate) {
       alert(`Segment #${segmentNumber} មិនមានអត្ថបទចិនដើមសម្រាប់បកប្រែទេ!`);
@@ -153,30 +154,7 @@ const CaptionItemCard = React.memo(function CaptionItemCard({
     }
     setIsTranslating(true);
     try {
-      if (onTranslateSegment) {
-        await onTranslateSegment(seg.id ?? idx, idx);
-      } else {
-        const rawStart = Number(seg.startSec ?? seg.startTime ?? 0);
-        const rawEnd = Number(seg.endSec ?? seg.endTime ?? 0);
-        const segDurationSec = Number(seg.duration) > 0
-          ? Number(seg.duration)
-          : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
-        const safeSpeaker = isGrandparentSpeakerLabel(seg.speaker) ? undefined : seg.speaker;
-        const res = await retranslateSegmentApi(textToTranslate, {
-          speaker: safeSpeaker,
-          gender: seg.voiceGender || seg.speakerGender || seg.gender,
-          durationSec: segDurationSec,
-        });
-        if (res && Array.isArray(res.options) && res.options.length > 0) {
-          const best = cleanKhmerText(res.options[0].text);
-          if (best) {
-            handleSegmentChange(idx, 'khmer', best);
-            if (handleSegmentBlur) {
-              handleSegmentBlur(idx, best);
-            }
-          }
-        }
-      }
+      await onTranslateSegment(seg.id ?? idx, idx, textToTranslate);
     } catch (err) {
       console.error('[Card] Failed to translate line:', err);
       alert(`បរាជ័យក្នុងការបកប្រែ: ${err.message}`);
@@ -593,6 +571,8 @@ function resolveOriginalSegmentIndex(segments, seg, fallbackIdx = 0) {
 
 function ScriptReviewTab({
   scriptData,
+  activeSeries = null,
+  speakerRegistry = null,
   activeEpisode = null,
   selectedVideo = null,
   seriesId = null,
@@ -625,6 +605,16 @@ function ScriptReviewTab({
   const [repairStatusBanner, setRepairStatusBanner] = React.useState(null);
 
   const totalSegments = scriptData?.segments || [];
+  const translateMissingLine = async (_id, segmentIndex, chineseText) => {
+    const context = buildDialogueContext({ scriptData, segmentIndex, seriesId, episodeId, activeSeries, speakerRegistry });
+    const res = await retranslateSegmentApi(chineseText, context);
+    const preferred = res?.options?.find((o) => o?.style === 'compact') || res?.options?.[1] || res?.options?.[0];
+    const best = cleanKhmerText(preferred?.text);
+    if (best && !res.keepOriginal && !res.skipTts) {
+      handleSegmentChange(segmentIndex, 'khmer', best);
+      handleSegmentBlur?.(segmentIndex, best);
+    }
+  };
   const scanOnlyCues = React.useMemo(() => {
     const cues = activeEpisode?.scanOnlySrt?.cues;
     return Array.isArray(cues) ? cues : [];
@@ -795,6 +785,7 @@ function ScriptReviewTab({
       const res = await startRepairBrokenJobApi({
         seriesId,
         episodeIds: [episodeId],
+        translationProvider: getTranslationProvider(activeSeries, seriesId),
         apiKey: apiKey || undefined,
       });
 
@@ -1308,7 +1299,7 @@ function ScriptReviewTab({
                     handleSegmentBlur={handleSegmentBlur}
                     handlePlayLine={handlePlayLine}
                     onRegenerateSegment={onRegenerateSegment}
-                    onTranslateSegment={onTranslateSegment}
+                    onTranslateSegment={onTranslateSegment || translateMissingLine}
                     handleDeleteSegment={handleDeleteSegment}
                     onToggleDeliveryType={onToggleDeliveryType}
                     onToggleSegmentGender={onToggleSegmentGender}

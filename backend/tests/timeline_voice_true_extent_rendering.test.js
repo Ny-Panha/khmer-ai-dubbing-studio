@@ -54,12 +54,13 @@ describe('Timeline Voice Clip True Audio Extent Rendering Suite', () => {
     const pps = 50; // 50 pixels per second
     const rawStart = seg34.startSec;
     const rawEnd = rawStart + renderedDuration;
-    const boxWidthPx = Math.max(2, renderedDuration * pps - 2);
+    const boxWidthPx = Math.max(2, renderedDuration * pps);
     const waveformWidthPx = Math.min(boxWidthPx, Math.max(16, renderedDuration * pps - 2));
 
     assert.equal(renderedDuration, 2.0, 'Rendered duration must equal true audio extent (2.0s)');
     assert.equal(rawEnd, 12.0, 'Clip box ends at 12.0s instead of 15.0s');
-    assert.equal(boxWidthPx, waveformWidthPx, 'Box width matches waveform width with NO empty tail');
+    assert.equal(boxWidthPx, 100, 'The voice box occupies the entire playable span');
+    assert.equal(boxWidthPx - 2, waveformWidthPx, 'Waveform fills the space inside the two borders');
   });
 
   it('3. Extent simulation: Case B (Audio fills slot) -> box width matches slot', () => {
@@ -205,7 +206,8 @@ describe('Timeline Voice Clip True Audio Extent Rendering Suite', () => {
       'Fallback order must be: finalAudioDuration -> base duration -> peaks-derived -> audioDurationSec -> probed audio -> slot');
 
     // Waveform bar count uses true 4px pitch (2px bar + 2px gap) and is NOT capped at 40 bars
-    assert.ok(canvasCode.includes('Math.floor((logicalWidth - 8) / 4)'), 'Waveform bar count matches 4px bar pitch inside 10px box inset');
+    assert.ok(canvasCode.includes('Math.floor((clampedLogicalWidth - 8) / 4)'), 'Waveform bar count matches 4px pitch inside the canvas width limit');
+    assert.ok(canvasCode.includes('const audioWidth = Math.max(2, (endSec - startSec) * pps);'), 'Voice spacing must not add a fixed pixel gutter');
     assert.ok(!canvasCode.includes('Math.min(40, Math.max(4, Math.floor(((renderedDuration * pps) - 10) / 6)))'),
       'Legacy /6 and 40-bar cutoff bug must be removed');
   });
@@ -227,11 +229,11 @@ describe('Timeline Voice Clip True Audio Extent Rendering Suite', () => {
 
     // Check bar span fills inner box cleanly at both default zoom (pps=45) and high zoom (pps=120)
     for (const pps of [45, 120]) {
-      const boxWidth = Math.max(2, renderedDuration * pps - 2);
+      const boxWidth = Math.max(2, renderedDuration * pps);
       const waveformWidthPx = Math.min(boxWidth, Math.max(16, renderedDuration * pps - 2));
       const barCount = Math.min(400, Math.max(4, Math.floor((waveformWidthPx - 8) / 4)));
       const barsSpanPx = (barCount * 4) - 2;
-      const innerWidth = boxWidth - 10; // 1px border + 4px padding on each side
+      const innerWidth = waveformWidthPx - 10; // bar pitch inset inside the waveform
       assert.ok(barsSpanPx <= innerWidth, `barsSpanPx (${barsSpanPx}) fits inside innerWidth (${innerWidth}) at pps=${pps}`);
       assert.ok(innerWidth - barsSpanPx <= 4, `Waveform reaches right edge within 1 bar pitch (gap=${innerWidth - barsSpanPx}px) at pps=${pps}`);
     }

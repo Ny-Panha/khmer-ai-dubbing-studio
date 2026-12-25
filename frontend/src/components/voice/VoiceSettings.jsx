@@ -1485,6 +1485,10 @@ export default function VoiceSettings({
         {/* TAB 1: Selected Clip & Dialogue Inspector */}
         {inspectorTab === 'clip' && (
           <ClipInspectorPanel
+            activeSeries={activeSeries}
+            seriesId={seriesId}
+            episodeId={episodeId}
+            speakerRegistry={speakerRegistry}
             isOpen={openSections.clip}
             onToggle={() => toggleSection('clip')}
             selectedSegment={selectedSegment}

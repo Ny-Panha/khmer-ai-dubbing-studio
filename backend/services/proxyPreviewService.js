@@ -6,6 +6,10 @@ const { isSegmentMuted } = require('../models/segmentModel');
 const { getSeriesMetadata } = require('./episodeService');
 const { renderProxy } = require('./proxyPreviewRenderer');
 const { killProcessesByJob } = require('../utils/processRegistry');
+const {
+  SELECTIVE_CLEAN_BGM_VERSION,
+  ensureSelectiveCleanBgmUpToDate,
+} = require('./selectiveCleanBgmService');
 
 const pending = new Map();
 const latest = new Map();
@@ -38,7 +42,12 @@ function fingerprint(files) {
 }
 
 function dependencies(input) {
-  return [...new Set([input.source, input.stem, ...input.voices.map(v => v.audioPath)].filter(Boolean))];
+  const extraDeps = [];
+  if (input.stem && path.basename(String(input.stem)).toLowerCase() === 'selective_clean_bgm.wav') {
+    const metaPath = path.join(path.dirname(input.stem), 'selective_clean_bgm.meta.json');
+    if (fs.existsSync(metaPath)) extraDeps.push(metaPath);
+  }
+  return [...new Set([input.source, input.stem, ...extraDeps, ...input.voices.map(v => v.audioPath)].filter(Boolean))];
 }
 
 function stemReference(ep, settings = {}) {
@@ -149,6 +158,32 @@ async function drain() {
           }
         }
         work = await fs.promises.mkdtemp(path.join(dir, 'proxy-work-' + process.pid + '-'));
+        if (
+          job.input?.stem &&
+          !job.input?.settings?.enableCustomBgm &&
+          !job.input?.settings?.youtubeSafeAudio &&
+          job.input?.settings?.cleanBgmMode === 'smart'
+        ) {
+          const allProxySegs = [
+            ...(Array.isArray(job.input.voices) ? job.input.voices : []),
+            ...(Array.isArray(job.input.silentSegments) ? job.input.silentSegments : []),
+          ];
+          try {
+            const up = await ensureSelectiveCleanBgmUpToDate({
+              originalAudioPath: job.input.source,
+              bgmAudioPath: job.input.stem,
+              segments: allProxySegs,
+              cleanBgmMode: 'smart',
+            });
+            if (up?.path && fs.existsSync(up.path)) {
+              job.input.stem = up.path;
+              job.files = dependencies(job.input);
+              job.fingerprint = fingerprint(job.files);
+            }
+          } catch {
+            // Non-fatal: fall through with existing stem on disk
+          }
+        }
         const measured = await renderProxy(job.input, work, job.id, (prog) => {
           job.progress = prog;
         }, () => latest.get(dir)?.id !== job.id);
@@ -325,7 +360,9 @@ function request(seriesId, episodeId, snapshot) {
   const signature = fingerprint(files);
   const demucsModeTag = customBgmRef
     ? 'custombgm'
-    : (stem ? `${effectiveSeparationPreset}-${effectiveCleanBgmMode}` : 'orig');
+    : (stem
+        ? `${effectiveSeparationPreset}-${effectiveCleanBgmMode}${effectiveCleanBgmMode === 'smart' ? `-${SELECTIVE_CLEAN_BGM_VERSION}` : ''}`
+        : 'orig');
   const cacheVersion = settings.youtubeSafeAudio ? 'proxy-7-ytsafe' : `proxy-7-${demucsModeTag}`;
   const id = crypto.createHash('sha256').update(cacheVersion).update(JSON.stringify(input)).update(signature).digest('hex');
   const existing = latest.get(dir);

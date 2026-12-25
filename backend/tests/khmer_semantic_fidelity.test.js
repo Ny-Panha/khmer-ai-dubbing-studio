@@ -9,6 +9,7 @@ const {
   validateKhmerTranslationQuality,
 } = require('../utils/translationQuality');
 const {
+  DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION,
   condenseKhmerDialogue,
   getCueDurationBucket,
   getTranslationCacheKey,
@@ -59,7 +60,8 @@ test('Stage 7 preserves text, cue IDs and timing while flagging extreme compress
 
 test('old cache revision cannot match the current default cache key', () => {
   const opts = { seriesId: 'test_series', speaker: 'test', voiceGender: 'female' };
-  assert.equal(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: KHMER_TRANSLATION_POLICY_VERSION }));
+  assert.equal(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION }));
+  assert.notEqual(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: KHMER_TRANSLATION_POLICY_VERSION }));
   assert.notEqual(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: 'v3_ctx' }));
   assert.notEqual(getTranslationCacheKey(source, opts), getTranslationCacheKey(source, { ...opts, schemaVersion: 'v4_semantic_fidelity' }));
 });
@@ -79,17 +81,21 @@ test('cache key isolates translationStyle and cue duration buckets to prevent ve
   assert.notEqual(shortCompact, shortNormal);
 });
 
-test('all generation and retranslation paths reference the shared fidelity policy', () => {
+test('all generation and retranslation paths reference the shared dialogue prompt and fidelity policy', () => {
   assert.match(KHMER_SEMANTIC_FIDELITY_RULES, /SOFT TARGETS/);
   const stage6 = fs.readFileSync(path.join(__dirname, '../services/pipeline/stages/stage6_generateModeSpecificScript.js'), 'utf8');
   const gemini = fs.readFileSync(path.join(__dirname, '../services/geminiService.js'), 'utf8');
+  const dialoguePrompt = fs.readFileSync(path.join(__dirname, '../services/dialoguePrompt.js'), 'utf8');
   const stage9 = fs.readFileSync(path.join(__dirname, '../services/pipeline/stages/stage9_generateSegmentTTS.js'), 'utf8');
-  assert.ok((stage6.match(/\$\{KHMER_SEMANTIC_FIDELITY_RULES\}/g) || []).length >= 3);
-  assert.ok((gemini.match(/\$\{KHMER_SEMANTIC_FIDELITY_RULES\}/g) || []).length >= 4);
+  assert.match(stage6, /buildDialoguePrompt/);
+  assert.match(stage6, /verifyDialogue/);
+  assert.match(gemini, /buildDialoguePrompt/);
+  assert.match(gemini, /KHMER_SEMANTIC_FIDELITY_RULES/);
+  assert.match(dialoguePrompt, /NEVER drop pronouns, negation, key nouns, emotion, quantity or units/);
   assert.match(stage9, /\$\{KHMER_SEMANTIC_FIDELITY_RULES\}/);
   assert.doesNotMatch(gemini, /HARD LIMIT|STRICT COMPACT WORD BUDGET/);
   assert.doesNotMatch(stage9, /៣០%–៥០%/);
-  assert.match(stage6, /epCkpt\.policyVersion === KHMER_TRANSLATION_POLICY_VERSION/);
+  assert.match(stage6, /epCkpt\.policyVersion === effectiveCacheSchemaVersion/);
 });
 
 
@@ -119,8 +125,9 @@ test('Stage 6 retranslates the known bad idiom with adjacent context in one pend
     const payload = JSON.parse(match[1]);
     requests.push(payload);
     assert.deepEqual(payload.map(p => p.sourceCueId), ['idiom']);
-    assert.equal(payload[0].prevContext, '你输了');
-    assert.equal(payload[0].nextContext, '我认输');
+    assert.match(prompt, /Previous \d+ \+ next \d+ cues/);
+    assert.ok(prompt.includes('你输了'), 'Expected previous neighbor cue in shared ±5 context');
+    assert.ok(prompt.includes('我认输'), 'Expected next neighbor cue in shared ±5 context');
     return { text: JSON.stringify({ summary: 'ok', detectedGenre: 'modern', segments: payload.map(p => ({
       index: p.index, segmentId: p.segmentId, sourceCueId: p.sourceCueId,
       speaker: 'តួអង្គ', gender: 'female', khmerText: 'ព្រមចាញ់នៅ?',

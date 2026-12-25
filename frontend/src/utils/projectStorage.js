@@ -1355,6 +1355,7 @@ function createStorageOptimizedSeriesList(seriesList) {
       detectedGenre: series.detectedGenre || 'modern',
       ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
       ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
+      ...(series.translationProvider ? { translationProvider: series.translationProvider } : {}),
       episodes: (series.episodes || []).map((ep) => {
         const hasSegments = Array.isArray(ep.scriptData?.segments) && ep.scriptData.segments.length > 0;
         const totalCount = ep.scriptData?.segments?.length || ep.segmentCount || ep.scriptData?.totalSegments || ep.summaryStats?.n || 0;

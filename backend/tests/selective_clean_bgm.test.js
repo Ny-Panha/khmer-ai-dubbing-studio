@@ -6,6 +6,7 @@ const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
 const {
+  SELECTIVE_CLEAN_BGM_VERSION,
   normalizeCleanBgmMode,
   isPureNonSpeechForBgm,
   extractProtectedNonSpeechIntervals,
@@ -18,6 +19,10 @@ const {
   resolveFullNoVocalsStemPath,
   isSelectiveCacheUpToDate,
   synthesizeSelectiveCleanBgm,
+  detectSpeechIntervalSfxFromFrames,
+  readSelectiveMeta,
+  readSelectiveSfxPreserveIntervals,
+  ensureSelectiveCleanBgmUpToDate,
 } = require("../services/selectiveCleanBgmService");
 const {
   resolveAudioMixPolicy,
@@ -701,4 +706,406 @@ test("Smart preserves the 40ms EP6 gap even when narration ends early", async ()
   assert.equal(frames[1].fadeInStart, 98343);
   const filter = buildDynamicDuckingFilter(segments, 0.15, 1, [], { cleanBgmMode: "smart" });
   assert.ok(filter.includes("gte(t,0.14)*lt(t,2.19)+gte(t,2.23)*lt(t,3.91)"));
+});
+
+test("12. Smart v4 preserves unspoken fight SFX 100% original and unducks simultaneous fight bursts inside speech with Preview=Proxy=Export parity", async () => {
+  const { buildSpeakingIntervals } = await import("../../frontend/src/utils/speechIntervals.js");
+
+  // A. Pure frame detector: steady loud OST stays ducked; unspoken hit & fight spike are preserved
+  const frameSec = 0.02;
+  const nFrames = 200; // 4.0s
+  const steadyNv = new Float32Array(nFrames).fill(-26);
+  const steadyPk = new Float32Array(nFrames).fill(-22);
+  const steadyVoc = new Float32Array(nFrames).fill(-16);
+  const steadyRes = detectSpeechIntervalSfxFromFrames({
+    nvRmsDb: steadyNv,
+    nvPeakDb: steadyPk,
+    vocRmsDb: steadyVoc,
+    speechIntervals: [{ start: 0.4, end: 3.6 }],
+    frameSec,
+  });
+  assert.equal(steadyRes.unspokenSfxIntervals.length, 0, "Steady constant OST with speech must not be flagged as unspoken SFX");
+  assert.equal(steadyRes.fightSfxIntervals.length, 0, "Steady constant OST must remain ducked under speech");
+
+  // B. End-to-end WAV synthesis: unspoken hit inside speech = 100% bit-exact original; simultaneous fight impact = unducked no_vocals; pure speech stays cut & ducked
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "selective_fight_v4_"));
+  try {
+    const sampleRate = 44100;
+    const channels = 2;
+    const durationSec = 4.0;
+    const totalFrames = Math.round(durationSec * sampleRate);
+    const origPcm = Buffer.alloc(totalFrames * channels * 2);
+    const nvPcm = Buffer.alloc(totalFrames * channels * 2);
+    const vocPcm = Buffer.alloc(totalFrames * channels * 2);
+    const clamp16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+
+    // Deterministic pseudo-random generator for broadband impact burst
+    let seed = 1337;
+    const nextNoise = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed / 0xffffffff) * 2 - 1;
+    };
+
+    for (let i = 0; i < totalFrames; i += 1) {
+      const t = i / sampleRate;
+      const inSpeech = t >= 0.5 && t <= 3.5;
+      const inFightBurst = t >= 1.5 && t <= 2.0;
+      const inUnspokenHit = t >= 2.7 && t <= 3.1;
+
+      const speechSig = (inSpeech && !inUnspokenHit)
+        ? 0.28 * Math.sin(2 * Math.PI * 320 * t)
+        : 0.0001 * Math.sin(2 * Math.PI * 320 * t);
+
+      let sfxSig = 0.0005 * Math.sin(2 * Math.PI * 120 * t);
+      if (inFightBurst) {
+        // Sharp percussive impact + sub-bass thump simultaneous with speech
+        sfxSig = 0.25 * Math.sin(2 * Math.PI * 75 * t) + 0.18 * nextNoise();
+      } else if (inUnspokenHit) {
+        // Unspoken hit inside speech interval (distinct original signature)
+        sfxSig = 0.35 * Math.sin(2 * Math.PI * 190 * t) + 0.12 * Math.sin(2 * Math.PI * 910 * t);
+      } else if (!inSpeech) {
+        sfxSig = 0.20 * Math.sin(2 * Math.PI * 220 * t);
+      }
+
+      const nvVal = clamp16(sfxSig);
+      const vocVal = clamp16(speechSig);
+      const origVal = clamp16(Math.max(-0.98, Math.min(0.98, sfxSig + speechSig)));
+
+      const off = i * 4;
+      origPcm.writeInt16LE(origVal, off);
+      origPcm.writeInt16LE(origVal, off + 2);
+      nvPcm.writeInt16LE(nvVal, off);
+      nvPcm.writeInt16LE(nvVal, off + 2);
+      vocPcm.writeInt16LE(vocVal, off);
+      vocPcm.writeInt16LE(vocVal, off + 2);
+    }
+
+    const header = buildWavHeaderBuffer({ dataByteLength: origPcm.length, sampleRate, channels });
+    const origPath = path.join(tmpDir, "orig.wav");
+    const nvPath = path.join(tmpDir, "no_vocals_full.wav");
+    const vocPath = path.join(tmpDir, "vocals.wav");
+    const outPath = path.join(tmpDir, "selective_clean_bgm.wav");
+    fs.writeFileSync(origPath, Buffer.concat([header, origPcm]));
+    fs.writeFileSync(nvPath, Buffer.concat([header, nvPcm]));
+    fs.writeFileSync(vocPath, Buffer.concat([header, vocPcm]));
+
+    const segments = [
+      { id: 1, startSec: 0.5, endSec: 3.5, sourceStartSec: 0.5, sourceEndSec: 3.5, textZh: "废话因为老子是狗界最强哈士奇", textKh: "និយាយច្រើនម៉េស" },
+    ];
+    const synth = await synthesizeSelectiveCleanBgm({
+      originalAudioPath: origPath,
+      noVocalsPath: nvPath,
+      vocalsPath: vocPath,
+      outputPath: outPath,
+      speechIntervals: [{ start: 0.5, end: 3.5 }],
+      protectedIntervals: [],
+    });
+
+    assert.equal(synth.selectiveApplied, true);
+    assert.ok(synth.unspokenSfxCount >= 1, `Expected unspokenSfxCount >= 1, got ${synth.unspokenSfxCount}`);
+    assert.ok(synth.fightSfxCount >= 1, `Expected fightSfxCount >= 1, got ${synth.fightSfxCount}`);
+    assert.ok(synth.sfxPreserveIntervals.length >= 2, `Expected >= 2 sfxPreserveIntervals, got ${JSON.stringify(synth.sfxPreserveIntervals)}`);
+
+    const outRaw = fs.readFileSync(outPath).subarray(44);
+    // 1) Inside unspoken hit (2.78..3.02s): 100% bit-exact original (0 sample loss)
+    let maxUnspokenDiff = 0;
+    for (let f = Math.floor(2.78 * sampleRate); f < Math.floor(3.02 * sampleRate); f += 1) {
+      const diff = Math.abs(outRaw.readInt16LE(f * 4) - origPcm.readInt16LE(f * 4));
+      if (diff > maxUnspokenDiff) maxUnspokenDiff = diff;
+    }
+    assert.equal(maxUnspokenDiff, 0, `Unspoken fight SFX inside speech must be 100% bit-exact original (maxDiff=${maxUnspokenDiff})`);
+
+    // 2) Inside simultaneous fight burst (1.60..1.90s): Chinese speech stripped (matches no_vocals_full), NOT muted
+    let maxFightNvDiff = 0;
+    let fightSq = 0;
+    let fightCount = 0;
+    for (let f = Math.floor(1.60 * sampleRate); f < Math.floor(1.90 * sampleRate); f += 1) {
+      const outS = outRaw.readInt16LE(f * 4);
+      const nvS = nvPcm.readInt16LE(f * 4);
+      const diff = Math.abs(outS - nvS);
+      if (diff > maxFightNvDiff) maxFightNvDiff = diff;
+      fightSq += (outS / 32768) ** 2;
+      fightCount += 1;
+    }
+    const fightRmsDb = 20 * Math.log10(Math.sqrt(fightSq / fightCount) + 1e-12);
+    assert.equal(maxFightNvDiff, 0, `Simultaneous fight burst must keep pure no_vocals_full (speech closed), maxDiff=${maxFightNvDiff}`);
+    assert.ok(fightRmsDb > -20, `Simultaneous fight burst RMS must stay strong (got ${fightRmsDb.toFixed(1)} dB)`);
+
+    // 3) Pure speech interior (0.80..1.30s): Chinese speech closed (matches quiet no_vocals floor)
+    let speechSq = 0;
+    let speechCount = 0;
+    for (let f = Math.floor(0.80 * sampleRate); f < Math.floor(1.30 * sampleRate); f += 1) {
+      speechSq += (outRaw.readInt16LE(f * 4) / 32768) ** 2;
+      speechCount += 1;
+    }
+    const pureSpeechRmsDb = 20 * Math.log10(Math.sqrt(speechSq / speechCount) + 1e-12);
+    assert.ok(pureSpeechRmsDb < -55, `Pure speech stem must stay deeply suppressed (got ${pureSpeechRmsDb.toFixed(1)} dB)`);
+
+    // 4) Preview === Export interval parity using readSelectiveSfxPreserveIntervals
+    const metaSfx = readSelectiveSfxPreserveIntervals(outPath);
+    assert.equal(metaSfx.length, synth.sfxPreserveIntervals.length);
+    const feIntervals = buildSpeakingIntervals(segments, {
+      padBeforeSeconds: 0,
+      padAfterSeconds: 0,
+      mergeGapSeconds: 0,
+      protectNonSpeech: true,
+      preferSourceTiming: true,
+      extraProtectedIntervals: metaSfx,
+    });
+    const beFilter = buildDynamicDuckingFilter(segments, 0.25, 1.0, [], {
+      cleanBgmMode: "smart",
+      protectedIntervals: metaSfx,
+    });
+    const beParsed = [];
+    const rx = /gte\(t,([0-9.]+)\)\*lt\(t,([0-9.]+)\)/g;
+    let match;
+    while ((match = rx.exec(beFilter)) !== null) {
+      beParsed.push({ start: Number(match[1]), end: Number(match[2]) });
+    }
+    assert.deepEqual(
+      feIntervals.map((iv) => ({ start: Number(iv.start.toFixed(3)), end: Number(iv.end.toFixed(3)) })),
+      beParsed,
+      "Live Preview speaking intervals and Export/Proxy ducking intervals must match identically"
+    );
+    // Fight burst (1.75s) and unspoken hit (2.90s) must be UNDUCKED (outside speaking intervals), while pure speech (1.0s) stays ducked
+    assert.equal(feIntervals.some((iv) => 1.75 >= iv.start && 1.75 < iv.end), false, "Simultaneous fight burst must be unducked");
+    assert.equal(feIntervals.some((iv) => 2.90 >= iv.start && 2.90 < iv.end), false, "Unspoken hit must be unducked");
+    assert.equal(feIntervals.some((iv) => 1.00 >= iv.start && 1.00 < iv.end), true, "Pure speech must remain ducked");
+
+    // 5) Static wiring checks across Preview, Proxy, Export, and Status routes
+    const proxyRendererSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/proxyPreviewRenderer.js"), "utf8");
+    const proxyServiceSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/proxyPreviewService.js"), "utf8");
+    const ffmpegServiceSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/ffmpegService.js"), "utf8");
+    const sepRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/routes/audio/audioSeparationRoutes.js"), "utf8");
+    const playerSyncSrc = fs.readFileSync(path.join(ROOT_DIR, "frontend/src/components/player/usePlayerAudioSync.js"), "utf8");
+    assert.ok(proxyRendererSrc.includes("readSelectiveSfxPreserveIntervals"));
+    assert.ok(proxyServiceSrc.includes("selective_clean_bgm.meta.json"));
+    assert.ok(ffmpegServiceSrc.includes("readSelectiveSfxPreserveIntervals"));
+    assert.ok(sepRoutesSrc.includes("sfxPreserveIntervals"));
+    assert.ok(playerSyncSrc.includes("extraProtectedIntervals"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("13. Smart v5 catches soft footsteps & gunshots via energy+flux, compensates stem loss safely without vocal leak, and auto-upgrades stale v3 without Demucs", async () => {
+  const { buildSpeakingIntervals } = await import("../../frontend/src/utils/speechIntervals.js");
+
+  // A. Soft transient footstep/gunshot over steady -26 dB OST must trigger via spectral flux while steady OST stays ducked
+  const frameSec = 0.02;
+  const nFrames = 200; // 4.0s
+  const nvRms = new Float32Array(nFrames).fill(-26);
+  const nvPk = new Float32Array(nFrames).fill(-22);
+  const vocRms = new Float32Array(nFrames).fill(-15);
+  const origRms = new Float32Array(nFrames).fill(-14);
+  const fluxDb = new Float32Array(nFrames).fill(-65);
+  const normFlux = new Float32Array(nFrames).fill(0.05);
+  const spCoh = new Float32Array(nFrames).fill(0.02);
+  // Inject soft footstep/gunshot transient at 1.60..1.72s (frames 80..85)
+  for (let i = 80; i <= 85; i += 1) {
+    nvRms[i] = -23.0;
+    nvPk[i] = -14.0;
+    fluxDb[i] = -46.0;
+    normFlux[i] = 0.52;
+  }
+  // Inject phase-locked vocal bleed at 2.60..2.76s (frames 130..137) — MUST be rejected!
+  for (let i = 130; i <= 137; i += 1) {
+    nvRms[i] = -28.0;
+    nvPk[i] = -20.0;
+    vocRms[i] = -12.0;
+    fluxDb[i] = -48.0;
+    normFlux[i] = 0.45;
+    spCoh[i] = 0.55;
+  }
+  const fluxRes = detectSpeechIntervalSfxFromFrames({
+    nvRmsDb: nvRms,
+    nvPeakDb: nvPk,
+    vocRmsDb: vocRms,
+    origRmsDb: origRms,
+    nvFluxDb: fluxDb,
+    nvNormFlux: normFlux,
+    nvVocSpCoh: spCoh,
+    speechIntervals: [{ start: 0.4, end: 3.6 }],
+    frameSec,
+  });
+  assert.ok(
+    fluxRes.fightSfxIntervals.some((iv) => iv.start <= 1.64 && iv.end >= 1.68),
+    `Expected soft footstep/gunshot over steady OST to be preserved, got ${JSON.stringify(fluxRes.fightSfxIntervals)}`
+  );
+  assert.equal(
+    fluxRes.fightSfxIntervals.some((iv) => iv.start <= 2.68 && iv.end >= 2.68),
+    false,
+    `Phase-locked vocal bleed must be rejected from sfxPreserveIntervals, got ${JSON.stringify(fluxRes.fightSfxIntervals)}`
+  );
+  // Steady OST at 0.80s must remain ducked
+  assert.equal(
+    fluxRes.fightSfxIntervals.some((iv) => iv.start <= 0.80 && iv.end >= 0.80),
+    false,
+    "Steady OST without transients must remain ducked"
+  );
+
+  // B. End-to-end WAV synthesis: attenuated soft footsteps (-40 dB) and gunshot (-33 dB) during speech get preserved + compensated toward orig,
+  // pure speech stays closed, and stale v3 selective_clean_bgm.wav auto-upgrades to v5 WITHOUT rerunning Demucs!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "selective_v5_sfx_"));
+  try {
+    const sampleRate = 44100;
+    const channels = 2;
+    const durationSec = 5.0;
+    const totalFrames = Math.round(durationSec * sampleRate);
+    const origPcm = Buffer.alloc(totalFrames * channels * 2);
+    const nvPcm = Buffer.alloc(totalFrames * channels * 2);
+    const vocPcm = Buffer.alloc(totalFrames * channels * 2);
+    const clamp16 = (v) => Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+
+    let seed = 4242;
+    const nextNoise = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return (seed / 0xffffffff) * 2 - 1;
+    };
+
+    for (let i = 0; i < totalFrames; i += 1) {
+      const t = i / sampleRate;
+      const inSpeech = t >= 0.4 && t <= 4.6;
+      const inSoftFootstep = t >= 1.40 && t <= 1.56;
+      const inGunshot = t >= 2.60 && t <= 2.74;
+      const inVocalBleed = t >= 3.60 && t <= 3.80;
+
+      const speechSig = inSpeech ? 0.25 * Math.sin(2 * Math.PI * 410 * t) : 0;
+      let nvSig = 0.0004 * Math.sin(2 * Math.PI * 110 * t); // -68 dB floor
+      let origExtraSfx = nvSig;
+
+      if (inSoftFootstep) {
+        // Soft footstep attenuated by separator (-39 dB in nv, -22 dB in orig)
+        const baseStep = 0.016 * Math.sin(2 * Math.PI * 95 * t) + 0.012 * nextNoise();
+        nvSig = baseStep;
+        origExtraSfx = baseStep * 6.0;
+      } else if (inGunshot) {
+        // Sharp gunshot attenuated by separator (-32 dB in nv, -14 dB in orig)
+        const baseShot = 0.032 * nextNoise() + 0.025 * Math.sin(2 * Math.PI * 130 * t);
+        nvSig = baseShot;
+        origExtraSfx = baseShot * 6.0;
+      } else if (inVocalBleed) {
+        // Phase-locked vocal residual at -32 dB in nv (MUST NOT be preserved or boosted!)
+        nvSig = 0.035 * Math.sin(2 * Math.PI * 410 * t);
+        origExtraSfx = 0;
+      } else if (!inSpeech) {
+        nvSig = 0.15 * Math.sin(2 * Math.PI * 240 * t);
+        origExtraSfx = nvSig;
+      }
+
+      const origVal = clamp16(Math.max(-0.98, Math.min(0.98, speechSig + origExtraSfx)));
+      const nvVal = clamp16(nvSig);
+      const vocVal = clamp16(speechSig);
+      const off = i * 4;
+      origPcm.writeInt16LE(origVal, off);
+      origPcm.writeInt16LE(origVal, off + 2);
+      nvPcm.writeInt16LE(nvVal, off);
+      nvPcm.writeInt16LE(nvVal, off + 2);
+      vocPcm.writeInt16LE(vocVal, off);
+      vocPcm.writeInt16LE(vocVal, off + 2);
+    }
+
+    const header = buildWavHeaderBuffer({ dataByteLength: origPcm.length, sampleRate, channels });
+    const origPath = path.join(tmpDir, "orig.wav");
+    const nvPath = path.join(tmpDir, "no_vocals_full.wav");
+    const vocPath = path.join(tmpDir, "vocals.wav");
+    const selPath = path.join(tmpDir, "selective_clean_bgm.wav");
+    const metaPath = path.join(tmpDir, "selective_clean_bgm.meta.json");
+    fs.writeFileSync(origPath, Buffer.concat([header, origPcm]));
+    fs.writeFileSync(nvPath, Buffer.concat([header, nvPcm]));
+    fs.writeFileSync(vocPath, Buffer.concat([header, vocPcm]));
+
+    // Seed a STALE v3 selective file + meta on disk (simulating existing episode before upgrade)
+    fs.writeFileSync(selPath, Buffer.concat([header, Buffer.alloc(origPcm.length)]));
+    fs.writeFileSync(metaPath, JSON.stringify({
+      version: "v3_inward_fades",
+      mode: "smart",
+      sourceStemKind: "no_vocals_full",
+      intervalsHash: "stale_v3_hash",
+    }));
+
+    const segments = [
+      { id: 1, startSec: 0.4, endSec: 4.6, sourceStartSec: 0.4, sourceEndSec: 4.6, textZh: "测试脚步和枪声", textKh: "តេស្តសំឡេងដើរ និងបាញ់" },
+    ];
+
+    const upgraded = await ensureSelectiveCleanBgmUpToDate({
+      originalAudioPath: origPath,
+      bgmAudioPath: selPath,
+      segments,
+      cleanBgmMode: "smart",
+    });
+    assert.equal(upgraded.refreshed, true, "Stale v3 selective file must auto-regenerate without Demucs");
+    assert.equal(upgraded.upToDate, true);
+    const newMeta = readSelectiveMeta(metaPath);
+    assert.equal(newMeta.version, SELECTIVE_CLEAN_BGM_VERSION);
+    assert.ok(newMeta.maxSfxCompGainDb > 3.0, `Expected stem compensation gain > 3 dB, got ${newMeta.maxSfxCompGainDb}`);
+
+    // Second call must hit cache immediately (refreshed = false)
+    const cachedCall = await ensureSelectiveCleanBgmUpToDate({
+      originalAudioPath: origPath,
+      bgmAudioPath: selPath,
+      segments,
+      cleanBgmMode: "smart",
+    });
+    assert.equal(cachedCall.refreshed, false);
+    assert.equal(cachedCall.upToDate, true);
+
+    // Verify soft footstep & gunshot are preserved AND level-compensated while pure speech & vocal bleed stay unboosted
+    const sfxIvs = readSelectiveSfxPreserveIntervals(selPath);
+    assert.ok(sfxIvs.some((iv) => iv.start <= 1.48 && iv.end >= 1.48), `Soft footstep (1.48s) must be in sfxPreserveIntervals: ${JSON.stringify(sfxIvs)}`);
+    assert.ok(sfxIvs.some((iv) => iv.start <= 2.67 && iv.end >= 2.67), `Gunshot (2.67s) must be in sfxPreserveIntervals: ${JSON.stringify(sfxIvs)}`);
+    assert.equal(sfxIvs.some((iv) => iv.start <= 3.70 && iv.end >= 3.70), false, `Phase-locked vocal bleed (3.70s) must NOT be in sfxPreserveIntervals: ${JSON.stringify(sfxIvs)}`);
+
+    const windowDb = (buf, t0, t1) => {
+      let sq = 0;
+      let cnt = 0;
+      for (let f = Math.floor(t0 * sampleRate); f < Math.floor(t1 * sampleRate); f += 1) {
+        const s = buf.readInt16LE(f * 4) / 32768;
+        sq += s * s;
+        cnt += 1;
+      }
+      return 20 * Math.log10(Math.sqrt(sq / Math.max(1, cnt)) + 1e-12);
+    };
+    const outRaw = fs.readFileSync(selPath).subarray(44);
+    const footNvDb = windowDb(nvPcm, 1.42, 1.54);
+    const footV5Db = windowDb(outRaw, 1.42, 1.54);
+    const shotNvDb = windowDb(nvPcm, 2.62, 2.72);
+    const shotV5Db = windowDb(outRaw, 2.62, 2.72);
+    const speechV5Db = windowDb(outRaw, 0.70, 1.10);
+    const bleedNvDb = windowDb(nvPcm, 3.64, 3.76);
+    const bleedV5Db = windowDb(outRaw, 3.64, 3.76);
+
+    assert.ok(footV5Db > footNvDb + 3.0, `Soft footstep must be compensated above raw stem (${footNvDb.toFixed(1)} -> ${footV5Db.toFixed(1)} dB)`);
+    assert.ok(shotV5Db > shotNvDb + 3.0, `Gunshot must be compensated above raw stem (${shotNvDb.toFixed(1)} -> ${shotV5Db.toFixed(1)} dB)`);
+    assert.ok(speechV5Db < -60, `Pure Chinese speech window must stay closed (${speechV5Db.toFixed(1)} dB)`);
+    assert.ok(Math.abs(bleedV5Db - bleedNvDb) < 0.5, `Phase-locked vocal bleed must receive 0 dB compensation (${bleedNvDb.toFixed(1)} -> ${bleedV5Db.toFixed(1)} dB)`);
+
+    // Preview === Proxy === Export parity + auto-upgrade wiring checks
+    const feIntervals = buildSpeakingIntervals(segments, {
+      padBeforeSeconds: 0,
+      padAfterSeconds: 0,
+      mergeGapSeconds: 0,
+      protectNonSpeech: true,
+      preferSourceTiming: true,
+      extraProtectedIntervals: sfxIvs,
+    });
+    assert.equal(feIntervals.some((iv) => 1.48 >= iv.start && iv.end >= 1.48), false, "Soft footstep must be unducked in preview");
+    assert.equal(feIntervals.some((iv) => 2.67 >= iv.start && iv.end >= 2.67), false, "Gunshot must be unducked in preview");
+    assert.equal(feIntervals.some((iv) => 0.90 >= iv.start && iv.end >= 0.90), true, "Pure speech must stay ducked in preview");
+
+    const proxyServiceSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/proxyPreviewService.js"), "utf8");
+    const proxyRendererSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/proxyPreviewRenderer.js"), "utf8");
+    const ffmpegServiceSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/services/ffmpegService.js"), "utf8");
+    const sepRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/routes/audio/audioSeparationRoutes.js"), "utf8");
+    const mediaStreamSrc = fs.readFileSync(path.join(ROOT_DIR, "backend/middleware/mediaStream.js"), "utf8");
+    const playerSyncSrc = fs.readFileSync(path.join(ROOT_DIR, "frontend/src/components/player/usePlayerAudioSync.js"), "utf8");
+    assert.ok(proxyServiceSrc.includes("ensureSelectiveCleanBgmUpToDate") && proxyServiceSrc.includes("SELECTIVE_CLEAN_BGM_VERSION"));
+    assert.ok(proxyRendererSrc.includes("ensureSelectiveCleanBgmUpToDate"));
+    assert.ok(ffmpegServiceSrc.includes("ensureSelectiveCleanBgmUpToDate"));
+    assert.ok(sepRoutesSrc.includes("selectiveVersion") && sepRoutesSrc.includes("selectiveUpdatedAt"));
+    assert.ok(mediaStreamSrc.includes("isSelectiveWav"));
+    assert.ok(playerSyncSrc.includes("selectiveUpdatedAt") && playerSyncSrc.includes("extractUrlTimestampParam"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

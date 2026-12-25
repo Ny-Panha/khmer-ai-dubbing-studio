@@ -79,7 +79,11 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
           return {
             text: JSON.stringify({
               chinese: '你好',
-              options: ['classical','compact','dramatic'].map(style => ({ style, label: style, text: 'សួស្តី!' })),
+              options: [
+                { style: 'classical', label: 'classical', text: 'សួស្តី!' },
+                { style: 'compact', label: 'compact', text: 'ជម្រាបសួរ!' },
+                { style: 'dramatic', label: 'dramatic', text: 'សួស្តីបង!' },
+              ],
               note: '',
             }),
           };
@@ -209,7 +213,8 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
     const mockAiClient = {
       models: {
         generateContent: async ({ contents }) => {
-          assert.ok(contents[0].includes('ខ្លីចំអត្ថន័យ'));
+          assert.ok(contents[0].includes('Use skill khmer_dubbing_translation.'));
+          assert.ok(contents[0].includes('maxKhmerChars'));
           return {
             text: JSON.stringify([
               { id: 1, khmerText: 'មួយប្រភេទ ៥០ពិន្ទុ' },
@@ -243,13 +248,11 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
   });
 
   await t.test('8. Single-segment retranslate prioritizes Option #2 (compact / ខ្លីចំអត្ថន័យ) in prompt & auto-selects it in UI', async () => {
-    let capturedSystem = '';
     let capturedContent = '';
     const mockAiClient = {
       models: {
-        generateContent: async ({ contents, config }) => {
+        generateContent: async ({ contents }) => {
           capturedContent = String(contents?.[0] || '');
-          capturedSystem = String(config?.systemInstruction || '');
           return {
             text: JSON.stringify({
               chinese: '还愣着干什么',
@@ -271,11 +274,16 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       timeoutMs: 2000,
     });
 
-    assert.ok(capturedSystem.includes('OPTION #2'), 'System prompt must highlight Option #2 compact style');
-    assert.ok(capturedSystem.includes('ខ្លីចំអត្ថន័យ'), 'System prompt must define ខ្លីចំអត្ថន័យ');
-    assert.ok(capturedContent.includes('1.50s'), 'Prompt content must include durationSec lip-sync budget');
-    assert.equal(res.options[1].style, 'compact');
-    assert.equal(res.options[1].text, 'នៅចាំអីទៀត!');
+    assert.ok(capturedContent.includes('Use skill khmer_dubbing_translation.'), 'Shared prompt must start with exact SKILL_PREFIX');
+    assert.ok(capturedContent.includes('#2 ("compact")'), 'Shared prompt must define Option #2 compact style');
+    assert.ok(capturedContent.includes('"slotSec":1.5') || capturedContent.includes('"durationSec":1.5'), 'Prompt content must include slotSec lip-sync budget');
+    assert.ok(capturedContent.includes('"maxKhmerChars":23'), 'Prompt content must compute 15 ch/s maxKhmerChars budget');
+    assert.equal(capturedContent.includes('maxKhmerWords'), false, 'Prompt must never use maxKhmerWords');
+    assert.equal(res.maxKhmerChars, 23);
+    assert.equal(res.maxKhmerWords, undefined);
+    // Classical option (25ch) exceeded 23ch budget while compact option (12ch) passed -> best passing option promoted to options[0]
+    assert.equal(res.options[0].text, 'នៅចាំអីទៀត!');
+    assert.equal(res.options.some((o) => o.style === 'compact'), true);
 
     const fs = require('fs');
     const path = require('path');
@@ -287,9 +295,10 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       path.resolve(__dirname, '../../frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js'),
       'utf8'
     );
-    assert.match(clipSrc, /pickPreferredCompactOption/);
-    assert.match(clipSrc, /handleApplyOption\(preferredOpt\.text\)/);
-    assert.match(dubbingHookSrc, /opt\?\.style === 'compact'/);
+    assert.match(clipSrc, /buildDialogueContext/);
+    assert.match(clipSrc, /handleApplyOption/);
+    assert.match(dubbingHookSrc, /buildDialogueContext/);
+    assert.match(dubbingHookSrc, /res\?\.options\?\.\[0\]\?\.text/);
   });
 
   await t.test('9. checkEpisodeHasCompactReady recognizes completed auto-compact even with manual/short cues & persists on disk', async () => {
@@ -367,10 +376,10 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
       timeoutMs: 2000,
     });
 
-    assert.ok(capturedPrompt.includes('Compact Dubbing approach (📝 ខ្លីចំអត្ថន័យ)'));
-    assert.ok(capturedPrompt.includes('Do not generate three options'));
-    assert.ok(capturedPrompt.includes('prevDialogueContextOnly'));
-    assert.ok(capturedPrompt.includes('nextDialogueContextOnly'));
+    assert.ok(capturedPrompt.includes('Use skill khmer_dubbing_translation.'));
+    assert.ok(capturedPrompt.includes('1 cue in = 1 cue out'));
+    assert.ok(capturedPrompt.includes('Previous 5 + next 5 cues'));
+    assert.ok(capturedPrompt.includes('maxKhmerChars'));
     assert.equal(result.length, 2);
     assert.equal(result[0].id, 'seg_1');
     assert.equal(result[0].sourceCueId, 'cue_001');
@@ -398,7 +407,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
         style: 'compact',
         timeoutMs: 2000,
       }),
-      /expected 2 cues, got 1/i
+      /Invalid batch dialogue output for cue id "seg_2"|EMPTY_TRANSLATION/i
     );
 
     // Reject Chinese, English, Thai, or Lao characters in khmerText
@@ -415,7 +424,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
           style: 'compact',
           timeoutMs: 2000,
         }),
-        /non-Khmer script detected/i
+        /Invalid batch dialogue output for cue id "seg_1"/i
       );
     }
   });
@@ -544,7 +553,7 @@ test('Retranslate Model Fallback & Route Error Mapping Suite', async (t) => {
   await t.test('15. Compact 130-cue batch preserves exact identifiers, timings and count', async () => {
     const cues = Array.from({ length: 130 }, (_, i) => ({
       id: i + 1, sourceCueId: 'cue_' + (i + 1),
-      originalChineseText: '才领证一天就来离', startSec: i * 3, endSec: i * 3 + 2,
+      originalChineseText: '才领证一天就来离', startSec: i * 4, endSec: i * 4 + 3,
     }));
     let calls = 0;
     const km = 'ទើបចុះសំបុត្ររៀបការបានមួយថ្ងៃ មកលែងលះហើយ?';

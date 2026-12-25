@@ -282,9 +282,15 @@ export function buildSpeakingIntervals(segments = [], optionsOrPadding = 0.12, m
     : (Number.isFinite(Number(mergeGapSeconds)) ? Math.max(0, Number(mergeGapSeconds)) : 0.25);
   const preferSourceTiming = Boolean(isOptsObj && optionsOrPadding.preferSourceTiming);
   const protectNonSpeech = isOptsObj ? optionsOrPadding.protectNonSpeech !== false : true;
-  const protectedRanges = isOptsObj && Array.isArray(optionsOrPadding.protectedIntervals)
+  const baseProtectedRanges = isOptsObj && Array.isArray(optionsOrPadding.protectedIntervals)
     ? normalizeProtectedRanges(optionsOrPadding.protectedIntervals, 0)
     : (protectNonSpeech ? extractProtectedNonSpeechIntervals(segments, { preferSourceTiming }) : []);
+  const extraProtectedRanges = isOptsObj && Array.isArray(optionsOrPadding.extraProtectedIntervals)
+    ? normalizeProtectedRanges(optionsOrPadding.extraProtectedIntervals, 0)
+    : [];
+  const protectedRanges = extraProtectedRanges.length > 0
+    ? normalizeProtectedRanges([...baseProtectedRanges, ...extraProtectedRanges], 0)
+    : baseProtectedRanges;
 
   const rawSpoken = segments
     .filter((segment) => (

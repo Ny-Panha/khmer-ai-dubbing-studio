@@ -11,14 +11,10 @@ const {
   extractChineseSubtitles,
   deduplicateFastOcrCues,
 } = require('./stages/stage3_extractChineseSubtitles');
-const { alignSubtitleSpeech } = require('./subtitleSpeechTiming');
+const { placeOcrSpeech } = require('./subtitleSpeechTiming');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
-const {
-  reconcileTimelineEvidence,
-} = require('./stages/stage5_reconcileTimelineEvidence');
 const { runChunkedDubbingPipeline } = require('./chunkOrchestrator');
 const { updateJob, getJob } = require('./jobManager');
-const { isNonChineseAsrHallucination } = require('../../utils/translationQuality');
 const {
   saveVerifiedChineseSrtCheckpoint,
   enrichAndIdentifySpeakers,
@@ -71,6 +67,8 @@ async function runDubbingPipeline({
   forceChunking = false,
   force = false,
   forceRegen = false,
+  confirmed = false,
+  overwriteEditedClips = undefined,
   fillMissing = false,
   autoDeduplicate = undefined,
   forceFreshScan = undefined,
@@ -87,6 +85,12 @@ async function runDubbingPipeline({
   const isFillMissing = Boolean(fillMissing);
   const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
   const shouldForceScan = Boolean(force || forceRegen || (forceFreshScan !== undefined ? forceFreshScan : isFillMissing));
+  const isConfirmedRerun = Boolean(confirmed || force || forceRegen);
+  const allowOverwriteEditedClips = !isFillMissing && (
+    overwriteEditedClips !== undefined
+      ? Boolean(overwriteEditedClips)
+      : isConfirmedRerun
+  );
   // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
   const effectivePipelineMode = isOcrOnly ? GENERATION_MODES.MODE_A_DIALOGUE : mode;
   const checkAbort = () => {
@@ -207,6 +211,8 @@ async function runDubbingPipeline({
       overlapSec: 2,
       force: Boolean(force || forceRegen),
       forceRegen: Boolean(forceRegen),
+      confirmed: isConfirmedRerun,
+      overwriteEditedClips: allowOverwriteEditedClips,
       fillMissing: isFillMissing,
       autoDeduplicate: isAutoDeduplicate,
       forceFreshScan: shouldForceScan,
@@ -267,66 +273,25 @@ async function runDubbingPipeline({
 
   checkAbort();
 
-  let inputSegmentsForScript = [];
-  let reconciliation = null;
-  const detectedCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
-
-  if (isFastOcr) {
-    report('analyzeDialogueAudio', 50, 'ASR speech timing + OCR subtitles');
-    const started = Date.now();
-    const analysis = await analyzeDialogueAudio({
-      videoPath: ingestResult.videoPath, durationSec, aiClient, modelName: chosenModel,
-      startOffsetSec: 0, force: shouldForceScan, tokenTiming: true, signal,
-    });
-    pipelineStageDurations.asrMs = Date.now() - started;
-    const ocrCues = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
-    inputSegmentsForScript = alignSubtitleSpeech(ocrCues, analysis.audioSegments);
-    const storedSegmentsCount = inputSegmentsForScript.length;
-    const matched = inputSegmentsForScript.filter(c => c.timingSource === 'asr').length;
-    const partial = inputSegmentsForScript.filter(c => c.timingSource === 'asr_partial').length;
-    report('reconcileTimelineEvidence', 65, `ASR timing: ${matched}/${storedSegmentsCount} full, ${partial} partial, ${storedSegmentsCount - matched - partial} OCR`);
-    console.log(`[Pipeline] cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount}`);
-    if (detectedCuesCount !== storedSegmentsCount) {
-      console.warn(`[Pipeline] ⚠️ WARNING: Script Fast 1:1 rule mismatch! cues detected: ${detectedCuesCount} -> segments stored: ${storedSegmentsCount} (${detectedCuesCount} != ${storedSegmentsCount})`);
-    }
-  } else {
-    // Stage 4: Analyze Dialogue Audio & Diarization (Script Full)
-    report('analyzeDialogueAudio', 50, 'កំពុងស្រង់ & វិភាគសំឡេងសន្ទនាចិនដើម និងភេទសំឡេង (Audio Diarization)...');
-    const stage4Start = Date.now();
-    const audioAnalysis = await analyzeDialogueAudio({
-      videoPath: ingestResult.videoPath,
-      durationSec,
-      aiClient,
-      modelName: chosenModel,
-      startOffsetSec: 0,
-      force: shouldForceScan,
-      signal,
-    });
-    pipelineStageDurations.asrMs = Date.now() - stage4Start;
-
-    const engineNotice = audioAnalysis?.audioMeta?.asrEngineUsed || 'unknown';
-    const wallSec = audioAnalysis?.audioMeta?.wallTimeMs
-      ? ` (${(audioAnalysis.audioMeta.wallTimeMs / 1000).toFixed(1)}s)`
-      : '';
-    console.log(`[Pipeline] 🎙️ ASR engine: ${engineNotice}${wallSec}`);
-    report('analyzeDialogueAudio', 58, `ASR engine: ${engineNotice}${wallSec} (${audioAnalysis?.audioSegments?.length || 0} segments)`);
-
-    checkAbort();
-
-    // Stage 5: Reconcile Timeline Evidence & Legitimate Silence
-    report('reconcileTimelineEvidence', 65, 'កំពុងផ្គូផ្គងភស្តុតាង Visual OCR & Audio និងរក្សាចន្លោះស្ងាត់ធម្មជាតិ...');
-    const stage5Start = Date.now();
-    reconciliation = await reconcileTimelineEvidence({
-      visualSegments: ocrResult.visualSegments,
-      audioSegments: audioAnalysis.audioSegments,
-      rawObservations: ocrResult.rawObservations,
-      durationSec,
-    });
-    pipelineStageDurations.reconcileMs = Date.now() - stage5Start;
-
-    inputSegmentsForScript = (reconciliation.reconciledSegments || []).filter(
-      (seg) => !isNonChineseAsrHallucination(seg)
-    );
+  const { mergeSubtitleRuns, mergeSummary } = require('../../utils/subtitleRuns');
+  const visualRuns = mergeSubtitleRuns(ocrResult.visualSegments || []);
+  const cueReport = mergeSummary(visualRuns);
+  if (cueReport.message) report('extractChineseSubtitles', 49, cueReport.message);
+  const cues = isFastOcr ? deduplicateFastOcrCues(visualRuns, narratorGender) : visualRuns;
+  report('analyzeDialogueAudio', 50, '2 ASR timing');
+  const started = Date.now();
+  const analysis = await analyzeDialogueAudio({
+    videoPath: ingestResult.videoPath, durationSec, aiClient, modelName: chosenModel,
+    startOffsetSec: 0, force: shouldForceScan, tokenTiming: true, signal,
+  });
+  pipelineStageDurations.asrMs = Date.now() - started;
+  checkAbort();
+  report('reconcileTimelineEvidence', 65, '3 Place segments');
+  const placeStart = Date.now();
+  const placement = placeOcrSpeech(cues, analysis.audioSegments);
+  pipelineStageDurations.reconcileMs = Date.now() - placeStart;
+  let inputSegmentsForScript = placement.segments;
+  if (!isFastOcr) {
     const spkEnrich = await enrichAndIdentifySpeakers({
       cues: inputSegmentsForScript,
       videoPath: ingestResult.videoPath,
@@ -375,6 +340,10 @@ async function runDubbingPipeline({
       durationSec,
       totalTimeMs: Date.now() - startTime,
       genre,
+      force,
+      forceRegen,
+      confirmed: isConfirmedRerun,
+      overwriteEditedClips: allowOverwriteEditedClips,
       fillMissing: isFillMissing,
       autoDeduplicate: isAutoDeduplicate,
       report,
@@ -394,6 +363,8 @@ async function runDubbingPipeline({
     genre,
     force,
     forceRegen,
+    confirmed: isConfirmedRerun,
+    overwriteEditedClips: allowOverwriteEditedClips,
     fillMissing: isFillMissing,
     autoDeduplicate: isAutoDeduplicate,
     generateAudio,
@@ -404,6 +375,8 @@ async function runDubbingPipeline({
     seriesId,
     episodeId,
     verifiedChineseSrtPath,
+    subtitleMerge: cueReport,
+    timingReport: placement.report,
     ocrUsage: ocrResult?.ocrMeta?.usage || { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 },
     ocrTotalFrames: ocrResult?.ocrMeta?.performance?.candidateFramesCount || ocrResult?.ocrMeta?.totalFramesSampled || 0,
     ocrVerifiedFrames: ocrResult?.ocrMeta?.verifiedFramesCount || 0,
@@ -412,7 +385,7 @@ async function runDubbingPipeline({
     speakerIdentificationCalls,
     speakerIdentificationStats,
     recoveryReportBase: {
-      recoveredSegmentsCount: reconciliation?.reconciliationMeta?.fusedSegmentsCount || 0,
+      recoveredSegmentsCount: placement.report.matched,
       visualObservationsCount: ocrResult?.ocrMeta?.totalObservations || 0,
     },
     pipelineStartTime: startTime,

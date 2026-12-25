@@ -4,20 +4,6 @@ const { isBottomDialogueOcrCue, stripDecorativeSubtitleNoise } = require('./stag
 
 const round = n => Math.round(n * 100) / 100;
 
-// Only replace a rare glyph in otherwise matching Mandarin, never arbitrary
-// homophones. GB2312 level one covers the common simplified characters.
-let commonHan;
-function isCommon(ch) {
-  if (!commonHan) {
-    const bytes = [];
-    for (let row = 0xb0; row <= 0xd7; row++) {
-      for (let col = 0xa1; col <= 0xfe; col++) bytes.push(row, col);
-    }
-    commonHan = new Set(new TextDecoder('gbk').decode(Uint8Array.from(bytes)));
-  }
-  return commonHan.has(ch);
-}
-
 // Timing-only fallback when ASR transcribes homophone(s) in place of OCR text
 // (e.g. 休沐/修木, 妈/马). Never rewrites the subtitle characters.
 function isHomophoneTimingMatch(text, chars) {
@@ -78,9 +64,7 @@ function tokenMatch(cue, span, exactOnly = false) {
       chars.slice(k + 1).join('') === text.slice(k + 1);
     const homophoneMatch = k >= 0 && !particle && !rareGlyphMatch && isHomophoneTimingMatch(text, chars);
     if (k >= 0 && !particle && !rareGlyphMatch && !homophoneMatch) continue;
-    const correction = rareGlyphMatch && !isCommon(text[k]) && isCommon(chars[k]) && !cue.translationSource &&
-      !cue.userOverridden && !cue.manualCharacterOverridden;
-    matches.push({ span, start: round(start), end: round(end), corrected: correction ? chars.join('') : null });
+    matches.push({ span, start: round(start), end: round(end) });
   }
   // ASR may collapse an internal reduplicated verb. Never drop OCR text
   // or accept another mismatch on this second pass.
@@ -163,10 +147,6 @@ function alignSubtitleSpeech(cues, audio = []) {
     if (end - start < 0.1) return fallback;
     const result = timed(cue, start, end, start === match.start && end === match.end ? 'asr' : 'asr_partial');
     if (!match.span.isBgm && !match.span.hasMultipleSpeakers) result.asrSpanStart = match.span.startSec;
-    if (match.corrected) Object.assign(result, {
-      ocrOriginalText: cue.chineseText, ocrDisagreement: true, chineseText: match.corrected, originalChineseText: match.corrected,
-      textZh: match.corrected, ocrSubtitleText: match.corrected,
-    });
     return result;
   });
   // A rejected neighbour can return to its original window. Roll back any
@@ -179,7 +159,103 @@ function alignSubtitleSpeech(cues, audio = []) {
     }
     if (i > 1 && results[i - 2].endSec > results[i - 1].startSec) i -= 2;
   }
-  return results;
+  return results.map((cue, i) => {
+    const slot = subtitles[i];
+    if (!slot.mergedClipNumbers || cue.timingSource === 'ocr') return cue;
+    const start = Math.max(slot.startSec, cue.startSec);
+    const end = Math.min(slot.endSec, cue.endSec);
+    return end - start >= 0.1 ? timed(cue, start, end, cue.timingSource)
+      : { ...slot, timingSource: 'ocr', uncertainTiming: true };
+  });
 }
 
 module.exports = { alignSubtitleSpeech };
+
+// Compare the syllables in the visible window, never the transcript of a whole scene.
+function similarLine(ocr, heard) {
+  const clean = s => String(s || '').replace(/[^\u3400-\u9fff]/gu, '');
+  const a = clean(ocr), b = clean(heard);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (Math.min(a.length, b.length) < 4 || Math.abs(a.length - b.length) > 2) return false;
+  const phonemes = s => pinyin(s, { toneType: 'none', type: 'array' });
+  const x = phonemes(a), y = phonemes(b);
+  let row = Array(y.length + 1).fill(0);
+  for (const syllable of x) {
+    const next = [0];
+    for (let i = 0; i < y.length; i++) {
+      next.push(syllable === y[i] ? row[i] + 1 : Math.max(row[i + 1], next[i]));
+    }
+    row = next;
+  }
+  return row[y.length] >= 0.8 * Math.max(x.length, y.length);
+}
+
+function placeOcrSpeech(cues = [], audio = []) {
+  const speech = audio.filter(a => a && !a.isPureBgm && !a.isSinging && a.endSec > a.startSec);
+  const subtitles = cues.filter(isBottomDialogueOcrCue);
+
+  const overlaps = (a,b) => a.startSec < b.endSec && a.endSec > b.startSec;
+  const reasons = {};
+  const segments = subtitles.map((cue, i) => {
+    const text = cue.originalChineseText || cue.chineseText || cue.textZh;
+    const source = { ...cue, originalChineseText:text, chineseText:text, textZh:text,
+      originalText:text, original:text, ocrSubtitleText:text, spokenAudioText:'',
+      sourceCueId: cue.sourceCueId || 'ocr_' + i };
+    const candidates = speech.filter(a => overlaps(a, cue));
+    const hits = [];
+    for (const span of candidates) {
+      const match = tokenMatch({ ...cue, chineseText:text }, span);
+      if (match) {
+        hits.push(match);
+        continue;
+      }
+      const tokens = (span.tokenTimes || []).filter(t => Array.isArray(t) &&
+        /^[\u3400-\u9fff]$/u.test(t[0]) && Number.isFinite(t[1]));
+      const inside = tokens.filter(t => t[1] >= cue.startSec && t[1] < cue.endSec);
+      const heard = tokens.length ? inside.map(t => t[0]).join('') : span.spokenChineseText;
+      if (!similarLine(text, heard)) continue;
+      const first = inside[0], last = inside.at(-1);
+      const next = last && tokens[tokens.indexOf(last) + 1];
+      const start = first && first !== tokens[0] ? first[1] : span.startSec;
+      const end = next ? Math.min(next[1], span.voicedEnds?.[last[1]] ?? last[1] + 0.45) : span.endSec;
+      if (Math.abs(start - cue.startSec) <= 0.75 && Math.abs(end - cue.endSec) <= 0.75) {
+        hits.push({ span, start, end });
+      }
+    }
+    const hit = hits.length === 1 ? hits[0] : null;
+    if (hit) {
+      const start = Math.max(hit.start, cue.mergedClipNumbers ? cue.startSec : 0);
+      const end = Math.min(hit.end, cue.mergedClipNumbers ? cue.endSec : Infinity);
+      if (end - start >= 0.1 && start < cue.endSec && end > cue.startSec) {
+        const result = timed(source, round(start), round(end), 'asr');
+        result.asrSpeakerId = hit.span.speakerId || null;
+        result.asrSpanStart = hit.span.startSec;
+        result.timingReviewReason = null;
+        return result;
+      }
+    }
+    const reason = !candidates.length ? 'no_speech' : hits.length > 1 ? 'ambiguous_speech' :
+      'text_or_timing_mismatch';
+    return { ...timed(source, cue.startSec, cue.endSec, 'ocr'), timingReviewReason:reason, reviewNeeded:true };
+  });
+  // If a boundary is ambiguous, restore the screen intervals on both sides.
+  for (let i = 1; i < segments.length; i++) {
+    if (!overlaps(segments[i-1], segments[i])) continue;
+    for (const j of [i-1,i]) {
+      const seg = segments[j], cue = subtitles[j];
+      if (seg.timingSource === 'asr') {
+        segments[j] = { ...timed(seg, cue.startSec, cue.endSec, 'ocr'),
+          timingReviewReason:'conflicting_boundary', reviewNeeded:true, asrSpeakerId:null, asrSpanStart:null };
+        if (j === i-1 && i > 1) { i -= 2; break; }
+      }
+    }
+  }
+  for (const s of segments) if (s.timingReviewReason) reasons[s.timingReviewReason] = (reasons[s.timingReviewReason] || 0) + 1;
+  const unmatchedSpeech = speech.filter(a => !subtitles.some(c => overlaps(a,c)))
+    .map(({startSec,endSec,speakerId}) => ({startSec,endSec,speakerId,reason:'speech_without_ocr'}));
+  const matched = segments.filter(s => s.timingSource === 'asr').length;
+  if (unmatchedSpeech.length) reasons.speech_without_ocr = unmatchedSpeech.length;
+  return { segments, report:{ total:segments.length, matched, reviewCount:segments.length-matched+unmatchedSpeech.length, reasons, unmatchedSpeech } };
+}
+module.exports.placeOcrSpeech = placeOcrSpeech;

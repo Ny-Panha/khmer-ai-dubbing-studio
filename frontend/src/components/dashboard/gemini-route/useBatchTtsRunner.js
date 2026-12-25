@@ -1,7 +1,10 @@
 import { fetchInteractiveApi } from '../../../services/api/client';
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
 import { checkEpisodeHasScript, hasVerifiedVoicePlacement } from '../geminiRouteHelpers';
-import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
+import {
+  sortEpisodesNumerically,
+  buildEpisodeForceRerunClearPatch,
+} from '../../../features/gemini-route/utils/batchStageSelection';
 import {
   firstTruthy,
   buildEpisodeSpeakerVoiceMap,
@@ -113,6 +116,7 @@ export function useBatchTtsRunner({
   batchFields,
   batchSetters,
   refs,
+  onPatchEpisode = null,
   refreshSeriesIfOriginActive,
 }) {
   const { activeTtsEpisodeId } = batchFields;
@@ -169,7 +173,10 @@ export function useBatchTtsRunner({
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) throw new Error(data.summaryMessage || data.error || 'Voice generation incomplete');
+      if (!res.ok || !data.success) {
+        const msg = data.summaryMessage || data.error || 'Voice generation incomplete';
+        throw new Error(msg);
+      }
       recordEpisodeTtsCompletion(ep.id, data, segs.length, emptySegsCount);
       return true;
     } catch (epErr) {
@@ -217,7 +224,7 @@ export function useBatchTtsRunner({
     };
     setTtsLiveStats((prev) => ({
       ...prev,
-      [ep.id]: { current: 0, total: totalExpectedSegs, percent: 0, isDone: false, logs: [initialLog] },
+      [ep.id]: { current: 0, total: totalExpectedSegs, percent: 0, runStartedAt: Date.now(), isDone: false, isFailed: false, logs: [initialLog] },
     }));
 
     const lastReportedRef = { current: 0 };
@@ -268,6 +275,31 @@ export function useBatchTtsRunner({
       setBatchSuccess(null);
       setBatchInfo(null);
       setTtsProgressPercent(1);
+      if (force) {
+        const rerunIds = new Set(pendingEpisodes.map((e) => e.id));
+        setCompletedTtsEpIds((prev) => {
+          const next = new Set(prev);
+          for (const id of rerunIds) next.delete(id);
+          return next;
+        });
+        setTtsLiveStats((prev) => {
+          const next = { ...prev };
+          for (const id of rerunIds) delete next[id];
+          return next;
+        });
+        if (typeof onPatchEpisode === 'function') {
+          for (const targetEp of pendingEpisodes) {
+            try {
+              onPatchEpisode(
+                targetSeriesId,
+                targetEp.id,
+                (prevEp) => buildEpisodeForceRerunClearPatch(prevEp || targetEp, 'voice'),
+                { syncWorkspace: true }
+              );
+            } catch (_) {}
+          }
+        }
+      }
       setActiveTtsEpisodeIds(new Set(pendingEpisodes.map((e) => e.id)));
       setActiveTtsEpisodeId(pendingEpisodes[0]?.id || null);
       setTtsCurrentEpTitle(`គ្រប់ភាគ (${pendingEpisodes.length} ភាគ) កំពុងដំណើរការព្រមគ្នា...`);

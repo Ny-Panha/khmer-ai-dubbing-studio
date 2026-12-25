@@ -6,10 +6,12 @@ const audioSeparationService = require("../../services/audioSeparationService");
 const {
   SELECTIVE_CLEAN_BGM_FILENAME,
   SELECTIVE_CLEAN_BGM_META_FILENAME,
+  SELECTIVE_CLEAN_BGM_VERSION,
   LEGACY_SUBTITLE_HYBRID_STEM_WARNING,
   normalizeCleanBgmMode,
   normalizeProtectedIntervals,
   readSelectiveMeta,
+  readSelectiveSfxPreserveIntervals,
   isSelectiveCacheUpToDate,
   inspectCachedFullStem,
   synthesizeSelectiveCleanBgm,
@@ -24,6 +26,7 @@ const {
   searchSeriesVideoFallback,
   readProvenanceJobId,
   persistCleanBgmMetadata,
+  clearCleanBgmMetadata,
 } = require("./audioSeparationHelpers");
 
 function extractVideoPathScope(rawVideoRef, seriesId = null, episodeId = null) {
@@ -101,8 +104,8 @@ async function handleSeparationStatus(req, res) {
       : normalizeCleanBgmMode(cleanBgmMode || persistedMode || "smart", "smart");
     const selectivePath = path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_FILENAME);
     const stemInfo = inspectCachedFullStem(found.cacheDir, baseNoVocalsPath);
-    const hasSelectiveArtifact = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
-    const selectiveMeta = hasSelectiveArtifact
+    let hasSelectiveArtifact = fs.existsSync(selectivePath) && fs.statSync(selectivePath).size > 44;
+    let selectiveMeta = hasSelectiveArtifact
       ? readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME))
       : null;
     let intervalBundle = {
@@ -126,7 +129,7 @@ async function handleSeparationStatus(req, res) {
     const speechIntervals = intervalBundle.speechIntervals || [];
     const protectedIntervals = intervalBundle.protectedIntervals || [];
     const selectiveStemPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
-    const hasSelectiveBgm = hasSelectiveArtifact && stemInfo.hasPureFullStem && isSelectiveCacheUpToDate(
+    let hasSelectiveBgm = hasSelectiveArtifact && stemInfo.hasPureFullStem && isSelectiveCacheUpToDate(
       found.cacheDir,
       inputVideoPath,
       selectiveStemPath,
@@ -136,6 +139,34 @@ async function handleSeparationStatus(req, res) {
         mixedCueCount: intervalBundle.mixedCueCount || 0,
       }
     );
+    let sfxRefreshed = false;
+    if (
+      desiredMode === "smart" &&
+      stemInfo.hasPureFullStem &&
+      !hasSelectiveBgm &&
+      (speechIntervals.length > 0 || protectedIntervals.length > 0)
+    ) {
+      try {
+        const autoSynth = await synthesizeSelectiveCleanBgm({
+          originalAudioPath: inputVideoPath,
+          noVocalsPath: stemInfo.pureFullStemPath,
+          outputPath: selectivePath,
+          speechIntervals,
+          protectedIntervals,
+          mixedCueCount: intervalBundle.mixedCueCount || 0,
+          mixedSplitCount: intervalBundle.mixedSplitCount || 0,
+          mixedUnSplitCount: intervalBundle.mixedUnSplitCount || 0,
+        });
+        if (autoSynth?.selectiveApplied && fs.existsSync(selectivePath)) {
+          hasSelectiveArtifact = true;
+          hasSelectiveBgm = true;
+          sfxRefreshed = !autoSynth.isCached;
+          selectiveMeta = readSelectiveMeta(path.join(found.cacheDir, SELECTIVE_CLEAN_BGM_META_FILENAME));
+        }
+      } catch (_autoSynthErr) {
+        // Keep smartNeedsSynthesis flag accurate if automatic refresh fails
+      }
+    }
     const smartNeedsSynthesis = Boolean(desiredMode === "smart" && stemInfo.hasPureFullStem && !hasSelectiveBgm);
 
     let activeBgmPath = stemInfo.hasPureFullStem ? stemInfo.pureFullStemPath : baseNoVocalsPath;
@@ -172,6 +203,16 @@ async function handleSeparationStatus(req, res) {
       : { gain: 1, boostDb: 0, meanDb: null, maxDb: null };
     const relPath = path.relative(getUploadsDir(), activeBgmPath).replace(/\\/g, "/");
 
+    const sfxPreserveIntervals = hasSelectiveBgm
+      ? readSelectiveSfxPreserveIntervals(selectivePath)
+      : [];
+    const selectiveVersion = hasSelectiveBgm
+      ? (selectiveMeta?.version || SELECTIVE_CLEAN_BGM_VERSION)
+      : null;
+    const selectiveUpdatedAt = hasSelectiveBgm
+      ? (Number(selectiveMeta?.updatedAt) || (fs.existsSync(selectivePath) ? Math.floor(fs.statSync(selectivePath).mtimeMs) : null))
+      : null;
+
     return res.json({
       success: true,
       available: true,
@@ -184,6 +225,15 @@ async function handleSeparationStatus(req, res) {
       selectiveApplied,
       hasSelectiveBgm,
       smartNeedsSynthesis,
+      sfxRefreshed,
+      selectiveVersion,
+      selectiveUpdatedAt,
+      sfxPreserveIntervals,
+      unspokenSfxCount: Number(hasSelectiveBgm ? (selectiveMeta?.unspokenSfxCount ?? 0) : 0),
+      fightSfxCount: Number(hasSelectiveBgm ? (selectiveMeta?.fightSfxCount ?? 0) : 0),
+      sfxPreserveDurationSec: Number(hasSelectiveBgm ? (selectiveMeta?.sfxPreserveDurationSec ?? 0) : 0),
+      maxSfxCompGainDb: Number(hasSelectiveBgm ? (selectiveMeta?.maxSfxCompGainDb ?? 0) : 0),
+      avgSfxCompGainDb: Number(hasSelectiveBgm ? (selectiveMeta?.avgSfxCompGainDb ?? 0) : 0),
       protectedIntervalCount: Number(hasSelectiveBgm ? (selectiveMeta?.protectedIntervalCount ?? protectedIntervals.length) : protectedIntervals.length),
       mixedCueCount: Number(hasSelectiveBgm ? (selectiveMeta?.mixedCueCount ?? intervalBundle.mixedCueCount) : intervalBundle.mixedCueCount),
       mixedSplitCount: Number(hasSelectiveBgm ? (selectiveMeta?.mixedSplitCount ?? intervalBundle.mixedSplitCount) : intervalBundle.mixedSplitCount),
@@ -406,6 +456,10 @@ async function applyCleanBgmModePostProcess({
     spokenSeconds: selectiveRes.spokenSeconds || 0,
     protectedIntervalCount: selectiveRes.protectedIntervalCount || 0,
     protectedDurationSec: selectiveRes.protectedDurationSec || 0,
+    sfxPreserveIntervals: Array.isArray(selectiveRes.sfxPreserveIntervals) ? selectiveRes.sfxPreserveIntervals : [],
+    unspokenSfxCount: selectiveRes.unspokenSfxCount || 0,
+    fightSfxCount: selectiveRes.fightSfxCount || 0,
+    sfxPreserveDurationSec: selectiveRes.sfxPreserveDurationSec || 0,
     mixedCueCount: selectiveRes.mixedCueCount || 0,
     mixedSplitCount: selectiveRes.mixedSplitCount || 0,
     mixedUnSplitCount: selectiveRes.mixedUnSplitCount || 0,
@@ -439,6 +493,10 @@ function resolveSeparationSuccessPayload(sepRes, resolvedPreset, noVocalsUrl, fa
     spokenSeconds: extra.spokenSeconds || 0,
     protectedIntervalCount: extra.protectedIntervalCount || 0,
     protectedDurationSec: extra.protectedDurationSec || 0,
+    sfxPreserveIntervals: Array.isArray(extra.sfxPreserveIntervals) ? extra.sfxPreserveIntervals : [],
+    unspokenSfxCount: extra.unspokenSfxCount || 0,
+    fightSfxCount: extra.fightSfxCount || 0,
+    sfxPreserveDurationSec: extra.sfxPreserveDurationSec || 0,
     mixedCueCount: extra.mixedCueCount || 0,
     mixedSplitCount: extra.mixedSplitCount || 0,
     mixedUnSplitCount: extra.mixedUnSplitCount || 0,
@@ -496,13 +554,16 @@ async function handleSeparateAudio(req, res) {
       mixedUnSplitCount,
     } = intervalBundle;
 
+    // Explicit force rerun ("Again / ធ្វើឡើងវិញ") must bypass fast-remix cache reuse unless remixOnly=true.
+    const forceFullRerun = Boolean(forceDemucs || (force && !remixOnly));
+
     // Fast 1-2s selective/full remix path when Demucs stems are already cached on disk.
     // STRICT GUARD: When Smart mode is requested and only legacy `no_vocals.wav` exists (no `no_vocals_full.wav`),
     // log a clear warning and force ONE Demucs re-run to build a pure `no_vocals_full.wav` stem instead of
     // silently treating legacy subtitle-hybrid `no_vocals.wav` as a pure full stem.
     let legacyStemRerunTriggered = false;
     let legacyStemWarningForResponse = null;
-    if (!forceDemucs && separationPreset !== "fight_sfx") {
+    if (!forceFullRerun && separationPreset !== "fight_sfx") {
       const cachedCandidate = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
       const cachedValid = cachedCandidate?.cacheDir && (
         typeof audioSeparationService.validateDemucsStems === "function"
@@ -599,11 +660,39 @@ async function handleSeparateAudio(req, res) {
       return res.status(409).json(buildBusySeparationResponse());
     }
 
+    if (forceFullRerun) {
+      try {
+        const staleCandidate = findCachedSeparationCandidate(inputVideoPath, separationPreset, videoScope);
+        if (staleCandidate?.cacheDir && fs.existsSync(staleCandidate.cacheDir)) {
+          for (const staleName of [
+            "vocals.wav",
+            "no_vocals.wav",
+            "no_vocals_full.wav",
+            SELECTIVE_CLEAN_BGM_FILENAME,
+            SELECTIVE_CLEAN_BGM_META_FILENAME,
+            "provenance.json",
+            ".sfx_rescued_v1",
+            ".sfx_rescued_v2",
+            ".sfx_rescued_v3",
+            ".sfx_rescued_v4",
+          ]) {
+            const p = path.join(staleCandidate.cacheDir, staleName);
+            if (fs.existsSync(p)) {
+              try { fs.unlinkSync(p); } catch (_unlinkErr) {}
+            }
+          }
+        }
+      } catch (_clearCacheErr) {}
+      try {
+        await clearCleanBgmMetadata(pSeriesId, pEpisodeId, separationPreset);
+      } catch (_clearMetaErr) {}
+    }
+
     stopHeartbeat = startKeepAliveStream(res);
     streamStarted = true;
 
     const sepOptions = buildSeparationOptions(inputVideoPath, req.body, speechIntervals);
-    if (legacyStemRerunTriggered || forceDemucs) {
+    if (legacyStemRerunTriggered || forceFullRerun) {
       sepOptions.force = true;
     }
     const sepRes = await audioSeparationService.separateAudio(sepOptions);

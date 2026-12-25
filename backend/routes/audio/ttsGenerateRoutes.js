@@ -78,6 +78,7 @@ function buildActiveTtsProgressPayload(cleanSeries, cleanEpisode, total, activeJ
     percent,
     lastFile: job.lastFile || null,
     stage: firstTruthy(stageObj.stage, job.stage, "synthesizing"),
+    provider: stageObj.provider || "local",
     ...(rateLimited ? {
       rateLimited: true,
       rateLimitStatus: job.rateLimitStatus || 429,
@@ -124,8 +125,22 @@ async function handleTtsProgress(req, res) {
     if (stored?.scriptData?.autoFitVersion === "decoded_slots_v1") {
       isDone = Boolean(stored.fullAudioUrl && stored.scriptData.autoFitted && !stored.audioOutdated);
       if (!isDone && stored.autoFitRuntime?.reviewNeeded) {
-        return res.json({ success: true, isRunning: false, isDone: false, isFailed: true, stage: "review",
-          status: "error", message: "Voice placement requires review", current, total, reviewCues: stored.autoFitRuntime.reviewCues });
+        const reviewCues = Array.isArray(stored.autoFitRuntime.reviewCues) ? stored.autoFitRuntime.reviewCues : [];
+        const cueSummary = reviewCues.slice(0, 6).map((c) => `#${c.id} ${(c.reasons || []).join("+")}`).join(", ");
+        return res.json({
+          success: true,
+          isRunning: false,
+          isDone: false,
+          isFailed: true,
+          reviewNeeded: true,
+          stage: "review",
+          status: "error",
+          message: cueSummary ? `Voice needs review: ${cueSummary}` : "Voice placement requires review",
+          current,
+          total,
+          tooLongCount: Number(stored.autoFitRuntime.tooLongCount || 0),
+          reviewCues,
+        });
       }
     }
     const percent = total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0;
@@ -241,6 +256,13 @@ function handleTtsRouteError(err, req, res) {
   const knownCodes = ["TTS_RATE_LIMIT", "TTS_BUSY", "TTS_TIMEOUT", "TTS_EMPTY_STREAM"];
   const upstream = knownCodes.includes(err?.code) ? err : normalizeEdgeError(err);
 
+  if (err?.status === 409 || err?.statusCode === 409) {
+    return res.status(409).json({
+      success: false,
+      code: err.code || "EPISODE_CHANGED_DURING_VOICE",
+      error: errMsg,
+    });
+  }
   const handled = sendNormalizedUpstreamTtsError(res, upstream);
   if (handled) return handled;
   if (errMsg.includes("Empty text") || errMsg.includes("ទទេ")) {

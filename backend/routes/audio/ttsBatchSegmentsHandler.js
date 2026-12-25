@@ -17,6 +17,7 @@ const {
   withSeriesMetadataLock,
   updateEpisodeMetadataAsync,
 } = require("../../services/episodeService");
+const { acquireEpisodeVoiceLock } = require("../../services/episode/episodeLocking");
 const { getGeminiClient } = require("../../services/geminiService");
 const { getConfiguredTtsConcurrency } = require("../../services/ttsQueue");
 const {
@@ -273,28 +274,28 @@ function buildBatchSummaryPayload(updatedSegments, failedSegments) {
 async function executeBatchSynthesisPipeline(params) {
   const { reqBody, segments, seriesMeta, seriesSpeakerMap, dirCtx, fullAudioPath, batchKey, batchExplicitCustom, ctx } = params;
   const { audioDir, cleanSeries, cleanEpisode, isEpisode } = dirCtx;
-  activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length });
+  activeBatchStages.set(batchKey, { stage: "synthesizing", total: segments.length, provider: "local" });
 
   const ttsBatchStart = Date.now();
   const batchTiming = { trimMs: 0, autoStretchMs: 0, sharedCacheHits: 0 };
   let updatedSegments = await generateBatchSegmentsAudio(segments, audioDir, {
-    concurrency: reqBody.concurrency ?? getConfiguredTtsConcurrency(),
-    episodeConcurrency: reqBody.episodeConcurrency,
-    autoStretch: ctx.autoStretch,
-    maxSpeed: ctx.maxSpeed,
-    speed: ctx.hasBodySpeed ? ctx.rawBodySpeed : undefined,
-    rate: ctx.hasBodyRate ? ctx.rawBodyRate : undefined,
-    userCustomSpeed: ctx.rawBodyUserCustomSpeed !== undefined ? Boolean(ctx.rawBodyUserCustomSpeed) : undefined,
-    speakerMap: ctx.speakerMap,
-    seriesSpeakerMap,
-    seriesId: cleanSeries,
-    episodeId: cleanEpisode,
-    deferProgressCompletion: true,
-    forceRegen: Boolean(ctx.forceRegen),
-    bypassPhraseCache: reqBody.bypassPhraseCache === true,
-    forceVoice: reqBody.forceVoice === true,
-    _batchTiming: batchTiming,
-  });
+        concurrency: reqBody.concurrency ?? getConfiguredTtsConcurrency(),
+        episodeConcurrency: reqBody.episodeConcurrency,
+        autoStretch: ctx.autoStretch,
+        maxSpeed: ctx.maxSpeed,
+        speed: ctx.hasBodySpeed ? ctx.rawBodySpeed : undefined,
+        rate: ctx.hasBodyRate ? ctx.rawBodyRate : undefined,
+        userCustomSpeed: ctx.rawBodyUserCustomSpeed !== undefined ? Boolean(ctx.rawBodyUserCustomSpeed) : undefined,
+        speakerMap: ctx.speakerMap,
+        seriesSpeakerMap,
+        seriesId: cleanSeries,
+        episodeId: cleanEpisode,
+        deferProgressCompletion: true,
+        forceRegen: Boolean(ctx.forceRegen),
+        bypassPhraseCache: reqBody.bypassPhraseCache === true,
+        forceVoice: reqBody.forceVoice === true,
+        _batchTiming: batchTiming,
+      });
   const ttsBatchMs = Date.now() - ttsBatchStart;
 
   const autoShortenStart = Date.now();
@@ -466,11 +467,13 @@ async function handleBatchSegmentsTts(req, res, ctx) {
   console.log(`[TTS] Batch generating audio for ${segments.length} segments in ${cleanSeries}${epLabel} (forceRegen=${Boolean(forceRegen)}, batchSpeed=${batchRequestedSpeed ?? "default"}, batchRate=${rateLabel})...`);
 
   let result;
+  const releaseVoiceLock = isEpisode ? acquireEpisodeVoiceLock(cleanSeries, cleanEpisode) : () => {};
   try {
     result = await executeBatchSynthesisPipeline({
       reqBody: req.body, segments, seriesMeta, seriesSpeakerMap, dirCtx, fullAudioPath, relAudioUrl, batchKey, batchExplicitCustom, ctx,
     });
   } finally {
+    releaseVoiceLock();
     activeBatchStages.delete(batchKey);
   }
 

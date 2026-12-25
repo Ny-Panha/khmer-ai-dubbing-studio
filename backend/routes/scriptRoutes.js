@@ -13,10 +13,17 @@ const {
 } = require("../services/geminiKeyManager");
 const {
   extractAllOpenAIKeys,
-  resolveTranslationProvider,
   createSmartOpenAIClient,
   resolveOpenAIPrimaryModel,
 } = require("../services/openaiClientService");
+const {
+  isMuse4AIConfigured,
+  createSmartMuse4AIClient,
+} = require("../services/muse4aiClientService");
+const {
+  resolveJobTranslationProvider,
+  translationConfigError,
+} = require("../services/pipeline/jobWorker");
 const { generateModeSpecificScript } = require("../services/pipeline/stages/stage6_generateModeSpecificScript");
 const { translateAndValidateKhmer } = require("../services/pipeline/stages/stage7_translateAndValidateKhmer");
 const { syncSegmentsWithSpeakerRegistry, isNonRecurringSpeakerRole } = require("../models/speakerRegistry");
@@ -79,6 +86,7 @@ router.post("/generate-script", async (req, res) => {
       genre = "auto",
       inputText = "",
       modelName,
+      translationProvider = "auto",
       apiKey,
       requestId,
       projectId,
@@ -93,12 +101,19 @@ router.post("/generate-script", async (req, res) => {
       force = false,
       forceRegen = false,
       confirmed = false,
+      overwriteEditedClips,
       fillMissing = false,
       autoDeduplicate,
     } = req.body;
 
-    const isForce = Boolean(force === true || force === 'true' || forceRegen === true || forceRegen === 'true' || confirmed === true || confirmed === 'true');
+    const isConfirmed = Boolean(confirmed === true || confirmed === 'true');
+    const isForce = Boolean(force === true || force === 'true' || forceRegen === true || forceRegen === 'true' || isConfirmed);
     const isFillMissing = Boolean(fillMissing === true || fillMissing === 'true');
+    const allowOverwriteEditedClips = !isFillMissing && isForce && (
+      overwriteEditedClips !== undefined
+        ? (overwriteEditedClips === true || overwriteEditedClips === 'true')
+        : true
+    );
     const isAutoDeduplicate = autoDeduplicate !== undefined
       ? Boolean(autoDeduplicate === true || autoDeduplicate === 'true')
       : isFillMissing;
@@ -116,18 +131,24 @@ router.post("/generate-script", async (req, res) => {
       ? GENERATION_MODES.MODE_A_DIALOGUE
       : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode);
 
+    const seriesMetaForProvider = seriesId ? getSeriesMetadata(seriesId, { forceDisk: true }) : null;
+    const resolvedProvider = resolveJobTranslationProvider(translationProvider, seriesMetaForProvider?.translationProvider);
     const availableKeys = extractAllGeminiKeys(apiKey);
-    if (!isOcrOnly && availableKeys.length === 0) {
-      return res.status(400).json({ success: false, error: "Gemini API Key មិនទាន់បានកំណត់ទេ (Gemini API key is required)" });
+    const providerConfigError = !isOcrOnly && translationConfigError(resolvedProvider, availableKeys);
+    if (providerConfigError) {
+      return res.status(400).json({ success: false, error: providerConfigError });
     }
-    const keyToUse = availableKeys.join(',');
+    const keyToUse = availableKeys.length > 0 ? availableKeys.join(',') : null;
 
     const rawVideoRef = videoPath || (videoFileName ? (path.isAbsolute(videoFileName) ? videoFileName : path.join(uploadsDir, videoFileName)) : null) || videoId;
     const resolvedVideoPath = rawVideoRef ? resolveMediaFile(rawVideoRef) : null;
     let promptText = customPrompt || inputText || "";
 
-    // Preserve useful context (character names, terminology, series glossary) between episodes
-    if (seriesGlossary && typeof seriesGlossary === "object") {
+    // Muse4AI dialogue already receives the structured glossary in Stage 6.
+    // Duplicating it in userDirection would make it impossible to filter per batch.
+    const usesMuseGlossary = resolvedVideoPath && mode !== GENERATION_MODES.MODE_B_RECAP &&
+      resolvedProvider === "muse4ai";
+    if (!usesMuseGlossary && seriesGlossary && typeof seriesGlossary === "object") {
       const glossaryParts = [];
       if (Array.isArray(seriesGlossary.characters) && seriesGlossary.characters.length > 0) {
         const charNames = seriesGlossary.characters
@@ -250,6 +271,7 @@ router.post("/generate-script", async (req, res) => {
           episodeId: cleanTargetEpisode,
           apiKey: keyToUse,
           modelName: modelName || process.env.GEMINI_MODEL,
+          translationProvider: resolvedProvider,
           customPrompt: promptText,
           narratorGender,
           seriesGlossary: {
@@ -264,6 +286,8 @@ router.post("/generate-script", async (req, res) => {
           signal: directController.signal,
           force: isForce,
           forceRegen: isForce,
+          confirmed: isConfirmed || isForce,
+          overwriteEditedClips: allowOverwriteEditedClips,
           fillMissing: isFillMissing,
           autoDeduplicate: isAutoDeduplicate,
         });
@@ -322,9 +346,23 @@ router.post("/generate-script", async (req, res) => {
 
 function formatRetranslateRouteError(err) {
   const rawMsg = String(err?.message || err || "Failed to retranslate dialogue")
-    .replace(/key=[a-zA-Z0-9_-]+/gi, "key=[REDACTED]");
+    .replace(/key=[a-zA-Z0-9_-]+/gi, "key=[REDACTED]")
+    .replace(/msk_[A-Za-z0-9_-]+/g, "msk_[REDACTED]");
   const lowerMsg = rawMsg.toLowerCase();
   const status = err?.status || err?.statusCode;
+
+  if (err?.isMuse4AIError || String(err?.code || "").startsWith("MUSE4AI_")) {
+    const museStatus = Number(status) || (
+      err?.code === "MUSE4AI_MISSING_KEY" || err?.code === "MUSE4AI_PROMPT_TOO_LARGE"
+        ? 400
+        : (err?.code === "MUSE4AI_TIMEOUT" ? 504 : (err?.code === "MUSE4AI_UNAVAILABLE" ? 503 : 502))
+    );
+    return {
+      statusCode: museStatus,
+      code: err?.code || "MUSE4AI_ERROR",
+      error: rawMsg,
+    };
+  }
 
   if (lowerMsg.includes("មិនរកឃើញ gemini_api_key")) {
     return {
@@ -404,7 +442,7 @@ function formatRetranslateRouteError(err) {
 }
 
 /**
- * AI In-App Re-Translation Endpoints (Classical Cinema Quality)
+ * AI In-App Re-Translation Endpoints (Classical Cinema Quality — Original Gemini Path)
  */
 router.post("/dubbing/retranslate-segment", async (req, res) => {
   try {
@@ -414,6 +452,7 @@ router.post("/dubbing/retranslate-segment", async (req, res) => {
     }
     const mergedContext = {
       ...context,
+      translationProvider: "gemini",
       ...(req.body?.durationSec !== undefined && context.durationSec === undefined
         ? { durationSec: req.body.durationSec }
         : {}),
@@ -476,14 +515,26 @@ router.post("/dubbing/retranslate-all", async (req, res) => {
       return res.status(400).json({ success: false, error: "Segments array is required" });
     }
     const pronounCtx = buildPronounTranslationContext(seriesMeta, targetEp, options);
+    const requestedProvider = req.body?.translationProvider || options?.translationProvider || "auto";
+    const resolvedProvider = resolveJobTranslationProvider(requestedProvider, seriesMeta?.translationProvider);
+    const resolvedGenre = (options.genre && options.genre !== "auto")
+      ? options.genre
+      : (targetEp?.scriptData?.detectedGenre || targetEp?.scriptData?.genre || seriesMeta?.genre || "auto");
     const targetOptions = {
       style: options.style || "compact",
       ...options,
+      genre: resolvedGenre,
+      translationProvider: resolvedProvider,
+      seriesTranslationProvider: seriesMeta?.translationProvider,
       seriesGlossary: pronounCtx.seriesGlossary,
       relationships: pronounCtx.relationships,
       ...(pronounCtx.castRegistry ? { castRegistry: pronounCtx.castRegistry } : {}),
     };
-    const updated = await retranslateBatchDialogues(segments, req.body?.apiKey, targetOptions);
+    const updated = await retranslateBatchDialogues(
+      segments,
+      resolvedProvider === "gemini" ? req.body?.apiKey : null,
+      targetOptions
+    );
 
     // Validate 1:1 cue count, identifiers, timestamps, and order before persistence
     if (!Array.isArray(updated) || updated.length !== segments.length) {
@@ -942,20 +993,26 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
 
     const availableKeys = extractAllGeminiKeys(apiKey);
     const keyToUse = availableKeys.length > 0 ? availableKeys.join(',') : undefined;
-    const resolvedImportProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
-    const hasOpenAIForImport = resolvedImportProvider === 'openai' && extractAllOpenAIKeys().length > 0;
+    const resolvedImportProvider = resolveJobTranslationProvider(translationProvider, seriesMeta?.translationProvider);
+    const importProviderConfigError = translationConfigError(resolvedImportProvider, availableKeys);
     let geminiCallsCount = 0;
 
-    if (shouldTranslate && (keyToUse || hasOpenAIForImport)) {
+    if (shouldTranslate && !importProviderConfigError) {
       try {
         const importPronounCtx = buildPronounTranslationContext(seriesMeta, targetEp);
-        const translatedList = await retranslateBatchDialogues(dedupedCues, keyToUse, {
-          narratorGender: defaultGender,
-          translationProvider,
-          seriesGlossary: importPronounCtx.seriesGlossary,
-          relationships: importPronounCtx.relationships,
-          ...(importPronounCtx.castRegistry ? { castRegistry: importPronounCtx.castRegistry } : {}),
-        });
+        const translatedList = await retranslateBatchDialogues(
+          dedupedCues,
+          resolvedImportProvider === 'gemini' ? keyToUse : null,
+          {
+            narratorGender: defaultGender,
+            translationProvider: resolvedImportProvider,
+            seriesTranslationProvider: seriesMeta?.translationProvider,
+            genre: targetEp?.scriptData?.detectedGenre || targetEp?.scriptData?.genre || seriesMeta?.genre || 'auto',
+            seriesGlossary: importPronounCtx.seriesGlossary,
+            relationships: importPronounCtx.relationships,
+            ...(importPronounCtx.castRegistry ? { castRegistry: importPronounCtx.castRegistry } : {}),
+          }
+        );
         finalizedSegments = translatedList.map((seg) => {
           const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || '').trim();
           return kmText
@@ -972,7 +1029,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
               }
             : seg;
         });
-        geminiCallsCount = hasOpenAIForImport ? 0 : 1;
+        geminiCallsCount = resolvedImportProvider === 'gemini' ? 1 : 0;
       } catch (transErr) {
         console.warn(`[SubtitleImport] Batch translation warning: ${transErr.message}. Keeping raw segments.`);
         if (Array.isArray(transErr?.partialSegments) && transErr.partialSegments.length === dedupedCues.length) {
@@ -995,8 +1052,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
         }
         importWarnings.push(`AI translation warning: ${transErr.message}`);
       }
-    } else if (shouldTranslate && !keyToUse && !hasOpenAIForImport) {
-      importWarnings.push("មិនមាន Gemini ឬ OpenAI API Key — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។");
+    } else if (shouldTranslate && importProviderConfigError) {
+      importWarnings.push(`${importProviderConfigError} — បាន Import អត្ថបទដើមដោយមិនទាន់បកប្រែ។`);
     } else if (isKhmerDirect) {
       finalizedSegments = dedupedCues.map((seg) => {
         const kmText = String(seg.khmerTranslatedText || seg.khmerText || seg.khmer || seg.originalChineseText || seg.chineseText || seg.text || '').trim();
@@ -1017,7 +1074,7 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
     let singleEpCsvCues = null;
     if (parsedGenderCsv && seriesMeta?.episodes?.length) {
       const sortedAll = [...seriesMeta.episodes].sort(
-        (a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0)
+        (a, b) => (Number(a.episodeNumber) || 0) - (Number(a.episodeNumber) || 0)
       );
       const allRanges = await buildEpisodeRangesForSeries(sortedAll, seriesId);
       const epRange = allRanges.filter((r) => String(r.episodeId) === String(episodeId));
@@ -1187,6 +1244,8 @@ router.post("/dubbing/import-subtitles", async (req, res) => {
       persisted,
       updatedAt,
       lastImportAt: updatedAt,
+      mergedCount: parseResult.mergedCount || 0,
+      mergedClips: parseResult.mergedClips || [],
       validationErrors: importWarnings,
       warnings: importWarnings,
     });
@@ -1217,6 +1276,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       defaultGender = "male",
       importMode = "auto",
       subtitleLanguage = "auto",
+      translationProvider = "auto",
       genderCsvContent = null,
     } = req.body || {};
 
@@ -1247,6 +1307,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       });
     }
 
+    const resolvedSplitProvider = resolveJobTranslationProvider(translationProvider, seriesMeta?.translationProvider);
     const sortedAll = [...seriesMeta.episodes].sort(
       (a, b) => (Number(a.episodeNumber) || 0) - (Number(b.episodeNumber) || 0)
     );
@@ -1295,6 +1356,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
     const sliceByEpId = new Map();
     const unmatchedByEpId = new Map();
     const totalGenderTagSummary = { totalTagged: 0, femaleCount: 0, maleCount: 0, mixedCount: 0 };
+    const mergedByEpisode = [];
     for (const slice of splitResult.slices) {
       if (!slice.srtContent || slice.cueCount === 0) {
         unmatchedByEpId.set(String(slice.episodeId), {
@@ -1325,6 +1387,9 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
         totalGenderTagSummary.maleCount += parsedSlice.genderTagSummary.maleCount || 0;
         totalGenderTagSummary.mixedCount += parsedSlice.genderTagSummary.mixedCount || 0;
       }
+      if (parsedSlice.mergedCount) mergedByEpisode.push({
+        episodeId: slice.episodeId, mergedCount: parsedSlice.mergedCount, mergedClips: parsedSlice.mergedClips,
+      });
       const deduped = deduplicateFastOcrCues(parsedSlice.segments, defaultGender);
       const finalSegments = isKhmerDirect
         ? deduped.map((seg) => {
@@ -1420,6 +1485,7 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
             source: isKhmerDirect ? "imported_khmer_subtitles" : "imported_subtitles",
             subtitleLanguage: isKhmerDirect ? "khmer" : "chinese",
             importMode: effectiveSliceImportMode,
+            translationProvider: resolvedSplitProvider,
             segments: nextSegments,
             hasScript: true,
             totalSegments: nextSegments.length,
@@ -1512,10 +1578,13 @@ router.post("/dubbing/import-full-srt-split", async (req, res) => {
       keepOriginalAutoMarkedCount: totalKeepOriginalAutoMarkedCount,
       mixedCueCount: totalMixedCueCount,
       isKhmerDirect,
+      translationProvider: resolvedSplitProvider,
       genderTagSummary: totalGenderTagSummary,
       results,
       updatedAt,
       lastImportAt: updatedAt,
+      mergedCount: mergedByEpisode.reduce((total, row) => total + row.mergedCount, 0),
+      mergedByEpisode,
       warnings: splitResult.warnings || [],
     });
   } catch (err) {
@@ -1837,7 +1906,9 @@ router.post("/dubbing/import-gender-csv", async (req, res) => {
     return res.json({
       success: true,
       message: msg,
-      totalCsvRows: parsedCsv.cues.length,
+      mergedCount: parsedCsv.mergedCount,
+      mergedClips: parsedCsv.mergedClips,
+      totalCsvRows: parsedCsv.cues.length + parsedCsv.mergedCount,
       totalEpisodes: effectiveTargetEpisodes.length,
       updatedCount,
       matchedEpisodesCount: updatedCount,
@@ -2417,7 +2488,7 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
       return res.status(400).json({ success: false, error: "ភាគនេះមិនទាន់មានឃ្លា Subtitle ចិនសម្រាប់បកប្រែទេ" });
     }
 
-    const providerUsed = resolveTranslationProvider({ requestedProvider: translationProvider });
+    const providerUsed = resolveJobTranslationProvider(translationProvider, seriesMeta?.translationProvider);
     let aiClient = null;
     let resolvedModel = modelName;
 
@@ -2431,12 +2502,21 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
       }
       aiClient = createSmartOpenAIClient();
       resolvedModel = resolveOpenAIPrimaryModel(modelName);
+    } else if (providerUsed === "muse4ai") {
+      if (!isMuse4AIConfigured()) {
+        return res.status(400).json({
+          success: false,
+          error: "MUSE4AI_API_KEY មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (Muse-only mode: Gemini disabled)",
+        });
+      }
+      aiClient = createSmartMuse4AIClient({ employee: "translator", disableGeminiFallback: true });
+      resolvedModel = `muse4ai:@${aiClient.employee}`;
     } else {
       const geminiKeys = extractAllGeminiKeys(apiKey);
       if (geminiKeys.length === 0) {
         return res.status(400).json({
           success: false,
-          error: "មិនទាន់មាន OpenAI ឬ Gemini API Key សម្រាប់បកប្រែទេ",
+          error: "Gemini API Key មិនទាន់បានកំណត់ទេ",
         });
       }
       aiClient = createSmartGenAIClient(geminiKeys.join(","));
@@ -2504,7 +2584,10 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
       return seg;
     });
     const updatedAt = Date.now();
-    const translationSource = providerUsed === "openai" ? "openai_gpt" : "gemini_stage6";
+    const effectiveProviderUsed = scriptResult.providerUsed || providerUsed;
+    const translationSource = effectiveProviderUsed === "openai"
+      ? "openai_gpt"
+      : (effectiveProviderUsed === "muse4ai" || effectiveProviderUsed === "muse4ai+gemini_fallback" ? "muse4ai" : "gemini_stage6");
 
     await withSeriesMetadataLock(seriesId, () =>
       updateSeriesMetadata(seriesId, (freshSeries) => {
@@ -2547,13 +2630,17 @@ router.post("/scripts/translate-ocr-episode", async (req, res) => {
 
     return res.json({
       success: true,
-      providerUsed,
+      providerUsed: effectiveProviderUsed,
+      requestedProvider: providerUsed,
+      fallbackUsed: Boolean(scriptResult.fallbackUsed),
+      fallbackReasons: scriptResult.fallbackReasons || [],
+      museStats: scriptResult.museStats || null,
       modelUsed: scriptResult.modelUsed || resolvedModel,
       translatedCount,
       totalSegments: finalSegments.length,
       segments: finalSegments,
       audioOutdated: true,
-      message: `បកប្រែស្វ័យប្រវត្តិ (${providerUsed === "openai" ? `OpenAI ${scriptResult.modelUsed || resolvedModel}` : "Gemini"}) ជោគជ័យ ${translatedCount}/${finalSegments.length} ឃ្លា!`,
+      message: `បកប្រែស្វ័យប្រវត្តិ (${effectiveProviderUsed === "openai" ? `OpenAI ${scriptResult.modelUsed || resolvedModel}` : (effectiveProviderUsed.startsWith("muse4ai") ? `Muse4AI @translator${scriptResult.fallbackUsed ? " → Gemini Fallback" : ""}` : "Gemini")}) ជោគជ័យ ${translatedCount}/${finalSegments.length} ឃ្លា!`,
     });
   } catch (err) {
     console.error("[API] /api/scripts/translate-ocr-episode error:", err);

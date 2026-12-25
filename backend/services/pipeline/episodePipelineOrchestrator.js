@@ -2,7 +2,8 @@ const { ingestEpisode } = require('./stages/stage1_ingestEpisode');
 const { analyzeSourceMedia } = require('./stages/stage2_analyzeSourceMedia');
 const { extractChineseSubtitles } = require('./stages/stage3_extractChineseSubtitles');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
-const { reconcileTimelineEvidence } = require('./stages/stage5_reconcileTimelineEvidence');
+const { placeOcrSpeech } = require('./subtitleSpeechTiming');
+const { mergeSubtitleRuns } = require('../../utils/subtitleRuns');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
 const { validateSubtitleTiming } = require('./stages/stage8_validateSubtitleTiming');
@@ -154,15 +155,14 @@ async function runEpisodePipeline({
   });
 
   // =========================================================================
-  // STAGE 3 & STAGE 4 (PARALLEL): Extract Subtitles (OCR) + Analyze Audio (ASR)
+  // STAGE 3 then STAGE 4: OCR before ASR
   // =========================================================================
   checkAbortSignal(signal, 'stage3_and_stage4_extraction');
-  notifyProgress(3, 'stage3_and_stage4', 25, 'កំពុងស្កេនអក្សរចិនលើអេក្រង់ (OCR) និងវិភាគសំឡេងសន្ទនា (ASR) ទន្ទឹមគ្នា...');
-
-  const [ocrResult, asrResult] = await Promise.all([
-    extractChineseSubtitles({
+  notifyProgress(3, 'stage3_extractChineseSubtitles', 25, '1 OCR subtitle');
+  const ocrResult = await extractChineseSubtitles({
       videoPath: ingestCtx.videoPath,
       durationSec,
+      signal,
       aiClient,
       modelName: effectiveModelName,
       baseStepSec: 0.75,
@@ -171,15 +171,19 @@ async function runEpisodePipeline({
       episodeId: safeEpisodeId,
       videoWidth: mediaAnalysis?.width || null,
       videoHeight: mediaAnalysis?.height || null,
-    }),
-    analyzeDialogueAudio({
+    });
+  const cues = mergeSubtitleRuns(ocrResult.visualSegments || []);
+  checkAbortSignal(signal, 'stage4_analyzeDialogueAudio');
+  notifyProgress(4, 'stage4_analyzeDialogueAudio', 50, '2 ASR timing');
+  const asrResult = await analyzeDialogueAudio({
+      tokenTiming: true,
       videoPath: ingestCtx.videoPath,
       durationSec,
+      signal,
       aiClient,
       modelName: effectiveModelName,
       startOffsetSec: 0,
-    }),
-  ]);
+    });
 
   trySaveStageCheckpoint({
     jobId,
@@ -205,14 +209,9 @@ async function runEpisodePipeline({
   // STAGE 5: Reconcile Timeline Evidence
   // =========================================================================
   checkAbortSignal(signal, 'stage5_reconcileTimelineEvidence');
-  notifyProgress(5, 'stage5_reconcileTimelineEvidence', 45, 'កំពុងផ្គូផ្គងទិន្នន័យសំឡេង ASR និងអក្សររត់ OCR...');
-
-  const reconciliation = await reconcileTimelineEvidence({
-    visualSegments: ocrResult.visualSegments,
-    audioSegments: asrResult.audioSegments,
-    rawObservations: ocrResult.rawObservations,
-    durationSec,
-  });
+  notifyProgress(5, 'stage5_reconcileTimelineEvidence', 65, '3 Place segments');
+  const placement = placeOcrSpeech(cues, asrResult.audioSegments);
+  const reconciliation = { reconciledSegments: placement.segments, timingReport: placement.report };
 
   trySaveStageCheckpoint({
     jobId,
@@ -228,7 +227,7 @@ async function runEpisodePipeline({
   // STAGE 6: Generate Mode Specific Script (Mode A Dialogue / Mode B Recap)
   // =========================================================================
   checkAbortSignal(signal, 'stage6_generateModeSpecificScript');
-  notifyProgress(6, 'stage6_generateModeSpecificScript', 60, 'កំពុងបកប្រែ និងសម្រួលអត្ថបទសន្ទនាភាសាខ្មែរ...');
+  notifyProgress(6, 'stage6_generateModeSpecificScript', 70, '4 Gemini Khmer');
 
   const scriptGeneration = await generateModeSpecificScript({
     mode,
@@ -364,7 +363,8 @@ async function runEpisodePipeline({
     jobId,
     seriesId: safeSeriesId,
     episodeId: safeEpisodeId,
-    reviewNeeded: voiceReview,
+    reviewNeeded: voiceReview || placement.report.reviewCount > 0,
+    speechPlacement: placement.report,
     mode: scriptGeneration.mode,
     detectedGenre: scriptGeneration.detectedGenre,
     summary: scriptGeneration.summary,
@@ -373,7 +373,7 @@ async function runEpisodePipeline({
     reports: {
       ocrMeta: ocrResult.ocrMeta,
       audioMeta: asrResult.audioMeta,
-      reconciliationMeta: reconciliation.reconciliationMeta,
+      speechPlacement: placement.report,
       validationReport: khmerValidation.validationReport,
       timingReport: finalTiming.timingReport,
       ttsReport: ttsResult.ttsReport,

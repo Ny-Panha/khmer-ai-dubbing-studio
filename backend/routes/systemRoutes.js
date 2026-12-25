@@ -19,6 +19,10 @@ const {
   resolveOpenAIPrimaryModel,
   resolveTranslationProvider,
 } = require("../services/openaiClientService");
+const {
+  getMuse4AIConfigSummary,
+  checkMuse4AIHealth,
+} = require("../services/muse4aiClientService");
 const { geminiQuotaTracker } = require("../services/geminiQuotaTracker");
 const {
   GEMINI_MODEL_CATALOG,
@@ -76,12 +80,14 @@ const upload = multer({
 /**
  * Health check endpoint
  */
-router.get("/health", (req, res) => {
+router.get("/health", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const keys = extractAllGeminiKeys();
   const invalidKeys = getGlobalInvalidKeys();
   const activeKeys = keys.filter((k) => !invalidKeys.has(k));
   const openaiKeys = extractAllOpenAIKeys();
+  const museCfg = getMuse4AIConfigSummary();
+  const museHealth = await checkMuse4AIHealth({ baseUrl: museCfg.baseUrl, timeoutMs: 400 }).catch(() => ({ ok: false, reachable: false }));
   res.json({
     status: "ok",
     app: "Khmer AI Video Dubbing Studio API",
@@ -92,6 +98,13 @@ router.get("/health", (req, res) => {
     openaiConfigured: openaiKeys.length > 0,
     openaiKeysCount: openaiKeys.length,
     openaiModel: resolveOpenAIPrimaryModel(),
+    muse4aiConfigured: museCfg.configured,
+    muse4aiKeysCount: museCfg.keysCount,
+    muse4aiGeminiFallback: museCfg.geminiFallbackEnabled,
+    muse4aiReachable: Boolean(museHealth?.ok),
+    muse4aiBaseUrl: museCfg.baseUrl,
+    muse4aiEmployee: museCfg.employee,
+    muse4aiQuotaNote: museCfg.quotaNote,
     translationProvider: resolveTranslationProvider(),
     models: CASCADE_MODELS,
   });

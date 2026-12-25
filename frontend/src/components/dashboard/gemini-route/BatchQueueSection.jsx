@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, PauseCircle, CheckCircle2, AlertCircle, RotateCcw, RefreshCw, X, Download } from 'lucide-react';
 import BatchEpisodeCard from '../BatchEpisodeCard';
 import BatchStageFocusBar from '../BatchStageFocusBar';
@@ -11,6 +11,8 @@ import {
 import { downloadAllEpisodesSrtApi } from '../../../services/api/subtitlesApi';
 import { KEY_THEMES } from './geminiRouteBatchHelpers';
 import { DismissibleNotificationBanner, QueueEmptyState } from './BatchQueueBanners';
+
+const EMPTY_SCAN_LOGS = [];
 
 export default function BatchQueueSection({
   episodes,
@@ -47,6 +49,37 @@ export default function BatchQueueSection({
     setCleanBgmMode,
     translationProvider,
   } = setup;
+
+  const handleImportEpisodeSrt = useCallback(
+    (file, targetEp) => translateRepair.handleImportBatchSubtitleFile(file, 'auto', targetEp),
+    [translateRepair.handleImportBatchSubtitleFile]
+  );
+
+  const scanCompletedByEpId = scanSubtitleOnly?.completedByEpId || null;
+  const scanOnlyInfoByEpId = useMemo(() => {
+    const map = new Map();
+    for (const ep of episodes) {
+      map.set(ep.id, getEpisodeScanOnlyInfo(ep, scanCompletedByEpId?.[ep.id]));
+    }
+    return map;
+  }, [episodes, scanCompletedByEpId]);
+
+  const refreshEpCacheRef = useRef({ fn: onRefreshEpisode, seriesId: currentSeriesId, map: new Map() });
+  const getStableEpisodeRefresh = useCallback((epId) => {
+    if (!onRefreshEpisode) return onRefreshSeries;
+    const cache = refreshEpCacheRef.current;
+    if (cache.fn !== onRefreshEpisode || cache.seriesId !== currentSeriesId) {
+      cache.fn = onRefreshEpisode;
+      cache.seriesId = currentSeriesId;
+      cache.map = new Map();
+    }
+    let handler = cache.map.get(epId);
+    if (!handler) {
+      handler = () => onRefreshEpisode(currentSeriesId, epId);
+      cache.map.set(epId, handler);
+    }
+    return handler;
+  }, [onRefreshEpisode, onRefreshSeries, currentSeriesId]);
   const {
     selectedEpIds,
     selectedTargetEpisodes,
@@ -121,6 +154,47 @@ export default function BatchQueueSection({
   const autofitTotalCount = Number(autofitRunnerState?.totalEps) || (
     autofitActiveCount + (Array.isArray(autofitRunnerState?.queuedEpIds) ? autofitRunnerState.queuedEpIds.length : 0)
   );
+
+  const cleanBgmRunnerState = runnerStates?.clean_bgm || null;
+  const isCleanBgmQueueRunning = cleanBgmRunnerState?.status === 'running' || Boolean(batchFields.isSeparatingBatchDemucs);
+  const cleanBgmCurrentIdx = Number(cleanBgmRunnerState?.currentEpIndex) || (isCleanBgmQueueRunning ? 1 : 0);
+  const cleanBgmTotalCount = Number(cleanBgmRunnerState?.totalEps) || (
+    batchFields.activeDemucsEpisodeIds instanceof Set ? batchFields.activeDemucsEpisodeIds.size : 0
+  );
+  const cleanBgmPct = Math.min(100, Math.max(0, Number(cleanBgmRunnerState?.progress ?? batchFields.demucsProgressPercent ?? 0)));
+
+  const handleBeforeStageRedo = (stepKey, targetIds = []) => {
+    const idSet = new Set(Array.isArray(targetIds) ? targetIds : []);
+    if (idSet.size > 0) {
+      if (stepKey === 'clean_bgm' || stepKey === 'all3') {
+        batchSetters.setCompletedDemucsEpIds((prev) => {
+          const next = new Set(prev);
+          for (const id of idSet) next.delete(id);
+          return next;
+        });
+        batchSetters.setDemucsLiveStats((prev) => {
+          const next = { ...prev };
+          for (const id of idSet) delete next[id];
+          return next;
+        });
+      }
+      if (stepKey === 'voice' || stepKey === 'all3') {
+        batchSetters.setCompletedTtsEpIds((prev) => {
+          const next = new Set(prev);
+          for (const id of idSet) next.delete(id);
+          return next;
+        });
+        batchSetters.setTtsLiveStats((prev) => {
+          const next = { ...prev };
+          for (const id of idSet) delete next[id];
+          return next;
+        });
+      }
+    }
+    if (stageStatusFilter === 'done') {
+      handleChangeStageStatusFilter('all', { syncSelection: false });
+    }
+  };
 
   const [pauseNowMs, setPauseNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -268,6 +342,29 @@ export default function BatchQueueSection({
             >
               <Loader2 size={11} className="animate-spin" color="#FBBF24" />
               <span>Auto-Fit · Running {autofitActiveCount}/{autofitTotalCount}</span>
+            </span>
+          )}
+          {isCleanBgmQueueRunning && cleanBgmTotalCount > 0 && (
+            <span
+              data-testid="clean-bgm-queue-running-badge"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 8px',
+                borderRadius: 'var(--radius-xs)',
+                background: 'rgba(16, 185, 129, 0.16)',
+                border: '1px solid rgba(52, 211, 153, 0.48)',
+                color: '#6EE7B7',
+                fontFamily: 'var(--font-mono)',
+                fontVariantNumeric: 'tabular-nums',
+                fontSize: 'var(--text-2xs)',
+                fontWeight: 700,
+              }}
+              title={cleanBgmRunnerState?.message || `កំពុងបំបែក Clean BGM ភាគទី ${cleanBgmCurrentIdx}/${cleanBgmTotalCount}`}
+            >
+              <Loader2 size={11} className="animate-spin" color="#34D399" />
+              <span>Clean BGM · Running {cleanBgmCurrentIdx}/{cleanBgmTotalCount}{cleanBgmPct > 0 ? ` (${cleanBgmPct}%)` : ''}</span>
             </span>
           )}
           {isVoiceQueueRunning && rateLimitPauseRemainingSec > 0 && (
@@ -493,6 +590,7 @@ export default function BatchQueueSection({
         onClearStageSelection={handleClearSelection}
         onSelectStageView={handleToggleSidebarStageView}
         onExitStageFocus={handleExitStageFocus}
+        onBeforeStageRedo={handleBeforeStageRedo}
         openStudioDialog={openStudioDialog}
         genderScan={genderScan}
         scanSubtitleOnly={scanSubtitleOnly}
@@ -799,11 +897,11 @@ export default function BatchQueueSection({
                 handleBatchGenerateTTS={ttsRunner.handleBatchGenerateTTS}
                 handleBatchDemucsSeparation={demucsPipeline.handleBatchDemucsSeparation}
                 openStudioDialog={openStudioDialog}
-                onImportEpisodeSrt={(file, targetEp) => translateRepair.handleImportBatchSubtitleFile(file, 'auto', targetEp)}
+                onImportEpisodeSrt={handleImportEpisodeSrt}
                 onTranslateOcrEpisode={translateRepair.handleTranslateOcrEpisode}
                 translatingOcrEpId={translateRepair.translatingOcrEpId}
                 isImportingSubtitles={translateRepair.isImportingSubtitles}
-                scanOnlyInfo={getEpisodeScanOnlyInfo(ep, scanSubtitleOnly?.completedByEpId?.[ep.id])}
+                scanOnlyInfo={scanOnlyInfoByEpId.get(ep.id) || null}
                 isScanOnlyActive={Boolean(
                   scanSubtitleOnly?.isScanning && (
                     Array.isArray(scanSubtitleOnly?.activeEpIds)
@@ -811,7 +909,7 @@ export default function BatchQueueSection({
                       : scanSubtitleOnly?.currentEpId === ep.id
                   )
                 )}
-                scanOnlyLogs={scanSubtitleOnly?.logsByEpId?.[ep.id] || []}
+                scanOnlyLogs={scanSubtitleOnly?.logsByEpId?.[ep.id] || EMPTY_SCAN_LOGS}
                 scanOnlyStage={scanSubtitleOnly?.stageByEpId?.[ep.id] || null}
                 scanOnlyError={scanSubtitleOnly?.errorsByEpId?.[ep.id] || null}
                 isDownloadingScanSrt={Boolean(scanSubtitleOnly?.downloadingEpId === ep.id)}
@@ -819,7 +917,7 @@ export default function BatchQueueSection({
                 onSwitchEpisode={onSwitchEpisode}
                 onTabChange={onTabChange}
                 onRefreshSeries={onRefreshSeries}
-                onRefreshEpisode={onRefreshEpisode ? () => onRefreshEpisode(currentSeriesId, ep.id) : onRefreshSeries}
+                onRefreshEpisode={getStableEpisodeRefresh(ep.id)}
                 onClose={onClose}
               />
             ))}

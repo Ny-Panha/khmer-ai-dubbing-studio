@@ -312,6 +312,8 @@ function buildLoudBgmFusedSegment(vSeg, match) {
  * @param {boolean} [params.requireDualEvidence=true]
  * @returns {Promise<{ reconciledSegments: Array, reconciliationMeta: object }>}
  */
+const { mergeSubtitleRuns, sameFlow } = require('../../../utils/subtitleRuns');
+
 async function reconcileTimelineEvidence({
   visualSegments = [],
   audioSegments = [],
@@ -319,6 +321,7 @@ async function reconcileTimelineEvidence({
   durationSec = 0,
   requireDualEvidence = true,
 }) {
+  visualSegments = mergeSubtitleRuns(visualSegments);
   const merged = [];
   const usedAudioIndices = new Set();
   const hasVisualTrack = Array.isArray(visualSegments) && visualSegments.length > 0;
@@ -921,6 +924,28 @@ async function reconcileTimelineEvidence({
     }
   }
 
+  // Retain scene and source boundaries even when reconciliation rebuilds the cue.
+  const bySource = new Map(consolidatedVisuals.filter(v => v.sourceCueId).map(v => [v.sourceCueId, v]));
+  for (const seg of merged) {
+    const source = bySource.get(seg.sourceCueId);
+    if (!source) continue;
+    for (const key of ['sceneId', 'shotId', 'sceneCut', 'speakerChangeDetected', 'verifiedEmptyBefore', 'mergedClipNumbers']) {
+      if (source[key] != null) seg[key] = source[key];
+    }
+    if (!source.mergedClipNumbers) continue;
+    const start = Math.max(source.startSec, seg.startSec);
+    const end = Math.min(source.endSec, seg.endSec);
+    seg.startSec = end > start ? start : source.startSec;
+    seg.endSec = end > start ? end : source.endSec;
+    seg.duration = +(seg.endSec - seg.startSec).toFixed(6);
+    seg.sourceStartSec = source.startSec;
+    seg.sourceEndSec = source.endSec;
+    if (seg.speechStartSec != null) {
+      seg.speechStartSec = seg.startSec;
+      seg.speechEndSec = seg.endSec;
+      seg.speechDuration = seg.duration;
+    }
+  }
   // 3. Sort chronologically
   merged.sort((a, b) => a.startSec - b.startSec);
 
@@ -929,7 +954,7 @@ async function reconcileTimelineEvidence({
   const preDeduplicated = [];
   for (const seg of merged) {
     const existing = preDeduplicated.find((s) => {
-      if (Math.abs(s.startSec - seg.startSec) > 0.3) return false;
+      if (!sameFlow(s, seg) || Math.abs(s.startSec - seg.startSec) > 0.3) return false;
       const s1 = String(s.originalChineseText || '').trim();
       const s2 = String(seg.originalChineseText || '').trim();
       if (!s1 || !s2) return true;
@@ -1007,7 +1032,7 @@ async function reconcileTimelineEvidence({
     const compatibleKind = (prevIntro === curIntro) || isCrossSensor;
 
     // Merge ONLY when corroborated by TRUE mathematical intersection, same speaker, compatible text category, and text equivalence:
-    const shouldMerge = compatibleKind && (
+    const shouldMerge = compatibleKind && (isCrossSensor || sameFlow(prev, seg)) && (
       (isSameSpeaker && hasTrueIntersection && (
         (isCrossSensor && (isEquivalent || isSub || sNorm.length === 0 || pNorm.length === 0)) ||
         isEquivalent ||
@@ -1274,7 +1299,7 @@ function corroborateOcrCuesWithAsr(ocrCues = [], audioSegments = []) {
     const isExact = normalizeChineseChars(prevZh) === normalizeChineseChars(curZh) && normalizeChineseChars(prevZh).length > 0;
     const isFlicker = !isExact && isSingleCharOcrFlickerMatch(prevZh, curZh);
 
-    if (gap <= 0.25 && (isExact || isFlicker)) {
+    if (sameFlow(prev, cue) && gap <= 0.25 && (isExact || isFlicker)) {
       const prevDur = Math.max(0, (Number(prev.endSec) || 0) - (Number(prev.startSec) || 0));
       const cueDur = Math.max(0, (Number(cue.endSec) || 0) - (Number(cue.startSec) || 0));
       prev.endSec = Math.max(Number(prev.endSec) || 0, Number(cue.endSec) || 0);

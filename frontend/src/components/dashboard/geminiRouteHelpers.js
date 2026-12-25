@@ -390,6 +390,7 @@ export function checkEpisodeHasAnyVoiceAudio(ep) {
 
 export function checkEpisodeHasAutoFitReady(ep) {
   if (!ep) return false;
+  if (ep.autoFitClearedForRerun === true) return false;
   if (isSummaryEpisode(ep)) {
     return Boolean(readStatVal(ep.summaryStats, 'af', 'autoFitReady'));
   }

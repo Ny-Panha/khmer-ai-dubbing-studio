@@ -86,7 +86,11 @@ test('Rule 1-10 prompt content is embedded across SRT translator, Stage 6, and G
   assert.ok(chunkPrompt.includes('max20ch'), '1.5s cue must carry hard max20ch budget');
   assert.ok(chunkPrompt.includes('小川 = Xiao Chuan'));
 
-  // Verify Stage 6 and Gemini service wire DRAMA_DUBBING_SYSTEM_PROMPT & computeHardKhmerCharBudget
+  // Verify shared dialoguePrompt + Stage 6 + Gemini service wire DRAMA_DUBBING_SYSTEM_PROMPT & computeDialogueBudget
+  const dialoguePromptSrc = fs.readFileSync(
+    path.resolve(__dirname, '../services/dialoguePrompt.js'),
+    'utf8'
+  );
   const stage6Src = fs.readFileSync(
     path.resolve(__dirname, '../services/pipeline/stages/stage6_generateModeSpecificScript.js'),
     'utf8'
@@ -95,10 +99,13 @@ test('Rule 1-10 prompt content is embedded across SRT translator, Stage 6, and G
     path.resolve(__dirname, '../services/geminiService.js'),
     'utf8'
   );
-  assert.match(stage6Src, /DRAMA_DUBBING_SYSTEM_PROMPT/);
-  assert.match(stage6Src, /computeHardKhmerCharBudget/);
+  assert.match(dialoguePromptSrc, /DRAMA_DUBBING_SYSTEM_PROMPT/);
+  assert.match(dialoguePromptSrc, /computeDialogueBudget/);
+  assert.match(stage6Src, /buildDialoguePrompt/);
+  assert.match(stage6Src, /dialogueVerifier/);
   assert.match(geminiSrc, /DRAMA_DUBBING_SYSTEM_PROMPT/);
-  assert.match(geminiSrc, /computeHardKhmerCharBudget/);
+  assert.match(geminiSrc, /dialoguePrompt/);
+  assert.match(geminiSrc, /computeDialogueBudget/);
 });
 
 test('Rule 5: Hard duration budget clamps clamp(round(dur * 13), 6, 78) and redistributes split sentences proportionally', () => {

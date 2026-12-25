@@ -16,20 +16,11 @@ import {
   buildTextRegenMergedSegment,
   buildSplitSegmentPair,
   buildTranslatedSegment,
-  resolveTranslateDurationSec,
 } from './segmentTextHelpers';
 import { resolveAutoFitVoiceSwitchWindow } from './voiceSwitchHelpers';
 import { resolveVoiceSwitchSynthesisSettings, preserveFittedClipSlotBounds } from './voiceSwitchMetadata.js';
-import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
-
-function pickBestTranslatedKhmerText(res) {
-  if (!res || !Array.isArray(res.options) || res.options.length === 0) return '';
-  const compactOpt =
-    res.options.find((opt) => opt?.style === 'compact' || String(opt?.label || '').includes('ខ្លីចំអត្ថន័យ')) ||
-    res.options[1] ||
-    res.options[0];
-  return cleanKhmerText(compactOpt?.text || res.options[0].text);
-}
+import { buildDialogueContext } from '../../utils/dialogueTranslation.js';
+import { shouldSkipNonSpeechTts } from '../../utils/translationQuality.js';
 
 function buildOptimisticTextPatch(newText, autoRegen) {
   return {
@@ -60,6 +51,8 @@ export function useSegmentTextAndSplit({
   scriptData,
   setScriptData,
   scriptDataRef,
+  activeSeries,
+  speakerRegistry,
   voiceSettings,
   setSelectedSegmentId,
   seriesId,
@@ -363,6 +356,7 @@ export function useSegmentTextAndSplit({
 
     const targetEpisodeId = episodeId;
     const targetSeg = scriptData.segments[segIdx];
+    if (shouldSkipNonSpeechTts(targetSeg)) return null;
     const segLabel = targetSeg.id || segIdx + 1;
     const textToTranslate = String(
       firstTruthy(
@@ -380,15 +374,15 @@ export function useSegmentTextAndSplit({
 
     try {
       console.log(`[Translate Segment] Retranslating segment #${segLabel} ("${textToTranslate}")...`);
-      const safeSpeaker = isGrandparentSpeakerLabel(targetSeg.speaker) ? undefined : targetSeg.speaker;
-      const res = await retranslateSegmentApi(textToTranslate, {
-        speaker: safeSpeaker,
-        gender: firstTruthy(targetSeg.voiceGender, targetSeg.speakerGender, targetSeg.gender),
-        durationSec: resolveTranslateDurationSec(targetSeg),
+      const context = buildDialogueContext({
+        scriptData, segmentIndex: segIdx, seriesId, episodeId, activeSeries, speakerRegistry,
       });
+      const res = await retranslateSegmentApi(textToTranslate, context);
       if (targetEpisodeId && targetEpisodeId !== activeTtsEpisodeRef.current) return null;
 
-      const bestText = pickBestTranslatedKhmerText(res);
+      if (res?.keepOriginal || res?.skipTts) return null;
+      const preferred = res?.options?.find((o) => o?.style === 'compact') || res?.options?.[1] || res?.options?.[0];
+      const bestText = cleanKhmerText(preferred?.text);
       if (!bestText) return null;
 
       const updated = buildTranslatedSegment(targetSeg, bestText);

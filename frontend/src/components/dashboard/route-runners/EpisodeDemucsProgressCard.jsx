@@ -8,17 +8,30 @@ import { subscribeToStepProgress } from '../../../services/stepProgressStream';
  * Dynamic 0% - 100% smooth runner, glowing sky blue progress bar, 4 visual milestones,
  * and collapsible Live Console Terminal Drawer for Step 3 (Demucs AI Clean BGM & Vocal Separation).
  */
-export default function EpisodeDemucsProgressCard({ liveStats, ep, seriesId = null, onKill, onRequestConfirm = null, isCurrentRunning = true }) {
+export default function EpisodeDemucsProgressCard({ liveStats, ep, seriesId = null, separationPreset = null, onKill, onRequestConfirm = null, isCurrentRunning = true }) {
   const [internalLiveStats, setInternalLiveStats] = useState(null);
+  const activeJobId = liveStats?.jobId || null;
+  const activePreset = liveStats?.separationPreset || separationPreset || null;
+  const runStartedAt = Number(liveStats?.runStartedAt) || 0;
+  const parentExplicitlyRunning = Boolean(isCurrentRunning && liveStats?.isDone === false);
 
   useEffect(() => {
+    setInternalLiveStats(null);
     if (!isCurrentRunning) return;
     const videoRef = ep?.videoPath || ep?.sourceVideoPath || ep?.videoFile || (typeof ep?.video === 'string' ? ep?.video : ep?.video?.videoPath) || '';
     if (!videoRef) return;
+    const minUpdatedAt = runStartedAt > 0 ? runStartedAt : Date.now();
+    const sId = seriesId || ep?.seriesId || '';
+    const epId = ep?.id || '';
 
     const poll = async () => {
       try {
-        const res = await fetch(`/api/audio/separation-progress?videoPath=${encodeURIComponent(videoRef)}`);
+        const params = new URLSearchParams({ videoPath: videoRef });
+        if (sId) params.set('seriesId', sId);
+        if (epId) params.set('episodeId', epId);
+        if (activePreset) params.set('separationPreset', activePreset);
+        if (activeJobId) params.set('jobId', activeJobId);
+        const res = await fetch(`/api/audio/separation-progress?${params.toString()}`);
         if (!res.ok) return null;
         const data = await res.json();
         return data?.success ? data : null;
@@ -27,17 +40,26 @@ export default function EpisodeDemucsProgressCard({ liveStats, ep, seriesId = nu
 
     return subscribeToStepProgress({
       step: 'demucs',
-      seriesId: seriesId || ep?.seriesId,
-      episodeId: ep?.id,
+      seriesId: sId || undefined,
+      episodeId: epId || undefined,
+      minUpdatedAt,
       poll,
       onProgress: (data) => {
+        if (!data || data.status === 'idle') return;
+        if (activeJobId && data.jobId && data.jobId !== activeJobId) return;
+        if (parentExplicitlyRunning && data.status === 'completed') {
+          const eventUpdatedAt = Number(data.updatedAt || 0);
+          if ((activeJobId && !data.jobId) || (eventUpdatedAt > 0 && eventUpdatedAt < minUpdatedAt)) {
+            return;
+          }
+        }
         const pct = Math.min(100, Math.max(0, Number(data.progress || 0)));
         if (pct > 0 || (Array.isArray(data.logs) && data.logs.length > 0) || ['completed', 'error', 'failed'].includes(data.status)) {
           setInternalLiveStats(data);
         }
       },
     });
-  }, [isCurrentRunning, ep, seriesId]);
+  }, [isCurrentRunning, ep, seriesId, activePreset, activeJobId, runStartedAt, parentExplicitlyRunning]);
 
   const internalTerminal = ['completed', 'error', 'failed', 'cancelled'].includes(internalLiveStats?.status);
   const currentLive = (internalLiveStats && (internalTerminal || Number(internalLiveStats.progress || 0) > Number(liveStats?.percent || 0)))

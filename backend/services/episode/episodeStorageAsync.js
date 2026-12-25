@@ -13,6 +13,7 @@ const {
   sanitizeEpisodeId,
   buildSeriesCacheKey,
   getSeriesLockKey,
+  isEpisodeVoiceActive,
 } = require('./episodeLocking');
 const { buildEpisodeManifest } = require('./episodeSummary');
 const {
@@ -116,15 +117,16 @@ async function readEpisodeFromManifestAsync(seriesId, episode, options = {}) {
     hadDataFile = true;
   }
 
-  const shouldSkipDiskHydration = options.skipDiskHydration === true || options.skipHydration === true;
+  const voiceInFlight = isEpisodeVoiceActive(cleanSeries, episode.id);
+  const shouldSkipDiskHydration = options.skipDiskHydration === true || options.skipHydration === true || voiceInFlight;
   const lockKey = getSeriesLockKey(cleanSeries, projectsDir);
   let strippedAutoRelationships = false;
-  if (hadDataFile && Array.isArray(loaded?.scriptData?.segments)) {
+  if (hadDataFile && !voiceInFlight && Array.isArray(loaded?.scriptData?.segments)) {
     strippedAutoRelationships = stripAutoRelationshipMetadataFromSegments(loaded.scriptData.segments);
   }
   if (hadDataFile && !shouldSkipDiskHydration) {
     const mutated = applySafeDiskHydration(loaded, cleanSeries, seriesDir, projectsDir) || strippedAutoRelationships;
-    if (mutated && !seriesCreationLocks.has(lockKey)) {
+    if (mutated && !seriesCreationLocks.has(lockKey) && !isEpisodeVoiceActive(cleanSeries, episode.id)) {
       await persistHydratedEpisodeBestEffort(loaded, dataPath, preReadStat, lockKey);
     }
   }

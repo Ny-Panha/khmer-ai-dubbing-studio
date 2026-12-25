@@ -534,6 +534,39 @@ router.put("/:seriesId/ocr-region", async (req, res) => {
   }
 });
 
+const ALLOWED_SERIES_TRANSLATION_PROVIDERS = new Set(["gemini", "muse4ai", "openai", "auto"]);
+
+router.put("/:seriesId/translation-provider", async (req, res) => {
+  try {
+    const { seriesId } = req.params;
+    const rawProvider = String(req.body?.translationProvider || "").trim().toLowerCase();
+    if (!ALLOWED_SERIES_TRANSLATION_PROVIDERS.has(rawProvider)) {
+      return res.status(400).json({
+        success: false,
+        error: "Invalid translationProvider. Allowed: gemini, muse4ai, openai, auto",
+      });
+    }
+
+    const saved = await withSeriesMetadataLock(seriesId, async () => {
+      return updateSeriesMetadataAsync(seriesId, (freshSeries) => {
+        freshSeries.translationProvider = rawProvider;
+        return freshSeries;
+      });
+    });
+
+    if (!saved) {
+      return res.status(404).json({ success: false, error: `Series "${seriesId}" not found` });
+    }
+    res.json({
+      success: true,
+      seriesId: saved.id || seriesId,
+      translationProvider: saved.translationProvider || "gemini",
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 router.get("/:seriesId", async (req, res) => {
   try {
     const { seriesId } = req.params;

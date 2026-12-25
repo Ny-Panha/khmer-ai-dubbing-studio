@@ -349,37 +349,34 @@ describe('2. Context-aware Auto-Fit void/window calculation (#19 between #18 and
   });
 });
 
-describe('3. Preserve natural breathing gap (~0.10s-0.15s) between consecutive clips', () => {
-  it.skip('both Auto-Align and Auto-Fit leave 0.10s-0.15s breathing gap on consecutive #15->#16->#17 and #18->#19->#20 chains', () => {
-    assert.ok(
-      DEFAULT_BREATHING_GAP_SEC >= 0.10 && DEFAULT_BREATHING_GAP_SEC <= 0.15,
-      `Backend DEFAULT_BREATHING_GAP_SEC must be in [0.10, 0.15], got ${DEFAULT_BREATHING_GAP_SEC}`
-    );
-    assert.ok(
-      DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC >= 0.10 && DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC <= 0.15,
-      `Frontend DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC must be in [0.10, 0.15], got ${DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC}`
-    );
+describe('3. Auto-Align spacing is independent of Auto-Fit', () => {
+  const jammedSegments = [
+    { id: 15, startSec: 46.0, endSec: 47.4, audioStartSec: 46.0, audioEndSec: 47.4, baseAudioDurationSec: 1.4, finalAudioDuration: 1.4, audioUrl: '/15.mp3' },
+    { id: 16, startSec: 47.4, endSec: 48.7, audioStartSec: 47.4, audioEndSec: 48.7, baseAudioDurationSec: 1.3, finalAudioDuration: 1.3, audioUrl: '/16.mp3' },
+    { id: 17, startSec: 48.7, endSec: 50.0, audioStartSec: 48.7, audioEndSec: 50.0, baseAudioDurationSec: 1.3, finalAudioDuration: 1.3, audioUrl: '/17.mp3' },
+    { id: 18, startSec: 54.0, endSec: 56.0, audioStartSec: 54.0, audioEndSec: 56.0, baseAudioDurationSec: 2.0, finalAudioDuration: 2.0, audioUrl: '/18.mp3' },
+    { id: 19, startSec: 56.0, endSec: 58.2, audioStartSec: 56.0, audioEndSec: 58.2, baseAudioDurationSec: 2.2, finalAudioDuration: 2.2, audioUrl: '/19.mp3' },
+    { id: 20, startSec: 58.2, endSec: 60.5, audioStartSec: 58.2, audioEndSec: 60.5, baseAudioDurationSec: 2.3, finalAudioDuration: 2.3, audioUrl: '/20.mp3' },
+  ];
 
-    const jammedSegments = [
-      { id: 15, startSec: 46.0, endSec: 47.4, audioStartSec: 46.0, audioEndSec: 47.4, baseAudioDurationSec: 1.4, finalAudioDuration: 1.4, audioUrl: '/15.mp3' },
-      { id: 16, startSec: 47.4, endSec: 48.7, audioStartSec: 47.4, audioEndSec: 48.7, baseAudioDurationSec: 1.3, finalAudioDuration: 1.3, audioUrl: '/16.mp3' },
-      { id: 17, startSec: 48.7, endSec: 50.0, audioStartSec: 48.7, audioEndSec: 50.0, baseAudioDurationSec: 1.3, finalAudioDuration: 1.3, audioUrl: '/17.mp3' },
-      { id: 18, startSec: 54.0, endSec: 56.0, audioStartSec: 54.0, audioEndSec: 56.0, baseAudioDurationSec: 2.0, finalAudioDuration: 2.0, audioUrl: '/18.mp3' },
-      { id: 19, startSec: 56.0, endSec: 58.2, audioStartSec: 56.0, audioEndSec: 58.2, baseAudioDurationSec: 2.2, finalAudioDuration: 2.2, audioUrl: '/19.mp3' },
-      { id: 20, startSec: 58.2, endSec: 60.5, audioStartSec: 58.2, audioEndSec: 60.5, baseAudioDurationSec: 2.3, finalAudioDuration: 2.3, audioUrl: '/20.mp3' },
-    ];
-
+  it('snaps touching clips to 10 ms and resets to the original onset after the 4s pause', () => {
+    assert.equal(DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC, 0.01);
     const aligned = autoAlign({ videoClips: [], segments: jammedSegments }, { totalDuration: 90 }).state.segments;
+    assert.equal(aligned[3].audioStartSec, 54);
+    assert.equal(aligned[2].audioEndSec, 50.02);
     for (const [a, b] of [[0, 1], [1, 2], [3, 4], [4, 5]]) {
       const gap = aligned[b].audioStartSec - aligned[a].audioEndSec;
       assert.ok(
-        gap >= 0.10 - 1e-6 && gap <= 0.20,
-        `Auto-Align gap #${aligned[a].id}->#${aligned[b].id} must be ~0.12s, got ${gap.toFixed(3)}s`
+        Math.abs(gap - 0.01) < 1e-9,
+        `Auto-Align gap #${aligned[a].id}->#${aligned[b].id} must be 0.01s, got ${gap.toFixed(3)}s`
       );
       assert.equal(aligned[a].trackRow, 0);
       assert.equal(aligned[b].trackRow, 0);
     }
+  });
 
+  it.skip('legacy ripple Auto-Fit leaves 0.10s-0.15s breathing gaps', () => {
+    assert.ok(DEFAULT_BREATHING_GAP_SEC >= 0.10 && DEFAULT_BREATHING_GAP_SEC <= 0.15);
     const fitted = computeTwoStageAutoFitPlacement(jammedSegments).segments;
     for (const [a, b] of [[0, 1], [1, 2], [3, 4], [4, 5]]) {
       const gap = fitted[b].audioStartSec - fitted[a].audioEndSec;
@@ -427,6 +424,8 @@ describe('4. Snap/clamp loose overhanging clip edges on Auto-Align (#49 EP 5)', 
     assert.equal(res.applied, true);
     const s49 = res.state.segments[1];
 
+    assert.equal(s49.audioStartSec, 179);
+    assert.equal(s49.audioEndSec, 182);
     assert.ok(s49.audioEndSec <= 182.0 + 1e-6, `#49 must snap inside 182.0s episode end, got ${s49.audioEndSec}`);
     assert.equal(s49.endSec, s49.audioEndSec);
     assert.equal(s49.audioOverrun, false, '#49 warning flag must clear after Auto-Align');
@@ -457,7 +456,7 @@ describe('4. Snap/clamp loose overhanging clip edges on Auto-Align (#49 EP 5)', 
         startSec: 179.0,
         endSec: 182.0,
         audioStartSec: 179.0,
-        audioEndSec: 182.6, // +0.6s over slot end with NO left void (178.88 + 0.12 = 179.0)
+        audioEndSec: 182.6,
         audioDurationSec: 3.6,
         finalAudioDuration: 3.6,
         baseAudioDurationSec: 3.6,
@@ -469,9 +468,9 @@ describe('4. Snap/clamp loose overhanging clip edges on Auto-Align (#49 EP 5)', 
     const res = autoAlign({ videoClips: [], segments }, { totalDuration: 182.0 });
     const s49 = res.state.segments[1];
 
-    assert.equal(s49.audioStartSec, 179.0);
+    assert.equal(s49.audioStartSec, 179);
     assert.ok(s49.audioEndSec <= 182.0 + 1e-6, `#49 must fit inside 182.0s via natural speed, got ${s49.audioEndSec}`);
-    assert.equal(s49.speed, 1.2, '3.6s into 3.0s slot requires clean 1.20x speed');
+    assert.equal(s49.speed, 1.2, '3.6s into the remaining 3s requires 1.2x speed');
     assert.equal(s49.appliedSpeed, 1.2);
     assert.equal(s49.audioOverrun, false);
     assert.equal(s49.audioTrimmed, false, 'Must fit via speed, never cutting speech');

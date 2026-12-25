@@ -22,6 +22,7 @@ import {
   splitKhmerTextIntoHalves,
 } from './khmerTextSplitter.js';
 import { getSegmentRelativePlaybackRateForSegment } from './audioSyncUtils.js';
+import { isSegmentSkipTts } from './canonicalSchemas.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────
 
@@ -1247,8 +1248,13 @@ function resolveAutoAlignCanonicalEnd(seg, anchorStart) {
   return anchorStart + 2.2;
 }
 
-export const DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC = 0.12;
-const DEFAULT_AUTO_ALIGN_MAX_SHIFT_SEC = 0.35;
+export const DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC = 0.01;
+// With a 10 ms target, a magnetic snap can advance speech by at most 50 ms.
+export const AUTO_ALIGN_NEAR_GAP_SEC = 0.06;
+// A long run of overlapping speech can still overflow at the speed limit.
+// Protect known dialogue onsets before the editor autosaves a late placement.
+const AUTO_ALIGN_MAX_ONSET_DELAY_MS = 100;
+const DEFAULT_AUTO_FIT_BREATHING_GAP_SEC = 0.12;
 const DEFAULT_AUTO_ALIGN_MAX_PLAYBACK_SPEED = 1.45;
 
 function parseEffectiveSpeedNumber(seg) {
@@ -1408,7 +1414,7 @@ export function computeSingleClipAutoFitLocally(
   segments = [],
   targetIndex = -1,
   {
-    minGapSec = DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC,
+    minGapSec = DEFAULT_AUTO_FIT_BREATHING_GAP_SEC,
     maxSpeed = 1.5,
     maxLeftShiftSec = 1.5,
     totalDuration = 0,
@@ -1543,12 +1549,9 @@ export function computeSingleClipAutoFitLocally(
 }
 
 // ═══════════════════════════════════════════════════════════════════
-//  R5 — autoAlign (Non-Destructive VOICE 1 Pack & Align)
-//  Hard count guard: segments.length in == out; aborts on mismatch.
-//  1. ZERO Trimming / ZERO Cutting (full playable duration & speed kept)
-//  2. Packs all voice clips cleanly onto VOICE 1 (trackRow = 0)
-//  3. Sequential left-to-right non-overlapping alignment with natural breathing gap (0.12s)
-//  4. Snaps/clamps loose overhanging edges cleanly to slot / episode end boundaries
+//  R5 — Align VOICE 1 against the original dialogue. Keep the script slots
+//  independent from the playable audio bounds so repeated clicks cannot
+//  turn small corrections into a cumulative shift.
 // ═══════════════════════════════════════════════════════════════════
 
 export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
@@ -1558,12 +1561,10 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
   }
 
   const inputCount = segments.length;
-  const minGapSec = Number.isFinite(options.minGapSec) && options.minGapSec >= 0
+  const gapMs = Math.round(1000 * (Number.isFinite(options.minGapSec) && options.minGapSec >= 0
     ? options.minGapSec
-    : DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC;
-  const maxShiftSec = Number.isFinite(options.maxShiftSec) && options.maxShiftSec >= 0
-    ? options.maxShiftSec
-    : DEFAULT_AUTO_ALIGN_MAX_SHIFT_SEC;
+    : DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC));
+  const nearGapMs = Math.round(AUTO_ALIGN_NEAR_GAP_SEC * 1000);
   const maxPlaybackSpeed = Number.isFinite(options.maxPlaybackSpeed) && options.maxPlaybackSpeed >= 1.0
     ? Math.min(1.5, options.maxPlaybackSpeed)
     : DEFAULT_AUTO_ALIGN_MAX_PLAYBACK_SPEED;
@@ -1574,92 +1575,137 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
     ? Number(totalDuration)
     : videoEndBound;
 
-  // 1. Sort voice clips chronologically by their canonical anchor (startSec / sourceStartSec / audioStartSec)
-  const sorted = segments
-    .map((seg, idx) => {
-      const anchorStart = Math.max(0, resolveAutoAlignAnchorStart(seg, idx));
-      const canonicalEnd = resolveAutoAlignCanonicalEnd(seg, anchorStart);
-      return {
-        ...seg,
-        _origIdx: idx,
-        _anchorStart: r2(anchorStart),
-        _canonicalEnd: r2(canonicalEnd),
-      };
-    })
-    .sort((a, b) => {
-      if (a._anchorStart !== b._anchorStart) return a._anchorStart - b._anchorStart;
-      return a._origIdx - b._origIdx;
-    });
+  // Plan in playback order, then write back to the same indices. Subtitle-only
+  // rows and missing or muted audio must not reserve space on the voice track.
+  const hasAudioRef = segments.some(seg => seg?.audioUrl || seg?.audioFile || seg?.audioPath);
+  const aligned = segments.map(seg => {
+    const copy = { ...seg };
+    delete copy.renderedEnd;
+    delete copy.renderedDuration;
+    return copy;
+  });
+  const ordered = segments.flatMap((seg, index) => {
+    if (!isVoiceCollisionSegmentForMove(seg, hasAudioRef) || isSegmentSkipTts(seg)) return [];
+    const slot = resolveAutoAlignAnchorStart(seg, index);
+    const start = Number.isFinite(seg.audioStartSec) ? Math.max(0, seg.audioStartSec) : slot;
+    return [{ seg, index, start, slot }];
+  }).sort((a, b) => a.start - b.start || a.index - b.index);
+  if (!ordered.length) return noop(state, 'គ្មានឃ្លាសំឡេងសម្រាប់ Auto-Align');
 
-  // 2. Pack sequentially left-to-right onto VOICE 1 (trackRow = 0) with breathing gap & edge clamping
-  const aligned = [];
-  const movedClipNumbers = [];
-  const packedFromOtherLanes = [];
-  const snappedOverhangClipNumbers = [];
-  const overrunClips = [];
-  let prevPlacedEnd = null;
+  // The old aligner overwrote every script slot, even manually moved ones.
+  // A single matching pair of script/audio bounds is also common in a normal
+  // edit. Only recover slots when the whole track has the old 10 ms pattern.
+  const wasPacked = ordered.length > 1 && ordered.every(({ seg, start, slot }, i) =>
+    slot === start && Number.isFinite(seg.audioEndSec) && seg.endSec === seg.audioEndSec &&
+    (i === 0 || Math.round(start * 1000) - Math.round(ordered[i - 1].seg.audioEndSec * 1000) === 10)
+  );
+  const voices = ordered.map(({ seg, index, start, slot }) => {
+    const source = [seg.sourceStartSec, seg.speechStartSec].find(t => Number.isFinite(t) && t >= 0);
+    const restoreSlot = wasPacked && source !== undefined && seg.sourceEndSec > source &&
+      (slot !== source || seg.endSec !== seg.sourceEndSec) &&
+      (!seg.userShifted || (ordered.length >= 3 && Math.abs(slot - source) * 1000 > AUTO_ALIGN_MAX_ONSET_DELAY_MS));
+    const anchor = seg.userShifted && !restoreSlot ? slot : (source ?? start);
+    const slotStart = restoreSlot ? source : slot;
+    const end = restoreSlot ? seg.sourceEndSec : resolveAutoAlignCanonicalEnd(seg, slotStart);
+    const fallbackSpan = Number.isFinite(seg.audioEndSec) && seg.audioEndSec > start
+      ? seg.audioEndSec - start
+      : Math.max(0.35, end - slotStart);
+    const playable = Math.max(0.001, r3(getSegmentTimelineDuration(seg, fallbackSpan)));
+    return {
+      seg, index, start, anchor, anchorMs: Math.round(anchor * 1000), slotStart, end, restoreSlot,
+      hasSourceTiming: source !== undefined, clipNumber: resolveSegClipNumber(seg, index),
+      originalEndMs: Math.round((start + playable) * 1000),
+      fullClipDuration: seg.audioTrimmed || seg.userTrimmed
+        ? resolveAutoAlignPlayableDuration(seg, fallbackSpan)
+        : playable,
+    };
+  });
 
-  for (let i = 0; i < sorted.length; i++) {
-    const seg = sorted[i];
-    if (seg.muted || seg.isMuted) {
-      // Muted clips stay intact in the segment array (preserving count invariant)
-      // and NEVER push subsequent audible clips to the right.
-      const preservedMuted = { ...seg };
-      delete preservedMuted._origIdx;
-      delete preservedMuted._anchorStart;
-      delete preservedMuted._canonicalEnd;
-      delete preservedMuted.renderedEnd;
-      delete preservedMuted.renderedDuration;
-      aligned.push(preservedMuted);
+  const reviewClipNumbers = [];
+  let groupStart = 0;
+  let previousEndMs = null;
+
+  for (let i = 0; i < voices.length; i++) {
+    const voice = voices[i];
+    const { seg, index, start, anchor, anchorMs, slotStart, end, restoreSlot, fullClipDuration } = voice;
+    const { effectiveSpeed: currentSpeed, fileSpeed } = parseEffectiveSpeedNumber(seg);
+    const baseDur = resolveAutoAlignBaseDuration(seg, fullClipDuration, currentSpeed);
+    const snap = previousEndMs !== null && anchorMs - previousEndMs <= nearGapMs;
+    if (!snap) groupStart = i;
+    const startMs = snap ? previousEndMs + gapMs : anchorMs;
+    const delayMs = startMs - anchorMs;
+    // A previously packed voice can be many seconds early. Only accept a
+    // correction beyond the normal tolerance if it reduces an existing error.
+    const priorErrorMs = Math.abs(Math.round(start * 1000) - anchorMs);
+    if (voice.hasSourceTiming && delayMs > AUTO_ALIGN_MAX_ONSET_DELAY_MS && delayMs > priorErrorMs) {
+      // A linked run cannot fit without losing sync. Retain its original
+      // edits, including any overlapping tail, and resume at the next pause.
+      let heldEndMs = 0;
+      let lastHeld = i;
+      for (let j = groupStart; j < voices.length; j++) {
+        const held = voices[j];
+        if (j > i && held.anchorMs > heldEndMs + nearGapMs) break;
+        held.plan = null;
+        reviewClipNumbers.push(held.clipNumber);
+        heldEndMs = Math.max(heldEndMs, held.originalEndMs);
+        lastHeld = j;
+      }
+      i = lastHeld;
+      previousEndMs = heldEndMs;
       continue;
     }
-
-    const clipNumber = resolveSegClipNumber(seg, i);
-    const fallbackSpan = Math.max(0.35, seg._canonicalEnd - seg._anchorStart);
-    const fullClipDuration = resolveAutoAlignPlayableDuration(seg, fallbackSpan);
-    const { effectiveSpeed: currentSpeed } = parseEffectiveSpeedNumber(seg);
-    const baseDur = resolveAutoAlignBaseDuration(seg, fullClipDuration, currentSpeed);
-    let nextAnchorStart = null;
-    for (let j = i + 1; j < sorted.length; j++) {
-      if (!sorted[j].muted && !sorted[j].isMuted) {
-        nextAnchorStart = sorted[j]._anchorStart;
-        break;
-      }
-    }
-    const minAllowedStart = prevPlacedEnd === null ? 0 : r2(prevPlacedEnd + minGapSec);
-
-    let placedStart = prevPlacedEnd === null
-      ? r2(Math.max(0, seg._anchorStart))
-      : r2(Math.max(0, seg._anchorStart, minAllowedStart));
+    let placedStart = startMs / 1000;
     let finalSpeed = currentSpeed;
     let finalDuration = fullClipDuration;
     let truePlayableDur = fullClipDuration;
-    let placedEnd = r2(placedStart + finalDuration);
+    let placedEnd = (startMs + Math.round(finalDuration * 1000)) / 1000;
     let snappedOverhang = false;
     let speedModified = false;
     let endBoundClamped = false;
     let unclampableEndOverrun = false;
     let overflowSec = 0;
 
-    // 2a. Snap/clamp clips overhanging the hard episode / video end boundary (e.g. #49 at 02:56-03:02)
+    // Keep an overlong Auto-Fit clip from pushing a whole exchange late.
+    // Only adjust a baked voice when even the next onset would miss the
+    // snap window. A manual speed or trim always takes precedence.
+    const next = voices[i + 1];
+    const availableMs = next ? next.anchorMs - gapMs - startMs : 0;
+    if (next && availableMs > 0 && Math.round(fullClipDuration * 1000) - availableMs > nearGapMs &&
+        seg.autoFitted && !seg.userCustomSpeed && !seg.speedPending && !seg.userTrimmed && !seg.audioTrimmed &&
+        currentSpeed < maxPlaybackSpeed && seg.audioFileDurationSec > 0) {
+      const fileBase = seg.audioFileDurationSec * fileSpeed;
+      const availableSec = availableMs / 1000;
+      const needed = Math.ceil((fileBase / availableSec) * 10000) / 10000;
+      const speed = Math.min(needed, maxPlaybackSpeed);
+      if (speed > currentSpeed) {
+        finalSpeed = speed;
+        finalDuration = r3(fileBase / finalSpeed);
+        truePlayableDur = finalDuration;
+        placedEnd = r3(placedStart + finalDuration);
+        speedModified = true;
+      }
+    }
+
+    // Only the first clip can move left independently. Clamping an interior
+    // clip would put the next start before the end of the playable audio.
     if (timelineEndBound > 0 && placedEnd > timelineEndBound + 0.01) {
-      if (placedStart > minAllowedStart + 0.01) {
-        const shift = r2(Math.min(placedStart - minAllowedStart, placedEnd - timelineEndBound));
+      if (previousEndMs === null && placedStart > 0.01) {
+        const shift = r3(Math.min(placedStart, placedEnd - timelineEndBound));
         if (shift > 0.01) {
-          placedStart = r2(Math.max(minAllowedStart, placedStart - shift));
-          placedEnd = r2(placedStart + finalDuration);
+          placedStart = r3(Math.max(0, placedStart - shift));
+          placedEnd = r3(placedStart + finalDuration);
           snappedOverhang = true;
         }
       }
       if (placedEnd > timelineEndBound + 0.01) {
-        const availToEnd = r2(timelineEndBound - placedStart);
-        if (availToEnd >= 0.35) {
+        const availToEnd = r3(timelineEndBound - placedStart);
+        if (i === voices.length - 1 && availToEnd >= 0.35) {
           const neededSpeed = Math.ceil((baseDur / availToEnd) * 100 - 1e-9) / 100;
           if (!seg.userCustomSpeed && neededSpeed <= maxPlaybackSpeed) {
             finalSpeed = Math.max(currentSpeed, neededSpeed);
-            finalDuration = r2(baseDur / finalSpeed);
+            finalDuration = r3(baseDur / finalSpeed);
             truePlayableDur = finalDuration;
-            placedEnd = r2(Math.min(timelineEndBound, placedStart + finalDuration));
+            placedEnd = r3(Math.min(timelineEndBound, placedStart + finalDuration));
             speedModified = Math.abs(finalSpeed - currentSpeed) > 0.005;
             snappedOverhang = true;
           } else {
@@ -1667,124 +1713,47 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
               finalSpeed = maxPlaybackSpeed;
               speedModified = true;
             }
-            truePlayableDur = r2(Math.max(0.35, baseDur / finalSpeed));
+            truePlayableDur = r3(Math.max(0.35, baseDur / finalSpeed));
             if (placedStart + truePlayableDur <= timelineEndBound + 0.01) {
               finalDuration = truePlayableDur;
-              placedEnd = r2(Math.min(timelineEndBound, placedStart + finalDuration));
+              placedEnd = r3(Math.min(timelineEndBound, placedStart + finalDuration));
               snappedOverhang = true;
             } else {
-              placedEnd = r2(timelineEndBound);
-              finalDuration = r2(Math.max(0.35, placedEnd - placedStart));
-              overflowSec = r2(Math.max(0, truePlayableDur - finalDuration));
+              placedEnd = r3(timelineEndBound);
+              finalDuration = r3(Math.max(0.35, placedEnd - placedStart));
+              overflowSec = r3(Math.max(0, truePlayableDur - finalDuration));
               endBoundClamped = overflowSec > 0.01;
               snappedOverhang = true;
             }
           }
         } else {
-          overflowSec = r2(Math.max(0, placedEnd - timelineEndBound));
+          overflowSec = r3(Math.max(0, placedEnd - timelineEndBound));
           unclampableEndOverrun = overflowSec > 0.01;
         }
       }
     }
 
-    // 2b. Snap loose overhanging clip edges back to canonical slot / next-clip breathing boundary
-    if (
-      !snappedOverhang &&
-      !seg.userCustomSpeed &&
-      !seg.audioTrimmed &&
-      !seg.userTrimmed &&
-      placedStart <= seg._anchorStart + 0.01
-    ) {
-      const overhangsOwnSlot = seg._canonicalEnd > placedStart + 0.35 && placedEnd > seg._canonicalEnd + 0.04;
-      const overhangsNextSlot = nextAnchorStart !== null && placedEnd > (nextAnchorStart - minGapSec + 0.01);
-
-      if (overhangsOwnSlot && (Boolean(seg.audioOverrun) || overhangsNextSlot)) {
-        const targetRightBound = overhangsNextSlot
-          ? r2(nextAnchorStart - minGapSec)
-          : r2(seg._canonicalEnd);
-
-        if (targetRightBound > placedStart + 0.35 && placedEnd > targetRightBound + 0.01) {
-          if (prevPlacedEnd !== null && placedStart > minAllowedStart + 0.01) {
-            const freeLeft = r2(placedStart - minAllowedStart);
-            const neededShift = r2(placedEnd - targetRightBound);
-            const allowedShift = r2(Math.min(freeLeft, maxShiftSec, neededShift));
-            if (allowedShift > 0.01 && (placedStart - allowedShift + finalDuration) <= targetRightBound + 0.01) {
-              placedStart = r2(placedStart - allowedShift);
-              placedEnd = r2(placedStart + finalDuration);
-              snappedOverhang = true;
-            }
-          }
-
-          if (!snappedOverhang) {
-            const availSlot = r2(targetRightBound - placedStart);
-            if (availSlot >= 0.35) {
-              const neededSpeed = Math.ceil((baseDur / availSlot) * 100 - 1e-9) / 100;
-              if (neededSpeed <= maxPlaybackSpeed) {
-                finalSpeed = Math.max(currentSpeed, neededSpeed);
-                finalDuration = r2(baseDur / finalSpeed);
-                truePlayableDur = finalDuration;
-                placedEnd = r2(Math.min(targetRightBound, placedStart + finalDuration));
-                speedModified = Math.abs(finalSpeed - currentSpeed) > 0.005;
-                snappedOverhang = true;
-              }
-            }
-          }
-        }
-      }
-    }
-
     const hasEndOverrun = endBoundClamped || unclampableEndOverrun;
-    prevPlacedEnd = placedEnd;
-    if (hasEndOverrun) {
-      overrunClips.push(clipNumber);
-    }
+    previousEndMs = Math.round(placedEnd * 1000);
 
-    const prevStart = typeof seg.startSec === 'number' && Number.isFinite(seg.startSec) ? r2(seg.startSec) : null;
+    const prevStart = typeof seg.startSec === 'number' && Number.isFinite(seg.startSec) ? r3(seg.startSec) : null;
     const prevAudioStart = typeof seg.audioStartSec === 'number' && Number.isFinite(seg.audioStartSec)
-      ? r2(seg.audioStartSec)
+      ? r3(seg.audioStartSec)
       : prevStart;
     const prevAudioEnd = typeof seg.audioEndSec === 'number' && Number.isFinite(seg.audioEndSec)
-      ? r2(seg.audioEndSec)
+      ? r3(seg.audioEndSec)
       : null;
     const prevRow = typeof seg.trackRow === 'number' ? seg.trackRow : 0;
-    const posOrEndChanged = (
-      prevStart === null ||
-      Math.abs(prevStart - placedStart) > 0.01 ||
-      prevAudioStart === null ||
-      Math.abs(prevAudioStart - placedStart) > 0.01 ||
-      prevAudioEnd === null ||
-      Math.abs(prevAudioEnd - placedEnd) > 0.01
-    );
+    const posOrEndChanged = restoreSlot || prevAudioStart !== placedStart || prevAudioEnd !== placedEnd;
     const trimStateChanged = Boolean(seg.audioTrimmed) !== endBoundClamped || Boolean(seg.userTrimmed) || Number(seg.audioOffset || 0) > 0;
     const overrunStateChanged = Boolean(seg.audioOverrun) !== hasEndOverrun;
 
-    if (snappedOverhang && (posOrEndChanged || speedModified || trimStateChanged || overrunStateChanged)) {
-      snappedOverhangClipNumbers.push(clipNumber);
-    }
-
-    if (prevRow !== 0) {
-      packedFromOtherLanes.push(clipNumber);
-    }
-    if (
-      posOrEndChanged ||
-      prevRow !== 0 ||
-      trimStateChanged ||
-      overrunStateChanged ||
-      speedModified
-    ) {
-      movedClipNumbers.push(clipNumber);
-    }
-
-    const cleanSeg = { ...seg };
-    delete cleanSeg._origIdx;
-    delete cleanSeg._anchorStart;
-    delete cleanSeg._canonicalEnd;
+    const changed = posOrEndChanged || prevRow !== 0 || trimStateChanged || overrunStateChanged || speedModified;
+    const cleanSeg = { ...aligned[index] };
     delete cleanSeg.overrunRatio;
     delete cleanSeg.overflowSec;
     delete cleanSeg.audioTrimStartSec;
     delete cleanSeg.audioTrimEndSec;
-    delete cleanSeg.renderedEnd;
-    delete cleanSeg.renderedDuration;
     if (
       speedModified ||
       snappedOverhang ||
@@ -1804,13 +1773,13 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
 
     const alignedSeg = {
       ...cleanSeg,
-      id: seg.id !== undefined ? seg.id : (i + 1),
-      segmentId: seg.segmentId !== undefined ? seg.segmentId : (seg.id !== undefined ? seg.id : (i + 1)),
-      sourceStartSec: seg.sourceStartSec !== undefined ? seg.sourceStartSec : seg._anchorStart,
-      sourceEndSec: seg.sourceEndSec !== undefined ? seg.sourceEndSec : seg._canonicalEnd,
-      startSec: placedStart,
-      endSec: placedEnd,
-      duration: finalDuration,
+      id: seg.id !== undefined ? seg.id : (index + 1),
+      segmentId: seg.segmentId !== undefined ? seg.segmentId : (seg.id !== undefined ? seg.id : (index + 1)),
+      sourceStartSec: seg.sourceStartSec !== undefined ? seg.sourceStartSec : anchor,
+      sourceEndSec: seg.sourceEndSec !== undefined ? seg.sourceEndSec : end,
+      startSec: slotStart,
+      endSec: end,
+      duration: restoreSlot ? r3(end - slotStart) : (seg.duration ?? r3(end - slotStart)),
       audioStartSec: placedStart,
       audioEndSec: placedEnd,
       audioDurationSec: finalDuration,
@@ -1818,7 +1787,7 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
       finalAudioDuration: hasEndOverrun ? truePlayableDur : finalDuration,
       rawAudioDur: hasEndOverrun ? preservedRawAudioDur : finalDuration,
       originalAudioDuration: hasEndOverrun ? preservedOriginalAudioDur : finalDuration,
-      ...((speedModified || hasEndOverrun) ? {
+      ...((snappedOverhang || hasEndOverrun) ? {
         baseAudioDurationSec: baseDur,
         rawAudioDurationSec: baseDur,
         naturalAudioDuration: baseDur,
@@ -1826,6 +1795,7 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
       ...(speedModified ? {
         speed: finalSpeed,
         appliedSpeed: finalSpeed,
+        audioFileSpeed: fileSpeed,
       } : {}),
       audioOffset: 0,
       audioTrimmed: endBoundClamped,
@@ -1833,24 +1803,47 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
       audioOverrun: hasEndOverrun,
       ...(hasEndOverrun ? {
         overflowSec,
-        overrunRatio: r2(overflowSec / Math.max(0.1, finalDuration)),
+        overrunRatio: r3(overflowSec / Math.max(0.1, finalDuration)),
       } : {}),
       trackRow: 0,
       trackId: 'voice-1',
-      subTrackRow: 0,
-      subTrackId: 'subs-1',
-      start: formatMinSec(placedStart),
-      end: formatMinSec(placedEnd),
-      startTime: formatMinSec(placedStart),
-      endTime: formatMinSec(placedEnd),
+      ...(restoreSlot ? {
+        start: formatMinSec(slotStart),
+        end: formatMinSec(end),
+        startTime: formatMinSec(slotStart),
+        endTime: formatMinSec(end),
+      } : {}),
       audioStart: formatMinSec(placedStart),
       audioEnd: formatMinSec(placedEnd),
       needsTimeStretch: false,
-      userShifted: false,
     };
 
-    aligned.push(alignedSeg);
+    voice.plan = {
+      segment: alignedSeg, changed, snap, packed: prevRow !== 0, hasEndOverrun,
+      reviewTiming: voice.hasSourceTiming && Math.abs(Math.round(placedStart * 1000) - anchorMs) > AUTO_ALIGN_MAX_ONSET_DELAY_MS,
+      snappedOverhang: snappedOverhang && changed, refitted: speedModified && !snappedOverhang,
+    };
   }
+
+  const placed = voices.filter(v => v.plan);
+  if (!placed.length) {
+    return noop(state, `⚠️ រក្សា timing ដើម។ ពិនិត្យឃ្លា #${reviewClipNumbers.slice(0, 6).join(', #')} ដែលជាន់គ្នា។`);
+  }
+  // A retained group can still be on an old, shortened timeline. Do not
+  // splice that group into a recovered scene over another voice.
+  let previousVoice = null;
+  for (const voice of voices) {
+    if (previousVoice?.plan && !voice.plan &&
+        Math.round(voice.start * 1000) < Math.round(previousVoice.plan.segment.audioEndSec * 1000) + gapMs) {
+      return noop(state, `⚠️ រក្សា timing ដើម។ ពិនិត្យឃ្លា #${previousVoice.clipNumber} និង #${voice.clipNumber} មុន Auto-Align។`);
+    }
+    aligned[voice.index] = voice.plan?.segment ?? voice.seg;
+    previousVoice = voice;
+  }
+  const clipsWith = key => placed.filter(v => v.plan[key]).map(v => v.clipNumber);
+  const movedClipNumbers = clipsWith('changed');
+  const packedFromOtherLanes = clipsWith('packed');
+  const snappedOverhangClipNumbers = clipsWith('snappedOverhang');
 
   // R5 Hard guard: segment count in == segment count out
   if (aligned.length !== inputCount) {
@@ -1863,17 +1856,21 @@ export function autoAlign(state, { totalDuration = 0, options = {} } = {}) {
       segments: aligned,
     }),
     report: {
-      totalCount: aligned.length,
+      totalCount: voices.length,
+      gapSec: gapMs / 1000,
+      snappedPairs: clipsWith('snap').length,
+      timingReviewClipNumbers: clipsWith('reviewTiming'),
+      refittedClipNumbers: clipsWith('refitted'),
       alignedCount: movedClipNumbers.length,
       movedClipNumbers,
       packedFromOtherLanesCount: packedFromOtherLanes.length,
       packedFromOtherLanes,
       snappedOverhangCount: snappedOverhangClipNumbers.length,
       snappedOverhangClipNumbers,
-      untouchedCount: 0,
-      untouchedClipNumbers: [],
+      untouchedCount: reviewClipNumbers.length,
+      untouchedClipNumbers: reviewClipNumbers,
       relanedClips: [],
-      overrunClips,
+      overrunClips: clipsWith('hasEndOverrun'),
     },
   };
 }

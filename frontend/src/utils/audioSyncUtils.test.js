@@ -1172,3 +1172,104 @@ test('EP3 regression: #5 (4.5s MP3) clamps at #6 nextStart 15.8s, not stale endS
     episodeId: 'ep_3',
   }).mode, 'segments');
 });
+
+test('preview preserves explicit measured Auto-Fit rates near 1x and compensates baked speed', () => {
+  const fitted = { autoFitStatus: 'fit', speed: 1.004, appliedSpeed: 1.004, audioFileSpeed: 1 };
+  assert.equal(getSegmentRelativePlaybackRateForSegment(fitted), 1.004);
+  assert.equal(getSegmentRelativePlaybackRateForSegment({ ...fitted, speed: 1, audioFileSpeed: 1.25 }), 0.8);
+});
+
+test('legacy review statuses and blocked-only records cannot play through clip or master fallback', () => {
+  const ready = { id: 1, audioUrl: '/uploads/ready.mp3', autoFitStatus: 'fit' };
+  const segments = [ready, { id: 2, autoFitStatus: 'too_long' }, { id: 3, autoFitStatus: 'review' },
+    { id: 4, slotPlacementBlocked: true }].map(s => ({ audioUrl: '/uploads/held.mp3', ttsStatus: 'ready', ...s }));
+  const plan = getEpisodeAudioPlaybackPlan({ segments, fullAudioUrl: '/uploads/old.mp3?slotVerified=1' });
+  assert.equal(plan.mode, 'segments');
+  assert.deepEqual(plan.segmentAudioUrls.map(entry => entry.segment.id), [1]);
+  assert.deepEqual(plan.reviewCueIds, [2, 3, 4]);
+  for (const held of segments.slice(1)) assert.equal(resolveSegmentAudioUrl(held), null);
+});
+
+test('single review/blocked cue (EP4 #16 regression) does not silence ready segment clips and still blocks master fallback', () => {
+  const segments = [
+    {
+      id: 1,
+      startSec: 1.6,
+      endSec: 2.94,
+      audioStartSec: 1.6,
+      audioEndSec: 2.886,
+      audioDurationSec: 1.286,
+      finalAudioDuration: 1.286,
+      ttsStatus: 'ready',
+      autoFitStatus: 'fit',
+      audioOutdated: false,
+      audioUrl: '/uploads/projects/SS2/episodes/ep_4/audio/seg_1.mp3',
+    },
+    {
+      id: 2,
+      startSec: 4.53,
+      endSec: 6.05,
+      audioStartSec: 4.53,
+      audioEndSec: 5.634,
+      audioDurationSec: 1.104,
+      finalAudioDuration: 1.104,
+      ttsStatus: 'ready',
+      autoFitStatus: 'fit',
+      audioOutdated: false,
+      audioUrl: '/uploads/projects/SS2/episodes/ep_4/audio/seg_2.mp3',
+    },
+    {
+      id: 16,
+      startSec: 35.0,
+      endSec: 35.8,
+      khmerText: 'អញយាយអើយ!',
+      ttsStatus: 'error',
+      autoFitStatus: 'review',
+      audioOutdated: true,
+      slotPlacementBlocked: true,
+      audioUrl: null,
+    },
+  ];
+  const plan = getEpisodeAudioPlaybackPlan({
+    seriesId: 'SS2',
+    episodeId: 'ep_4',
+    segments,
+    fullAudioUrl: '/uploads/projects/SS2/episodes/ep_4/audio/ep_4_narration_khmer.mp3?slotVerified=1',
+    audioGenerated: true,
+    audioOutdated: false,
+  });
+  assert.equal(plan.mode, 'segments');
+  assert.deepEqual(plan.reviewCueIds, [16]);
+  assert.deepEqual(
+    plan.segmentAudioUrls.map((entry) => entry.segment.id),
+    [1, 2],
+    'ready clips play cleanly while blocked/review #16 stays excluded'
+  );
+  assert.equal(
+    shouldPreferMasterNarration({
+      seriesId: 'SS2',
+      episodeId: 'ep_4',
+      segments,
+      fullAudioUrl: '/uploads/projects/SS2/episodes/ep_4/audio/ep_4_narration_khmer.mp3?slotVerified=1',
+      audioGenerated: true,
+      audioOutdated: false,
+    }),
+    false,
+    'review cues must still prevent falling back to unverified master narration'
+  );
+});
+
+test('timeline audio lifecycle keeps shared AudioContext open across remounts and resumes it on Play click', async () => {
+  const fs = await import('node:fs');
+  const syncSrc = fs.readFileSync(new URL('../components/player/usePlayerAudioSync.js', import.meta.url), 'utf8');
+  const schedSrc = fs.readFileSync(new URL('./webAudioScheduler.js', import.meta.url), 'utf8');
+  const previewSrc = fs.readFileSync(new URL('../components/player/VideoPlayerPreview.jsx', import.meta.url), 'utf8');
+  const headersSrc = fs.readFileSync(new URL('../components/timeline/TimelineTrackHeaders.jsx', import.meta.url), 'utf8');
+
+  assert.equal(syncSrc.includes('closeSharedAudioContext'), false, 'usePlayerAudioSync unmount must not close sharedAudioContext');
+  assert.ok(syncSrc.includes('sharedMediaElementSources'), 'caches MediaElementAudioSourceNode per element to avoid InvalidStateError');
+  assert.ok(/const unlockAudioContext = useCallback\(\(\) => \{[\s\S]*?getSharedAudioContext\(\)/.test(syncSrc), 'unlockAudioContext must obtain and resume shared AudioContext on Play click');
+  assert.equal(/if \(context && context === sharedAudioContext\)/.test(schedSrc), false, 'WebAudioScheduler.destroy must not close sharedAudioContext');
+  assert.ok(previewSrc.includes('!isSegmentSkipTts(s)'), 'outdatedSegmentCount must ignore skipped non-speech cues');
+  assert.ok(headersSrc.includes('bgVolume: nextBgVol') && headersSrc.includes('duckingVolume: nextBgVol'), 'Clean BGM mute toggle must sync both bgVolume and duckingVolume');
+});

@@ -387,6 +387,7 @@ test("POST /api/audio/autofit-speed enforces 1.25x cap and surfaces honest revie
     episodeNumber: 1,
     fullAudioPath: previousMaster,
     fullAudioUrl: "/uploads/old-master.mp3",
+    autoFitRuntime: { status: "review_needed", tooLongCount: 1, reviewCues: [{ id: 27, reasons: ["past_slot"] }] },
     scriptData: {
       segments: [
         { id: 26, startSec: 31.01, endSec: 32.41, audioPath: p26, audioUrl: `/uploads/projects/${seriesId}/episodes/ep_1/audio/seg_26.wav`, khmerText: "ក", voiceId: "km-KH-PisethNeural", voiceGender: "male", gender: "male", manualTextOverridden: true },
@@ -398,11 +399,21 @@ test("POST /api/audio/autofit-speed enforces 1.25x cap and surfaces honest revie
   fs.writeFileSync(path.join(seriesDir, "series.json"), JSON.stringify(seriesMeta, null, 2), "utf8");
   fs.writeFileSync(path.join(seriesDir, "episodes", "ep_1", "episode-data.json"), JSON.stringify(epData, null, 2), "utf8");
 
-  const res = await fetch(`http://127.0.0.1:${port}/api/audio/autofit-speed`, {
+  const progressUrl = `http://127.0.0.1:${port}/api/audio/autofit-progress?seriesId=${seriesId}&episodeId=ep_1`;
+  const initial = await (await fetch(progressUrl)).json();
+  assert.equal(initial.status, "completed");
+  assert.equal(initial.progress, 100);
+  assert.equal(initial.reviewNeeded, true);
+  assert.deepEqual(initial.reviewCues, epData.autoFitRuntime.reviewCues);
+  assert.match(initial.message, /#27 past_slot/);
+  const requestFit = () => fetch(`http://127.0.0.1:${port}/api/audio/autofit-speed`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ seriesId, episodeId: "ep_1", maxSpeed: 2.0, syncMasterBlocking: true }),
+    body: JSON.stringify({ seriesId, episodeId: "ep_1", maxSpeed: 2.0, syncMasterBlocking: true, disableAiAutoShorten: true }),
   });
+  const requests = await Promise.all([requestFit(), requestFit()]);
+  assert.deepEqual(requests.map(response => response.status).sort(), [200, 409]);
+  const res = requests.find(response => response.ok);
   assert.equal(res.status, 200);
   const data = await res.json();
   assert.equal(data.reviewNeeded, true);

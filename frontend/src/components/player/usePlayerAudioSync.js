@@ -51,12 +51,12 @@ import {
   syncMediaElementInnerThoughtEffect,
   disconnectMediaElementInnerThoughtEffect,
   getSharedAudioContext,
-  closeSharedAudioContext,
 } from '../../utils/webAudioScheduler';
 
 export { buildSpeakingIntervals, buildNonSpeechVocalIntervals, findIntervalAtTime };
 
 const EMPTY_VIDEO_CLIPS = [];
+const sharedMediaElementSources = new WeakMap();
 
 function getLiveSpeedPreviewSegments(segments) {
   if (!Array.isArray(segments) || segments.length === 0) return segments;
@@ -105,6 +105,19 @@ function stripUrlQueryAndOrigin(rawUrl) {
     return decodeURIComponent(withoutQuery).toLowerCase();
   } catch {
     return withoutQuery.toLowerCase();
+  }
+}
+
+function extractUrlTimestampParam(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return 0;
+  const qIdx = rawUrl.indexOf('?');
+  if (qIdx === -1) return 0;
+  try {
+    const queryPart = rawUrl.slice(qIdx + 1).split('#')[0];
+    const ts = Number(new URLSearchParams(queryPart).get('t'));
+    return Number.isFinite(ts) && ts > 0 ? ts : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -212,6 +225,7 @@ export function usePlayerAudioSync({
         )
   );
   const effectiveDemucsEnabled = Boolean(cleanBgAudioUrl);
+  const sfxPreserveIntervals = scopedLocalCleanBgObj?.sfxPreserveIntervals;
   const speakingIntervals = useMemo(
     () => (activeCleanBgmMode === 'smart'
       ? buildSpeakingIntervals(scriptData?.segments, {
@@ -220,9 +234,12 @@ export function usePlayerAudioSync({
           mergeGapSeconds: 0,
           protectNonSpeech: true,
           preferSourceTiming: true,
+          ...(Array.isArray(sfxPreserveIntervals) && sfxPreserveIntervals.length > 0
+            ? { extraProtectedIntervals: sfxPreserveIntervals }
+            : {}),
         })
       : buildSpeakingIntervals(scriptData?.segments)),
-    [audioGenerated, fullAudioUrl, scriptData?.segments, activeCleanBgmMode]
+    [audioGenerated, fullAudioUrl, scriptData?.segments, activeCleanBgmMode, sfxPreserveIntervals]
   );
 
   // Route HTMLAudioElement through a Web Audio GainNode + Peak Limiter for the 200% volume range.
@@ -268,7 +285,14 @@ export function usePlayerAudioSync({
                 g.gainNode?.disconnect();
                 g.limiter?.disconnect();
               } catch (_) {}
-              const source = ctx.createMediaElementSource(el);
+              const cachedSource = sharedMediaElementSources.get(el);
+              let source = null;
+              if (cachedSource && cachedSource.ctx === ctx && cachedSource.source) {
+                source = cachedSource.source;
+              } else {
+                source = ctx.createMediaElementSource(el);
+                sharedMediaElementSources.set(el, { ctx, source });
+              }
               const gainNode = ctx.createGain();
               const limiter = ctx.createDynamicsCompressor();
               limiter.threshold.value = -1.0;
@@ -1073,6 +1097,17 @@ export function usePlayerAudioSync({
     if (effectiveUseWebAudioRef.current && scheduler?.isSupported()) {
       scheduler.ensureContext();
     }
+    try {
+      const sharedCtx = getSharedAudioContext();
+      if (sharedCtx) {
+        if (!htmlSegmentEffectCtxRef.current || htmlSegmentEffectCtxRef.current.state === 'closed') {
+          htmlSegmentEffectCtxRef.current = sharedCtx;
+        }
+        if (sharedCtx.state === 'suspended' && typeof sharedCtx.resume === 'function') {
+          sharedCtx.resume().catch(() => {});
+        }
+      }
+    } catch (_) {}
     const segCtx = htmlSegmentEffectCtxRef.current;
     if (segCtx && segCtx.state === 'suspended' && typeof segCtx.resume === 'function') {
       segCtx.resume().catch(() => {});
@@ -1355,7 +1390,6 @@ export function usePlayerAudioSync({
         } catch (_) {}
         graphRef.current = { el: null, ctx: null, source: null, gainNode: null, limiter: null };
       }
-      try { closeSharedAudioContext()?.catch(() => {}); } catch (_) {}
     };
   }, [abortPendingSegmentLoads]);
 
@@ -1443,30 +1477,50 @@ export function usePlayerAudioSync({
           );
           const statusBase = stripUrlQueryAndOrigin(data.noVocalsUrl);
           const episodeBase = stripUrlQueryAndOrigin(validEpisodeBgm);
-          const urlDiffers = !validEpisodeBgm || (statusBase && statusBase !== episodeBase);
-          const nextUrl = urlDiffers ? appendCacheBusterToUrl(data.noVocalsUrl) : validEpisodeBgm;
+          const statusUpdatedAt = Number(data.selectiveUpdatedAt) || 0;
+          const statusVersion = data.selectiveVersion || null;
+          const episodeTs = extractUrlTimestampParam(validEpisodeBgm);
+          const selectiveVersionOrMtimeChanged = Boolean(
+            statusUpdatedAt > 0 && statusUpdatedAt > episodeTs
+          );
+          const urlDiffers = !validEpisodeBgm ||
+            Boolean(data.sfxRefreshed) ||
+            selectiveVersionOrMtimeChanged ||
+            (statusBase && statusBase !== episodeBase);
+          const nextUrl = urlDiffers
+            ? (statusUpdatedAt > 0
+                ? appendCacheBusterToUrl(data.noVocalsUrl, statusUpdatedAt)
+                : appendCacheBusterToUrl(data.noVocalsUrl))
+            : validEpisodeBgm;
+          const nextSfxPreserveIntervals = Array.isArray(data.sfxPreserveIntervals) ? data.sfxPreserveIntervals : [];
+          const nextSfxSig = JSON.stringify(nextSfxPreserveIntervals);
           if (urlDiffers) {
             console.log(
-              `[VideoPlayerPreview] 🎧 Updating clean BGM from separation-status (${statusPreset}/${statusMode}):`,
+              `[VideoPlayerPreview] 🎧 Updating clean BGM from separation-status (${statusPreset}/${statusMode}${statusVersion ? `/${statusVersion}` : ''}):`,
               nextUrl,
               validEpisodeBgm ? `(replaced stale: ${validEpisodeBgm})` : ''
             );
           } else {
             console.log(
-              `[VideoPlayerPreview] 🎧 Verified clean BGM (${statusPreset}/${statusMode}):`,
+              `[VideoPlayerPreview] 🎧 Verified clean BGM (${statusPreset}/${statusMode}${statusVersion ? `/${statusVersion}` : ''}):`,
               nextUrl
             );
           }
           setCleanBgAudio((prev) => {
             if (
               prev &&
+              !data.sfxRefreshed &&
+              !selectiveVersionOrMtimeChanged &&
               prev.videoPath === videoRefName &&
               prev.seriesId === seriesId &&
               prev.episodeId === episodeId &&
               prev.separationPreset === statusPreset &&
               prev.cleanBgmMode === statusMode &&
+              (prev.selectiveVersion || null) === statusVersion &&
+              (prev.selectiveUpdatedAt || 0) === statusUpdatedAt &&
               Boolean(prev.selectiveApplied) === Boolean(data.selectiveApplied) &&
               Boolean(prev.isLegacyStem) === Boolean(data.isLegacyStem) &&
+              (prev.sfxPreserveSig || '[]') === nextSfxSig &&
               statusBase &&
               stripUrlQueryAndOrigin(prev.url) === statusBase
             ) {
@@ -1478,10 +1532,14 @@ export function usePlayerAudioSync({
               episodeId,
               separationPreset: statusPreset,
               cleanBgmMode: statusMode,
+              selectiveVersion: statusVersion,
+              selectiveUpdatedAt: statusUpdatedAt,
               selectiveApplied: Boolean(data.selectiveApplied),
               hasPureFullStem: data.hasPureFullStem,
               isLegacyStem: Boolean(data.isLegacyStem),
               legacyStemWarning: data.legacyStemWarning || null,
+              sfxPreserveIntervals: nextSfxPreserveIntervals,
+              sfxPreserveSig: nextSfxSig,
               url: nextUrl,
             };
           });
@@ -1528,6 +1586,7 @@ export function usePlayerAudioSync({
           key: `${seriesId || ''}::${episodeId || ''}::${resolvedPreset}::${eventMode}::${stripUrlQueryAndOrigin(bustedUrl)}`,
           at: Date.now(),
         };
+        const eventSfxPreserve = Array.isArray(detail.sfxPreserveIntervals) ? detail.sfxPreserveIntervals : [];
         setCleanBgAudio({
           videoPath: videoRefName,
           seriesId,
@@ -1538,6 +1597,8 @@ export function usePlayerAudioSync({
           hasPureFullStem: detail.hasPureFullStem,
           isLegacyStem: Boolean(detail.isLegacyStem),
           legacyStemWarning: detail.legacyStemWarning || null,
+          sfxPreserveIntervals: eventSfxPreserve,
+          sfxPreserveSig: JSON.stringify(eventSfxPreserve),
           url: bustedUrl,
         });
       }

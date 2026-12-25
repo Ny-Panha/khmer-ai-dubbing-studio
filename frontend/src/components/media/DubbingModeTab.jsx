@@ -311,7 +311,13 @@ export default function DubbingModeTab({
           });
           const sData = await sRes.json().catch(() => ({}));
           if (sRes.ok && sData.success && sData.available && sData.noVocalsUrl) {
-            resultData = { success: true, noVocalsUrl: sData.noVocalsUrl };
+            resultData = {
+              success: true,
+              noVocalsUrl: sData.noVocalsUrl,
+              cleanBgmMode: sData.cleanBgmMode,
+              selectiveApplied: sData.selectiveApplied,
+              sfxPreserveIntervals: sData.sfxPreserveIntervals,
+            };
             break;
           }
           throw new Error('ការភ្ជាប់ទៅ Backend ត្រូវបានកាត់ផ្ដាច់។ សូមផ្ទៀងផ្ទាត់ Server រួចចុចម្ដងទៀត។');
@@ -324,6 +330,9 @@ export default function DubbingModeTab({
         window.dispatchEvent(new CustomEvent('demucs-separation-ready', {
           detail: {
             noVocalsUrl: resultData.noVocalsUrl,
+            cleanBgmMode: resultData.cleanBgmMode,
+            selectiveApplied: resultData.selectiveApplied,
+            sfxPreserveIntervals: Array.isArray(resultData.sfxPreserveIntervals) ? resultData.sfxPreserveIntervals : [],
             videoPath: videoRefName,
             seriesId: progressSeriesId,
             episodeId: progressEpisodeId,
@@ -1882,7 +1891,7 @@ export default function DubbingModeTab({
                 type="button"
                 onClick={() => {
                   setShowConfirmRetranslate(false);
-                  handleTriggerScript({ narratorGender, genre: selectedGenre, generationMode, customPrompt: effectiveDirectionPrompt, force: true, confirmed: true });
+                  handleTriggerScript({ narratorGender, genre: selectedGenre, generationMode, customPrompt: effectiveDirectionPrompt, force: true, confirmed: true, overwriteEditedClips: true });
                 }}
                 style={{
                   height: 36,

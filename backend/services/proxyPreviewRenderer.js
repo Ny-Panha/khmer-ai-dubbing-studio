@@ -14,6 +14,8 @@ const {
   SELECTIVE_CLEAN_BGM_FILENAME,
   isPureNonSpeechForBgm,
   extractProtectedNonSpeechIntervals,
+  readSelectiveSfxPreserveIntervals,
+  ensureSelectiveCleanBgmUpToDate,
 } = require('./selectiveCleanBgmService');
 
 // Sample the same first-covering-clip rule as timeline scrubbing. A clip named
@@ -105,7 +107,39 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   const { source, stem, clips, voices, settings } = input;
   const isCustomBgm = Boolean(settings?.enableCustomBgm && stem);
   const youtubeSafeAudio = Boolean(settings?.youtubeSafeAudio && !isCustomBgm);
-  const effectiveStem = youtubeSafeAudio ? null : stem;
+  let effectiveStem = youtubeSafeAudio ? null : stem;
+  const rawInferredSmart = Boolean(
+    effectiveStem && !isCustomBgm && path.basename(String(effectiveStem)).toLowerCase() === SELECTIVE_CLEAN_BGM_FILENAME
+  );
+  const wantsSmartUpgrade = Boolean(
+    effectiveStem &&
+    !isCustomBgm &&
+    !youtubeSafeAudio &&
+    !settings?.fightSfxOnly &&
+    String(settings?.separationPreset || '').toLowerCase() !== 'fight_sfx' &&
+    (String(settings?.cleanBgmMode || '').trim().toLowerCase() === 'smart' || rawInferredSmart)
+  );
+  if (wantsSmartUpgrade) {
+    const segsForUpgrade = Array.isArray(input.segments) && input.segments.length > 0
+      ? input.segments
+      : [
+          ...(Array.isArray(voices) ? voices : []),
+          ...(Array.isArray(input.silentSegments) ? input.silentSegments : []),
+        ];
+    try {
+      const upgraded = await ensureSelectiveCleanBgmUpToDate({
+        originalAudioPath: source,
+        bgmAudioPath: effectiveStem,
+        segments: segsForUpgrade,
+        cleanBgmMode: 'smart',
+      });
+      if (upgraded?.path && fs.existsSync(upgraded.path)) {
+        effectiveStem = upgraded.path;
+      }
+    } catch {
+      // Non-fatal: continue with existing stem
+    }
+  }
   let stemDur = 0;
   if (isCustomBgm && effectiveStem) {
     try {
@@ -205,8 +239,19 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
   const fightFilter = (mixPolicy.effectiveFightSfxOnly && level > 0.005)
     ? `${buildFightSfxAudioFilter()},`
     : '';
-  const protectedSource = Array.isArray(input.segments) && input.segments.length > 0 ? input.segments : voices;
+  const protectedSource = Array.isArray(input.segments) && input.segments.length > 0
+    ? input.segments
+    : [
+        ...(Array.isArray(voices) ? voices : []),
+        ...(Array.isArray(input.silentSegments) ? input.silentSegments : []),
+      ];
   const { protectedIntervals } = extractProtectedNonSpeechIntervals(protectedSource);
+  const sfxPreserveIntervals = (mixPolicy.isSelectiveSmart && effectiveStem && !isCustomBgm)
+    ? readSelectiveSfxPreserveIntervals(effectiveStem)
+    : [];
+  const effectiveProtectedIntervals = sfxPreserveIntervals.length > 0
+    ? [...protectedIntervals, ...sfxPreserveIntervals]
+    : protectedIntervals;
   const duckSegments = (Array.isArray(voices) ? voices : [])
     .filter(v => v && !isPureNonSpeechSegment(v) && !isPureNonSpeechForBgm(v))
     .map(v => {
@@ -227,7 +272,7 @@ async function renderProxy(input, dir, jobId, onProgress = null, isCancelled = (
     ? 'volume=0.0'
     : `${fightFilter}${buildDynamicDuckingFilter(mixPolicy.isSelectiveSmart ? protectedSource : duckSegments, duck, normal, mixPolicy.effectiveMutedClips, {
       cleanBgmMode: mixPolicy.cleanBgmMode,
-      protectedIntervals,
+      protectedIntervals: effectiveProtectedIntervals,
     })}`;
   let graph = '[0:a]' + bg + '[out]';
   if (voices.length) {

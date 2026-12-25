@@ -253,3 +253,92 @@ test('separate_vocals_stems pre-normalizes quiet audio to peak=0.999 with normal
   assert.ok(Math.abs(result.vocPeak - 0.20) < 0.01, `Vocals must rescale back to 0.25*0.8=0.20 (got ${result.vocPeak})`);
   assert.ok(Math.abs(result.instPeak - 0.05) < 0.01, `Instrumental must rescale back to 0.25*0.2=0.05 (got ${result.instPeak})`);
 });
+
+test('apply_adaptive_speech_bleed_cancellation preserves fight impacts and apply_safe_fight_sfx_rescue has zero speech leak', () => {
+  const fs = require('node:fs');
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fight_sfx_rescue_test_'));
+  const pyCode = [
+    'import json, os, sys, numpy as np, soundfile as sf',
+    `sys.path.insert(0, ${JSON.stringify(path.resolve(__dirname, '../workers'))})`,
+    'import demucs_worker as worker',
+    `root = ${JSON.stringify(tempDir)}`,
+    'sr = 44100',
+    't = np.arange(int(sr * 2.4), dtype=np.float32) / sr',
+    'rng = np.random.default_rng(42)',
+    'voc = np.zeros((len(t), 2), dtype=np.float32)',
+    'nv = np.zeros((len(t), 2), dtype=np.float32)',
+    '# Region 1 (0.2..1.0s): pure tonal speech + quiet correlated vocal bleed in no_vocals',
+    'm1 = (t >= 0.2) & (t <= 1.0)',
+    'speech1 = 0.22 * np.sin(2*np.pi*280*t[m1]) + 0.16 * np.sin(2*np.pi*560*t[m1]) + 0.10 * np.sin(2*np.pi*1120*t[m1])',
+    'voc[m1, 0] = speech1; voc[m1, 1] = speech1',
+    'nv[m1, 0] = 0.015 * speech1; nv[m1, 1] = 0.015 * speech1',
+    '# Region 2 (1.3..2.1s): simultaneous speech + sub-bass punch (55Hz) + broadband sharp percussive hits (>6kHz) leaked into vocals',
+    'm2 = (t >= 1.3) & (t <= 2.1)',
+    't2 = t[m2]',
+    'speech2 = 0.20 * np.sin(2*np.pi*520*t2)',
+    'sub_thump = 0.24 * np.sin(2*np.pi*55*t2)',
+    '# Percussive high-frequency burst pulses every 0.15s',
+    'pulse_env = ((np.mod(t2 - 1.3, 0.15) < 0.025).astype(np.float32))',
+    'hi_raw = rng.standard_normal(len(t2)).astype(np.float32)',
+    '# Simple high-pass (>5.5kHz) via second-order difference',
+    'hi_burst = np.diff(hi_raw, n=2, prepend=[0.0, 0.0]) * 0.12 * pulse_env',
+    'voc[m2, 0] = speech2 + sub_thump + hi_burst; voc[m2, 1] = voc[m2, 0]',
+    'nv[m2, 0] = 0.02 * sub_thump + 0.02 * hi_burst; nv[m2, 1] = nv[m2, 0]',
+    'voc_p = os.path.join(root, "vocals.wav")',
+    'nv_p = os.path.join(root, "nv_in.wav")',
+    'pol_p = os.path.join(root, "nv_pol.wav")',
+    'out_p = os.path.join(root, "nv_out.wav")',
+    'sf.write(voc_p, voc, sr, subtype="PCM_16")',
+    'sf.write(nv_p, nv, sr, subtype="PCM_16")',
+    'worker.apply_adaptive_speech_bleed_cancellation(nv_p, voc_p, pol_p, polish_max_freq=5000.0)',
+    'worker.apply_safe_fight_sfx_rescue(pol_p, voc_p, out_p)',
+    'a_in, _ = sf.read(nv_p, dtype="float32")',
+    'a_pol, _ = sf.read(pol_p, dtype="float32")',
+    'a_out, _ = sf.read(out_p, dtype="float32")',
+    'def band_db(sig, s, e, flo, fhi):',
+    ' seg = sig[int(s*sr):int(e*sr), 0]',
+    ' spec = np.fft.rfft(seg * np.hanning(len(seg)))',
+    ' freqs = np.fft.rfftfreq(len(seg), 1.0/sr)',
+    ' m = (freqs >= flo) & (freqs <= fhi)',
+    ' p = float(np.sqrt(np.mean(np.abs(spec[m])**2)) / max(len(seg), 1))',
+    ' return 20.0 * np.log10(max(p, 1e-12))',
+    'res = {',
+    ' "pureSpeechIn": band_db(a_in, 0.3, 0.9, 200, 3000),',
+    ' "pureSpeechPol": band_db(a_pol, 0.3, 0.9, 200, 3000),',
+    ' "pureSpeechOut": band_db(a_out, 0.3, 0.9, 200, 3000),',
+    ' "subBefore": band_db(a_pol, 1.4, 2.0, 35, 75),',
+    ' "subAfter": band_db(a_out, 1.4, 2.0, 35, 75),',
+    ' "hiBefore": band_db(a_pol, 1.4, 2.0, 5500, 14000),',
+    ' "hiAfter": band_db(a_out, 1.4, 2.0, 5500, 14000),',
+    ' "midVoiceLeakAfter": band_db(a_out, 1.4, 2.0, 450, 600),',
+    '}',
+    'print(json.dumps(res))',
+  ].join('\n');
+  let res;
+  try {
+    res = JSON.parse(execFileSync(resolvePythonBinary(), ['-c', pyCode], { encoding: 'utf8' }).trim().split(/\r?\n/).pop());
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+
+  assert.ok(
+    res.pureSpeechPol <= res.pureSpeechIn - 8.0,
+    `Expected >= 8 dB speech bleed suppression (in=${res.pureSpeechIn.toFixed(1)}, pol=${res.pureSpeechPol.toFixed(1)})`
+  );
+  assert.ok(
+    res.pureSpeechOut <= res.pureSpeechPol + 0.5,
+    `apply_safe_fight_sfx_rescue must NOT leak pure speech (pol=${res.pureSpeechPol.toFixed(1)}, out=${res.pureSpeechOut.toFixed(1)})`
+  );
+  assert.ok(
+    res.subAfter >= res.subBefore + 6.0,
+    `Expected >= 6 dB sub-bass (<85Hz) fight punch rescue (before=${res.subBefore.toFixed(1)}, after=${res.subAfter.toFixed(1)})`
+  );
+  assert.ok(
+    res.hiAfter >= res.hiBefore + 3.0,
+    `Expected >= 3 dB percussive high-impact (>5.2kHz) rescue (before=${res.hiBefore.toFixed(1)}, after=${res.hiAfter.toFixed(1)})`
+  );
+  assert.ok(
+    res.midVoiceLeakAfter < -65.0,
+    `Mid-band Chinese speech (520Hz) must NOT leak during fight rescue (got ${res.midVoiceLeakAfter.toFixed(1)} dB)`
+  );
+});

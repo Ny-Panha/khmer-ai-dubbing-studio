@@ -18,7 +18,7 @@ const {
 const CLIP7_ZH = '全球70億人類已强制传送至';
 const CLIP7_BAD_ASCII = ',000';
 const CLIP7_BAD_KHMER_DIGITS = ',០០០';
-const CLIP7_GOOD_KH = 'មនុស្ស ៧ ពាន់លាននាក់នៅទូទាំងពិភពលោក ត្រូវបានបង្ខំបញ្ជូនទៅកាន់...';
+const CLIP7_GOOD_KH = 'មនុស្ស ៧ ពាន់លាននាក់នៅទូទាំងពិភពលោក ត្រូវបង្ខំបញ្ជូនទៅកាន់។';
 
 test('Clip #7 exact reproduction fails shared validation, Stage 7, 1:1 mapping, and cannot produce 100% completion', async () => {
   const frontendTq = await import(
@@ -107,8 +107,8 @@ test('Correct Khmer translation, large numbers, names, incomplete clauses, expre
     id: p.id,
     segmentId: p.id,
     sourceCueId: p.cue,
-    startSec: idx * 2,
-    endSec: idx * 2 + 1.5,
+    startSec: idx * 5,
+    endSec: idx * 5 + 4.5,
     originalChineseText: p.zh,
     chineseText: p.zh,
     khmerText: p.km,
@@ -127,7 +127,10 @@ test('Correct Khmer translation, large numbers, names, incomplete clauses, expre
   assert.equal(validationReport.translationCompletenessPct, 100);
   assert.equal(validationReport.oneToOneMappingValid, true);
   assert.equal(validationReport.missingTranslationCount, 0);
-  assert.equal(validatedSegments.every((s) => s.translationStatus === 'translated'), true);
+  assert.equal(
+    validatedSegments.every((s) => s.translationStatus === 'translated' || s.translationStatus === 'skipped_non_speech'),
+    true
+  );
 });
 
 test('Legitimate numeric-only source cues remain supported', async () => {

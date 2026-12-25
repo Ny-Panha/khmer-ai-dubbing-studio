@@ -9,7 +9,6 @@ const {
 const { saveVerifiedChineseSrt } = require('./stages/stage3_extractChineseSubtitles');
 const { restoreScriptCorrections, applyFastVoiceEvidence } = require('./fastScriptVoice');
 const { scriptCompletionDetails } = require('./scriptReview');
-const { enrichCuesWithAcousticPitch } = require('./stages/stage4_analyzeDialogueAudio');
 const { generateModeSpecificScript } = require('./stages/stage6_generateModeSpecificScript');
 const { translateAndValidateKhmer } = require('./stages/stage7_translateAndValidateKhmer');
 const { validateSubtitleTiming } = require('./stages/stage8_validateSubtitleTiming');
@@ -24,10 +23,16 @@ const {
   resolveOpenAIPrimaryModel,
   extractAllOpenAIKeys,
 } = require('../openaiClientService');
+const {
+  createSmartMuse4AIClient,
+  isMuse4AIConfigured,
+  MUSE4AI_QUOTA_NOTE,
+} = require('../muse4aiClientService');
 const { isFlashLiteModel } = require('../geminiModelCatalog');
 const {
   validateKhmerTranslationQuality,
   alignAcknowledgmentGenderToSegment,
+  getSegmentChineseText,
 } = require('../../utils/translationQuality');
 const {
   deduplicateMergedSegments,
@@ -42,17 +47,70 @@ function alignAcknowledgmentGenderToSegmentVoice(segments = []) {
   return segments;
 }
 
-async function loadExistingEpisodeSegments(seriesId, episodeId, override = null) {
-  if (Array.isArray(override)) return override;
-  if (!seriesId || !episodeId) return [];
+async function loadExistingEpisodeContext(seriesId, episodeId, override = null) {
+  if (Array.isArray(override)) return { segments: override, castRegistry: [] };
+  if (!seriesId || !episodeId) return { segments: [], castRegistry: [] };
   try {
     const { readEpisodeMetadataAsync } = require('../episodeService');
     const existingEp = await readEpisodeMetadataAsync(seriesId, episodeId, { skipDiskHydration: true });
-    return Array.isArray(existingEp?.scriptData?.segments) ? existingEp.scriptData.segments : [];
+    const rawCast = existingEp?.scriptData?.castRegistry
+      || existingEp?.scriptData?.speakerRegistry
+      || existingEp?.speakerRegistry
+      || [];
+    return {
+      segments: Array.isArray(existingEp?.scriptData?.segments) ? existingEp.scriptData.segments : [],
+      castRegistry: Array.isArray(rawCast) ? rawCast : Object.values(rawCast || {}),
+    };
   } catch (err) {
     console.warn(`[FillMissing] Could not load existing segments for ${seriesId}/${episodeId}:`, err.message);
-    return [];
+    return { segments: [], castRegistry: [] };
   }
+}
+
+async function loadExistingEpisodeSegments(seriesId, episodeId, override = null) {
+  const ctx = await loadExistingEpisodeContext(seriesId, episodeId, override);
+  return ctx.segments;
+}
+
+function buildStage6CastRegistry(explicitCast, seriesGlossary, mergedSpeakerMap, epCast = []) {
+  const toList = (val) => (Array.isArray(val) ? val : (val && typeof val === 'object' ? Object.values(val) : []));
+  const combined = [
+    ...toList(explicitCast),
+    ...toList(seriesGlossary?.characters),
+    ...toList(mergedSpeakerMap),
+    ...toList(epCast),
+  ];
+  const seen = new Set();
+  const out = [];
+  for (const entry of combined) {
+    if (!entry || typeof entry !== 'object') continue;
+    const key = String(entry.speakerId || entry.id || entry.characterId || entry.name || entry.speakerName || entry.khmerName || '').trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(entry);
+  }
+  return out;
+}
+
+// A prior AI line is context only. Never mark it translated or reuse it by row number.
+function withCurrentKhmer(cues, previous) {
+  if (!previous.length) return cues;
+  const text = cue => String(cue.khmerTranslatedText || cue.khmerText || cue.khmer || cue.textKh || '').trim();
+  const bySource = new Map();
+  for (const old of previous) {
+    const source = getSegmentChineseText(old);
+    if (!source || !text(old)) continue;
+    if (!bySource.has(source)) bySource.set(source, []);
+    bySource.get(source).push(old);
+  }
+  return cues.map(cue => {
+    if (cue.currentKhmer || text(cue)) return cue;
+    const candidates = bySource.get(getSegmentChineseText(cue)) || [];
+    const exact = candidates.filter(old => cue.sourceCueId && old.sourceCueId === cue.sourceCueId);
+    const matches = exact.length ? exact : candidates.filter(old =>
+      Math.abs((old.ocrStartSec ?? old.startSec) - (cue.ocrStartSec ?? cue.startSec)) <= 0.75);
+    return matches.length === 1 ? { ...cue, currentKhmer: text(matches[0]) } : cue;
+  });
 }
 
 function resolveSemanticDedupModel(stage6AiClient, stage6ModelName) {
@@ -183,7 +241,7 @@ function saveVerifiedChineseSrtCheckpoint(episodeDir, segments = []) {
 }
 
 /**
- * Enrich extracted cues with acoustic F0 pitch and run multimodal Speaker ID (skipped in Mode B Recap).
+ * Run multimodal Speaker ID after placement (skipped in Mode B Recap).
  */
 async function enrichAndIdentifySpeakers({
   cues = [],
@@ -210,9 +268,8 @@ async function enrichAndIdentifySpeakers({
   let speakerIdentificationCalls = 0;
   let speakerIdentificationStats = null;
   let nextSeriesSpeakerMap = seriesSpeakerMap;
-  let acousticMs = 0;
+  const acousticMs = 0;
   let speakerIdMs = 0;
-  const f0Start = Date.now();
 
   if (effectiveMode === GENERATION_MODES.FAST_OCR || !videoPath || !Array.isArray(updatedCues) || updatedCues.length === 0) {
     return {
@@ -227,11 +284,6 @@ async function enrichAndIdentifySpeakers({
   }
 
   try {
-    const pitchStart = Date.now();
-    const pitchOpts = durationSec > 0 ? { startOffsetSec, durationSec, signal } : { signal };
-    await enrichCuesWithAcousticPitch(videoPath, updatedCues, pitchOpts);
-    acousticMs = Date.now() - pitchStart;
-
     if (effectiveMode !== GENERATION_MODES.MODE_B_RECAP) {
       const spkStart = Date.now();
       const spkRes = await identifySpeakersForCues({
@@ -269,7 +321,7 @@ async function enrichAndIdentifySpeakers({
 
   } catch (err) {
     if (err?.name === 'AbortError' || signal?.aborted) throw err;
-    console.warn(`[${logContext}] Speaker/Pitch notice:`, err.message);
+    console.warn(`[${logContext}] Speaker ID notice:`, err.message);
   }
 
   return {
@@ -279,7 +331,7 @@ async function enrichAndIdentifySpeakers({
     runningSeriesSpeakerMap: nextSeriesSpeakerMap,
     acousticMs,
     speakerIdMs,
-    f0DurationMs: Date.now() - f0Start,
+    f0DurationMs: 0,
   };
 }
 
@@ -304,6 +356,10 @@ async function finalizeOcrOnlySrtPipeline({
   totalTimeMs = 0,
   genre = 'auto',
   totalChunks = null,
+  force = false,
+  forceRegen = false,
+  confirmed = false,
+  overwriteEditedClips = undefined,
   fillMissing = false,
   autoDeduplicate = undefined,
   existingSegmentsOverride = null,
@@ -312,6 +368,11 @@ async function finalizeOcrOnlySrtPipeline({
   report,
 }) {
   const isFillMissing = Boolean(fillMissing);
+  const allowOverwriteEditedClips = !isFillMissing && (
+    overwriteEditedClips !== undefined
+      ? Boolean(overwriteEditedClips)
+      : Boolean(force || forceRegen || confirmed)
+  );
   const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
   const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
   const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
@@ -377,6 +438,7 @@ async function finalizeOcrOnlySrtPipeline({
     generationMode: hasPreservedKhmer ? undefined : 'ocr_only',
     status: hasPreservedKhmer ? 'translated' : 'ocr_ready',
     fillMissingMergeInfo: fillMissingReport,
+    overwriteEditedClips: allowOverwriteEditedClips,
     jobId: jobId || ingestResult?.jobId,
   });
 
@@ -407,10 +469,13 @@ async function finalizeStages6To10AndPersist({
   customPrompt = '',
   narratorGender = 'male',
   seriesGlossary = {},
+  castRegistry = null,
   runningSeriesSpeakerMap = {},
   genre = 'auto',
   force = false,
   forceRegen = false,
+  confirmed = false,
+  overwriteEditedClips = undefined,
   fillMissing = false,
   autoDeduplicate = undefined,
   existingSegmentsOverride = null,
@@ -423,6 +488,8 @@ async function finalizeStages6To10AndPersist({
   seriesId = 'series_default',
   episodeId = 'ep_1',
   verifiedChineseSrtPath = null,
+  timingReport = null,
+  subtitleMerge = null,
   ocrUsage = { requests: 0, promptTokens: 0, outputTokens: 0, totalTokens: 0 },
   ocrTotalFrames = 0,
   ocrVerifiedFrames = 0,
@@ -441,14 +508,16 @@ async function finalizeStages6To10AndPersist({
   report,
 }) {
   // Stage 6: Generate Mode Specific Script
+  const resolvedProvider = resolveTranslationProvider({
+    requestedProvider: translationProvider,
+    openaiKeyInput: openaiApiKey,
+  });
   report(
     'generateModeSpecificScript',
     stage6Progress,
     mode === GENERATION_MODES.MODE_B_RECAP
       ? 'កំពុងតែងនិពន្ធសម្រាយសាច់រឿងបែបកុនភាគខ្មែរ (Mode B Recap)...'
-      : (mode === GENERATION_MODES.FAST_OCR
-        ? '⚡ កំពុងបកប្រែពាក្យសន្ទនា Subtitle ចិន ➡️ ខ្មែរ ភ្លាមៗ (Fast OCR)...'
-        : 'កំពុងបកប្រែពាក្យសន្ទនាតាមបន្ទាត់ចិនដើម ១០០% (Mode A Faithful Dialogue)...')
+      : `4 ${resolvedProvider === 'muse4ai' ? 'Muse4AI @translator' : resolvedProvider === 'openai' ? 'OpenAI' : 'Gemini'} Khmer`
   );
 
   const mergedSpeakerMap = {
@@ -460,32 +529,41 @@ async function finalizeStages6To10AndPersist({
     seriesSpeakerMap: mergedSpeakerMap,
   };
 
-  const resolvedProvider = resolveTranslationProvider({
-    requestedProvider: translationProvider,
-    openaiKeyInput: openaiApiKey,
-  });
-  const openaiKeys = extractAllOpenAIKeys(openaiApiKey);
-  const canUseOpenAI = resolvedProvider === 'openai' && openaiKeys.length > 0 && (
-    String(translationProvider || '').toLowerCase() === 'openai' ||
-    String(translationProvider || '').toLowerCase() === 'gpt' ||
-    !aiClient ||
-    Boolean(aiClient.pool)
-  );
-  if (String(translationProvider || '').toLowerCase() === 'openai' && openaiKeys.length === 0) {
+  const canUseMuse4AI = resolvedProvider === 'muse4ai';
+  const canUseOpenAI = resolvedProvider === 'openai';
+  if (canUseOpenAI && !extractAllOpenAIKeys(openaiApiKey).length) {
     throw new Error('OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)');
   }
-  const stage6AiClient = canUseOpenAI ? createSmartOpenAIClient(openaiApiKey) : aiClient;
-  const stage6ModelName = canUseOpenAI ? resolveOpenAIPrimaryModel(modelName) : modelName;
-  if (canUseOpenAI) {
+  if (canUseMuse4AI && !isMuse4AIConfigured()) {
+    throw new Error('MUSE4AI_API_KEY មិនទាន់បានកំណត់ក្នុង backend/.env ទេ');
+  }
+  const stage6AiClient = canUseMuse4AI
+    ? createSmartMuse4AIClient({ employee: 'translator', disableGeminiFallback: true })
+    : (canUseOpenAI ? createSmartOpenAIClient(openaiApiKey) : aiClient);
+  const stage6ModelName = canUseMuse4AI
+    ? `muse4ai:@${stage6AiClient.employee}`
+    : (canUseOpenAI ? resolveOpenAIPrimaryModel(modelName) : modelName);
+  if (canUseMuse4AI) {
+    console.log(`[${logContext}] 🤖 Stage 6 Auto-Translation routed to Muse4AI @${stage6AiClient.employee} (keys=${stage6AiClient.keysCount}, fallback=disabled). ${MUSE4AI_QUOTA_NOTE}`);
+  } else if (canUseOpenAI) {
     console.log(`[${logContext}] 🤖 Stage 6 Auto-Translation routed to OpenAI GPT (${stage6ModelName})`);
   }
 
   const fast = mode === GENERATION_MODES.FAST_OCR;
-  const previous = fast ? await loadExistingEpisodeSegments(
+  const isFillMissing = Boolean(fillMissing);
+  const allowOverwriteEditedClips = !isFillMissing && (
+    overwriteEditedClips !== undefined
+      ? Boolean(overwriteEditedClips)
+      : Boolean(force || forceRegen || confirmed)
+  );
+  const existingCtx = mode !== GENERATION_MODES.MODE_B_RECAP ? await loadExistingEpisodeContext(
     ingestResult?.seriesId || jobSeriesId || seriesId,
     ingestResult?.episodeId || jobEpisodeId || episodeId, existingSegmentsOverride
-  ) : [];
-  if (fast) reconciledSegments = restoreScriptCorrections(reconciledSegments, previous);
+  ) : { segments: [], castRegistry: [] };
+  const previous = existingCtx.segments;
+  const stage6CastRegistry = buildStage6CastRegistry(castRegistry, stage6Glossary, mergedSpeakerMap, existingCtx.castRegistry);
+  if (fast && !allowOverwriteEditedClips) reconciledSegments = restoreScriptCorrections(reconciledSegments, previous);
+  reconciledSegments = withCurrentKhmer(reconciledSegments, previous);
 
   const stage6Start = Date.now();
   const stage6ProgressCeiling = Math.max(stage6Progress, 84);
@@ -499,6 +577,7 @@ async function finalizeStages6To10AndPersist({
     userDirection: customPrompt,
     narratorGender,
     seriesGlossary: stage6Glossary,
+    castRegistry: stage6CastRegistry,
     seriesId: ingestResult?.seriesId,
     episodeId: ingestResult?.episodeId,
     genre,
@@ -530,6 +609,7 @@ async function finalizeStages6To10AndPersist({
     fastOcr: fast,
     sourceCues: mode === GENERATION_MODES.MODE_B_RECAP ? null : reconciledSegments,
     mode: scriptResult.mode,
+    genre: scriptResult.detectedGenre || scriptResult.genre || genre,
   });
   const stage7ValidationMs = Date.now() - stage7Start;
 
@@ -548,7 +628,7 @@ async function finalizeStages6To10AndPersist({
   let finalizedSegments = timingRes.timedSegments;
 
   // Canonical Speaker Registry Sync on freshly scanned segments (before merging, so existing segments stay untouched)
-  if (fast) finalizedSegments = restoreScriptCorrections(finalizedSegments, previous);
+  if (fast && !allowOverwriteEditedClips) finalizedSegments = restoreScriptCorrections(finalizedSegments, previous);
   const syncResult = syncSegmentsWithSpeakerRegistry(finalizedSegments, {
     seriesSpeakerMap: mergedSpeakerMap,
   });
@@ -561,7 +641,6 @@ async function finalizeStages6To10AndPersist({
   let speakerRegistry = fast ? buildSpeakerRegistry(finalizedSegments) : syncResult.speakerRegistry || {};
   let speakers = fast ? Object.values(speakerRegistry) : syncResult.speakers || [];
 
-  const isFillMissing = Boolean(fillMissing);
   const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
   const resolvedSeriesId = ingestResult?.seriesId || jobSeriesId || seriesId;
   const resolvedEpisodeId = ingestResult?.episodeId || jobEpisodeId || episodeId;
@@ -573,8 +652,8 @@ async function finalizeStages6To10AndPersist({
     seriesId: resolvedSeriesId,
     episodeId: resolvedEpisodeId,
     existingSegmentsOverride,
-    aiClient: stage6AiClient,
-    modelName: stage6ModelName,
+    aiClient: canUseMuse4AI ? null : stage6AiClient,
+    modelName: canUseMuse4AI ? null : stage6ModelName,
     semanticEquivalenceFn,
     signal,
     report,
@@ -673,12 +752,17 @@ async function finalizeStages6To10AndPersist({
       translateSec: Number(((stage6ScriptMs || 0) / 1000).toFixed(2)),
       validateSec: Number((((stage7ValidationMs || 0) + (stage8TimingMs || 0)) / 1000).toFixed(2)),
     },
-    geminiCalls: combinedUsage.totalRequests,
+    geminiCalls: combinedUsage.totalRequests - (transUsage.muse4aiRequests || 0),
+    ...(canUseMuse4AI ? { muse4aiCalls: transUsage.muse4aiRequests || 0 } : {}),
     ocrCalls: combinedUsage.ocrRequests,
     speakerIdCalls: combinedUsage.speakerIdentificationRequests,
     translationCalls: combinedUsage.translationRequests,
     retryCount: stageRetryCount,
     cooldownCount: stageCooldownCount,
+    requestedProvider: resolvedProvider,
+    providerUsed: scriptResult?.providerUsed || resolvedProvider,
+    ...(scriptResult?.fallbackUsed ? { fallbackUsed: true, fallbackReasons: scriptResult.fallbackReasons || [] } : {}),
+    ...(scriptResult?.museStats ? { museStats: scriptResult.museStats } : {}),
   };
   const timingSummaryLine =
     `[Step1 Timing] mode=${step1Timing.modeLabel} | total=${step1Timing.totalSec.toFixed(1)}s` +
@@ -688,7 +772,8 @@ async function finalizeStages6To10AndPersist({
     (isFastScriptMode ? '' : ` | Acoustic=${step1Timing.stages.acousticSec.toFixed(1)}s` +
     ` | SpeakerID=${step1Timing.stages.speakerIdSec.toFixed(1)}s`) +
     ` | Translate=${step1Timing.stages.translateSec.toFixed(1)}s` +
-    ` | GeminiCalls=${step1Timing.geminiCalls} (OCR=${step1Timing.ocrCalls}, SpkID=${step1Timing.speakerIdCalls}, Trans=${step1Timing.translationCalls})` +
+    ` | GeminiCalls=${step1Timing.geminiCalls} (OCR=${step1Timing.ocrCalls}, SpkID=${step1Timing.speakerIdCalls}, Trans=${step1Timing.translationCalls - (step1Timing.muse4aiCalls || 0)})` +
+    (canUseMuse4AI ? ` | Muse4AICalls=${step1Timing.muse4aiCalls}` : '') +
     ` | Retries=${step1Timing.retryCount} | Cooldowns=${step1Timing.cooldownCount}`;
   console.log(timingSummaryLine);
   report('step1Timing', 99, timingSummaryLine);
@@ -734,6 +819,8 @@ async function finalizeStages6To10AndPersist({
     mode: scriptResult.mode,
     generationMode: mode,
     step1Timing,
+    ...(subtitleMerge ? { subtitleMerge } : {}),
+    ...(timingReport ? { speechPlacement: timingReport } : {}),
     genre: scriptResult.genre || genre,
     detectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
     summary: scriptResult.summary,
@@ -756,7 +843,13 @@ async function finalizeStages6To10AndPersist({
       jobId: jobId || ingestResult.jobId,
       seriesId: ingestResult.seriesId,
       episodeId: ingestResult.episodeId,
-      modelUsed: modelName,
+      modelUsed: scriptResult?.modelUsed || stage6ModelName || modelName,
+      requestedTranslationProvider: resolvedProvider,
+      translationProviderUsed: scriptResult?.providerUsed || resolvedProvider,
+      fallbackUsed: Boolean(scriptResult?.fallbackUsed),
+      ...(scriptResult?.fallbackReasons?.length ? { fallbackReasons: scriptResult.fallbackReasons } : {}),
+      ...(scriptResult?.museStats ? { museStats: scriptResult.museStats } : {}),
+      ...(canUseMuse4AI ? { quotaNote: MUSE4AI_QUOTA_NOTE } : {}),
       ocrEngineMode,
       usage: combinedUsage,
       verifiedChineseSrtPath,
@@ -805,16 +898,19 @@ async function finalizeStages6To10AndPersist({
     seriesDetectedGenre: scriptResult.detectedGenre || scriptResult.genre || genre,
     seriesSpeakerMap: updatedSeriesSpeakerMap,
     fillMissingMergeInfo: fillMissingReport,
+    overwriteEditedClips: allowOverwriteEditedClips,
     jobId: jobId || ingestResult?.jobId,
   });
   console.log(`[${logContext}] ✅ Persisted ${persistRes.savedCount} script segments atomically to series.json for ${persistRes.episodeId} (status=${pipelineFinalStatus})`);
 
   if (jobId) {
-    const completeMsg = isFillMissing && fillMissingReport
+    const completion = isFillMissing && fillMissingReport
       ? `Fill Missing completed (${step1Timing.modeLabel} · ${step1Timing.totalSec.toFixed(1)}s): ${finalizedSegments.length} segments (kept ${fillMissingReport.keptExistingCount}, +${fillMissingReport.addedCount} added, -${fillMissingReport.removedDuplicatesCount} duplicates removed).`
       : (totalChunks != null
         ? `${step1Timing.modeLabel} completed in ${step1Timing.totalSec.toFixed(1)}s (${finalizedSegments.length} segments across ${totalChunks} chunks).`
         : `${step1Timing.modeLabel} completed in ${step1Timing.totalSec.toFixed(1)}s (${finalizedSegments.length} segments).`);
+    const timingSummary = timingReport && `ASR ${timingReport.matched}/${timingReport.total} · Review ${timingReport.reviewCount}`;
+    const completeMsg = [completion, subtitleMerge?.message, timingSummary].filter(Boolean).join(' • ');
     updateJob(jobId, {
       status: pipelineFinalStatus,
       progress: isPipelineComplete ? 100 : 99,

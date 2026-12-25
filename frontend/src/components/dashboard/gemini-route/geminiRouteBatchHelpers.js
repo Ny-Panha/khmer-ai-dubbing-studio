@@ -140,6 +140,7 @@ export function buildGenerationJobPayload({
     customPrompt: customDirection,
     force: force === true,
     confirmed: force === true,
+    overwriteEditedClips: force === true,
     genre: dramaGenre,
     narratorGender,
     translationProvider,

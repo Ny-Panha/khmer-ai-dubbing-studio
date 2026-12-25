@@ -6,25 +6,24 @@ const { generateModeSpecificScript } = require('../services/pipeline/stages/stag
 
 const stage6File = path.resolve(__dirname, '../services/pipeline/stages/stage6_generateModeSpecificScript.js');
 const stage6Source = fs.readFileSync(stage6File, 'utf8');
+const dialoguePromptFile = path.resolve(__dirname, '../services/dialoguePrompt.js');
+const dialoguePromptSource = fs.readFileSync(dialoguePromptFile, 'utf8');
+const { buildCompactSpokenRules, SKILL_PREFIX } = require('../services/dialoguePrompt');
 
 describe('Stage 6 Khmer Translation Quality Rules (Anti-Translationese)', () => {
-  it('1. Static audit: Mode A prompt includes RULE 1 (degree words), RULE 2 (explicit subject), and RULE 3 (natural single-marker questions) without removing existing rules', () => {
-    // New rules present
-    assert.ok(stage6Source.includes('RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ'), 'Mode A must define RULE 1 for degree words');
-    assert.ok(stage6Source.includes('一点/有点') && stage6Source.includes('បន្តិច / ល្មមៗ'), 'RULE 1 must map 一点/有点 to បន្តិច/ល្មមៗ');
-    assert.ok(stage6Source.includes('很/非常') && stage6Source.includes('更 (កាន់តែ)'), 'RULE 1 must cover 很/非常 and 更');
-    assert.ok(stage6Source.includes('RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់'), 'Mode A must define RULE 2 for explicit subject');
-    assert.ok(stage6Source.includes('舍不得'), 'RULE 2 must include 舍不得 subject disambiguation');
-    assert.ok(stage6Source.includes('RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ'), 'Mode A must define RULE 3 for natural Khmer questions');
-    assert.ok(stage6Source.includes('难道...吗') && stage6Source.includes('ទេ?') && stage6Source.includes('មែនទេ?'), 'RULE 3 must enforce single spoken Khmer question marker');
-    assert.ok(stage6Source.includes('ឬមួយ...') && stage6Source.includes('ឬក៏អ្វី?'), 'RULE 3 must explicitly forbid stacking ឬមួយ with ឬក៏អ្វី?');
+  it('1. Static audit: Mode A delegates to shared dialoguePrompt with degree words, explicit pronouns, natural single-marker questions, and 1:1 cue mapping', () => {
+    assert.ok(stage6Source.includes('buildDialoguePrompt'), 'Mode A must use shared dialoguePrompt.js');
+    assert.ok(dialoguePromptSource.includes(SKILL_PREFIX), 'Shared dialoguePrompt must define exact SKILL_PREFIX');
 
-    // Existing rules preserved intact
-    assert.ok(stage6Source.includes('MANDATORY PRE-TRANSLATION CAST REGISTRY'), 'Existing Rule 1 preserved');
-    assert.ok(stage6Source.includes('COMPACT & PUNCHY SUBTITLE STYLE'), 'Existing Rule 2 preserved');
-    assert.ok(stage6Source.includes('<= 5.5 syllables/sec'), 'Existing lip-sync rule preserved');
-    assert.ok(stage6Source.includes('THE SOLE TRANSLATION TARGET'), 'Existing source-vs-context rule preserved');
-    assert.ok(stage6Source.includes('STRICT CLAUSE BOUNDARY & ANTI-DUPLICATION'), 'Existing Rule 8 preserved');
+    const rules = buildCompactSpokenRules(false);
+    assert.ok(rules.includes('keep degree words and the real meaning'), 'Shared rules must keep degree words');
+    assert.ok(rules.includes('Pronoun direction NEVER swaps'), 'Shared rules must preserve explicit subject/pronoun direction');
+    assert.ok(rules.includes('NEVER drop pronouns, negation, key nouns, emotion, quantity or units'), 'Shared rules must prohibit dropping pronouns/negation/meaning');
+    assert.ok(rules.includes('One question marker only'), 'Shared rules must enforce natural single-marker questions');
+    assert.ok(rules.includes('Banned question endings'), 'Shared rules must ban bookish question endings');
+    assert.ok(rules.includes('1 cue in = 1 cue out'), '1:1 cue mapping preserved');
+    assert.ok(rules.includes('Translate ONLY the target source'), 'Source-vs-context boundary preserved');
+    assert.ok(rules.includes('maxKhmerChars'), 'Char budget from slotSec preserved');
   });
 
   it('2. Static audit: Mode B recap prompt also enforces degree words, explicit subject, and natural Khmer questions', () => {
@@ -71,8 +70,9 @@ describe('Stage 6 Khmer Translation Quality Rules (Anti-Translationese)', () => 
     });
 
     assert.equal(result.scriptSegments.length, 2, '1:1 segment count must hold');
-    assert.ok(capturedPrompt.includes('RULE 1 — រក្សាពាក្យកម្រិត និងបរិមាណ'), 'Prompt sent to Gemini includes RULE 1');
-    assert.ok(capturedPrompt.includes('RULE 2 — បញ្ជាក់ប្រធានឱ្យច្បាស់'), 'Prompt sent to Gemini includes RULE 2');
-    assert.ok(capturedPrompt.includes('RULE 3 — សំណួរភាសាខ្មែរធម្មជាតិ'), 'Prompt sent to Gemini includes RULE 3');
+    assert.ok(capturedPrompt.startsWith(SKILL_PREFIX), 'Prompt sent to Gemini starts with shared SKILL_PREFIX');
+    assert.ok(capturedPrompt.includes('keep degree words and the real meaning'), 'Prompt includes degree-word rule');
+    assert.ok(capturedPrompt.includes('Pronoun direction NEVER swaps'), 'Prompt includes explicit subject/pronoun rule');
+    assert.ok(capturedPrompt.includes('One question marker only'), 'Prompt includes natural single-marker question rule');
   });
 });

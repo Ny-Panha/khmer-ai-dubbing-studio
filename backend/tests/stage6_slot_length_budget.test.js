@@ -26,8 +26,8 @@ const { translateAndValidateKhmer } = require('../services/pipeline/stages/stage
 const { spokenKhmerIssue } = require('../services/pipeline/spokenKhmer');
 const { GENERATION_MODES } = require('../services/pipeline/pipelineTypes');
 
-test('1. Duration budget formula aligns 13 ch/s target with empirical EP6 <=1.25x Edge TTS ceiling', () => {
-  // Rule 5 prompt target stays exact (13 ch/s clamped to [6, 78])
+test('1. Duration budget formula aligns 15 ch/s shared computeDialogueBudget with empirical Edge TTS maxFit helper', () => {
+  // Legacy Rule 5 prompt helper stays exact (13 ch/s clamped to [6, 78])
   assert.equal(computeHardKhmerCharBudget(0.44), 6);
   assert.equal(computeHardKhmerCharBudget(0.72), 9);
   assert.equal(computeHardKhmerCharBudget(0.96), 12);
@@ -35,8 +35,7 @@ test('1. Duration budget formula aligns 13 ch/s target with empirical EP6 <=1.25
   assert.equal(computeHardKhmerCharBudget(2.05), 27);
   assert.equal(computeHardKhmerCharBudget(6.0), 78);
 
-  // Empirical EP6 fit ceiling (natDur = 0.164 + 0.0628 * len) catches overflowing EP6 lines
-  // while allowing comfortable <=1.18x lines without pointless retries.
+  // Shared Stage 6 slot budget uses computeDialogueBudget (15 ch/s, min 6 chars, zero word count)
   const overflowingEp6Cases = [
     { id: 1, dur: 2.05, chars: 55 },
     { id: 2, dur: 1.68, chars: 49 },
@@ -48,7 +47,9 @@ test('1. Duration budget formula aligns 13 ch/s target with empirical EP6 <=1.25
   ];
   for (const c of overflowingEp6Cases) {
     const budget = computeKhmerSlotBudget(c.dur);
+    assert.equal(budget.maxKhmerWords, undefined);
     assert.equal(budget.hardMaxKhmerChars, budget.maxKhmerChars);
+    assert.equal(budget.maxKhmerChars, Math.max(6, Math.round(c.dur * 15)));
     assert.ok(budget.maxFitKhmerChars >= budget.maxKhmerChars);
     assert.ok(
       c.chars > budget.maxFitKhmerChars,
@@ -57,7 +58,7 @@ test('1. Duration budget formula aligns 13 ch/s target with empirical EP6 <=1.25
   }
 
   const fittingEp6Cases = [
-    { id: 11, dur: 1.86, chars: 31 },
+    { id: 11, dur: 1.86, chars: 28 },
     { id: 17, dur: 0.80, chars: 11 },
     { id: 21, dur: 0.75, chars: 9 },
     { id: 26, dur: 1.41, chars: 18 },
@@ -96,7 +97,7 @@ test('1. Duration budget formula aligns 13 ch/s target with empirical EP6 <=1.25
   assert.ok(ep33Text.length > ep33Fit, `EP6 #33 (${ep33Text.length}ch/1.14s) must exceed maxFit=${ep33Fit}`);
 });
 
-test('7. Retry promotes working Flash-Lite model and still runs Round 2 after one slice hits 503/timeout', async () => {
+test('7. Shared repair promotes working Flash-Lite model and cascades cleanly when one repair chunk hits 503', async () => {
   const cues = Array.from({ length: 27 }, (_, idx) => ({
     id: idx + 1,
     segmentId: idx + 1,
@@ -106,16 +107,14 @@ test('7. Retry promotes working Flash-Lite model and still runs Round 2 after on
     duration: 0.8,
     originalChineseText: `第${idx + 1}句`,
   }));
-  const retryRoundsSeen = [];
-  const modelsSeenInRound2 = [];
-  let inRound2 = false;
-  let r1BatchCalls = 0;
+  const repairModelsSeen = [];
+  let repairChunk2FailedOnce = false;
 
   const mockAiClient = {
     models: {
       generateContent: async ({ model, contents }) => {
         const prompt = String(contents[0] || '');
-        if (!prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+        if (!prompt.includes('RETRY REPAIR:')) {
           // Batch 1 succeeds on 3.1-flash-lite; 3.5-flash-lite returns 503
           if (model === 'gemini-3.5-flash-lite') {
             throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
@@ -130,42 +129,20 @@ test('7. Retry promotes working Flash-Lite model and still runs Round 2 after on
                 sourceCueId: item.sourceCueId,
                 speaker: 'តួឯកស្រី',
                 gender: 'female',
-                // 26ch > maxFit(0.8)=13
+                // 26ch > maxKhmerChars(0.8)=12
                 khmerText: 'ហ៊ឹស ក្រៅពីហ្នឹងមានអ្នកណា!',
               })),
             }),
           };
         }
-        const bMatch = prompt.match(/Retry Batch (\d+)\/(\d+)\):\n([^\n]+)\n\nReturn JSON ONLY/);
-        const bNum = bMatch ? Number(bMatch[1]) : 1;
-        const bTotal = bMatch ? Number(bMatch[2]) : 1;
-        const items = bMatch ? JSON.parse(bMatch[3]) : [];
-        if (bNum === 1 && r1BatchCalls === 0) {
-          r1BatchCalls++;
-          retryRoundsSeen.push(`r1_b${bNum}/${bTotal}:${model}`);
-          // Shorten first 20 to fit, leave 5 partially shortened (still > 13)
-          return {
-            text: JSON.stringify({
-              segments: items.map((item, i) => ({
-                index: item.index,
-                segmentId: item.segmentId,
-                sourceCueId: item.sourceCueId,
-                speaker: 'តួឯកស្រី',
-                gender: 'female',
-                khmerText: i < 20 ? 'អ្នកណា?' : 'ក្រៅពីហ្នឹងមានអ្នកណា?',
-              })),
-            }),
-          };
-        }
-        if (r1BatchCalls === 1 && bNum === 2) {
-          // Tail slice hits 503/timeout on every model -> must NOT abort Round 2!
-          retryRoundsSeen.push(`r1_b2_fail:${model}`);
-          if (model === 'gemini-3.6-flash') inRound2 = true;
+        repairModelsSeen.push(model);
+        const match = prompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch (\d+)\):\n([^\n]+)\n\nReturn JSON ONLY/);
+        const bNum = match ? Number(match[1]) : 1;
+        const items = match ? JSON.parse(match[2]) : [];
+        if (bNum === 2 && !repairChunk2FailedOnce) {
+          repairChunk2FailedOnce = true;
           throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
         }
-        inRound2 = true;
-        modelsSeenInRound2.push(model);
-        retryRoundsSeen.push(`r2:${model}`);
         return {
           text: JSON.stringify({
             segments: items.map((item) => ({
@@ -193,8 +170,8 @@ test('7. Retry promotes working Flash-Lite model and still runs Round 2 after on
     retryDelayMs: 0,
   });
 
-  assert.equal(inRound2, true, `Expected Round 2 to run after tail slice 503; saw ${retryRoundsSeen.join(', ')}`);
-  assert.equal(modelsSeenInRound2[0], 'gemini-3.1-flash-lite', `Expected proven working 3.1-flash-lite first in Round 2; saw ${modelsSeenInRound2.join(', ')}`);
+  assert.equal(repairModelsSeen[0], 'gemini-3.1-flash-lite', `Expected proven working 3.1-flash-lite first in shared repair; saw ${repairModelsSeen.join(', ')}`);
+  assert.equal(repairChunk2FailedOnce, true);
   assert.equal(result.translationReport.overBudgetCount, 0);
   assert.equal(result.translationReport.translatedCount, 27);
 });
@@ -218,16 +195,16 @@ test('3. Stage 6 auto-shortens over-budget lines via bounded retry while leaving
     models: {
       generateContent: async ({ contents }) => {
         const prompt = String(contents[0] || '');
-        if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+        if (prompt.includes('RETRY REPAIR:')) {
           retryPrompts.push(prompt);
-          const match = prompt.match(/Retry Batch \d+\/\d+\):\n([^\n]+)\n\nReturn JSON ONLY/);
+          const match = prompt.match(/INPUT SEGMENTS TO TRANSLATE \(Batch \d+\):\n([^\n]+)\n\nReturn JSON ONLY/);
           const items = match ? JSON.parse(match[1]) : [];
           capturedPayloads.push(items);
           return {
             text: JSON.stringify({
               segments: items.map((item) => {
                 if (item.sourceCueId === 'c1') {
-                  return { index: item.index, segmentId: item.segmentId, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ប្រហែលអាខូចឆក់ថង់លុយថ្ងៃមុន។' };
+                  return { index: item.index, segmentId: item.segmentId, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'អាខូចឆក់ថង់លុយខ្ញុំថ្ងៃមុន។' };
                 }
                 if (item.sourceCueId === 'c2') {
                   return { index: item.index, segmentId: item.segmentId, sourceCueId: 'c2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'មានអ្នកណា?' };
@@ -303,20 +280,20 @@ test('3. Stage 6 auto-shortens over-budget lines via bounded retry while leaving
     retryDelayMs: 0,
   });
 
-  // Prompt no longer labels maxKhmerChars as SOFT TARGETS
+  // Shared dialoguePrompt enforces char budget as HARD MAX (never word count or SOFT TARGETS)
   assert.doesNotMatch(mainPrompt, /\(SOFT TARGETS\)/);
-  assert.match(mainPrompt, /HARD DURATION BUDGET/);
+  assert.match(mainPrompt, /BUDGET IS A HARD MAX, NOT A TARGET/);
+  assert.doesNotMatch(mainPrompt, /maxKhmerWords/);
 
-  // Exactly 1 retry round ran for c1, c2, c5 only (NOT c3 short, NOT c4 manual text)
+  // Exactly 1 repair pass ran for c1, c2, c5 only (NOT c3 short, NOT c4 manual text)
   assert.equal(retryPrompts.length, 1);
   assert.deepEqual(capturedPayloads[0].map((i) => i.sourceCueId), ['c1', 'c2', 'c5']);
-  assert.equal(capturedPayloads[0][0].shortenForDuration, true);
-  assert.equal(capturedPayloads[0][0].currentCharCount, 55);
-  assert.match(capturedPayloads[0][0].previousAttemptRejectedBecause, /OVER_DURATION_BUDGET/);
+  assert.ok(capturedPayloads[0][0].repairIssues.includes('OVER_DURATION_BUDGET'));
+  assert.match(capturedPayloads[0][0].repairFeedback, /OVER_DURATION_BUDGET/);
 
   const byId = Object.fromEntries(result.scriptSegments.map((s) => [s.sourceCueId, s]));
-  // c1 shortened + trailing dot fixed to ។
-  assert.equal(byId.c1.khmerText, 'ប្រហែលអាខូចឆក់ថង់លុយថ្ងៃមុន។');
+  // c1 shortened while keeping pronoun ខ្ញុំ & key noun ថង់លុយ + trailing dot fixed to ។
+  assert.equal(byId.c1.khmerText, 'អាខូចឆក់ថង់លុយខ្ញុំថ្ងៃមុន។');
   assert.equal(byId.c1.reviewNeeded, false);
   // c2 shortened to fit 0.72s (maxFit=11)
   assert.equal(byId.c2.khmerText, 'មានអ្នកណា?');
@@ -335,38 +312,21 @@ test('3. Stage 6 auto-shortens over-budget lines via bounded retry while leaving
   assert.equal(result.translationReport.translatedCount, 5);
 });
 
-test('4. Bounded retries keep shortest valid candidate, reject SPOKEN_KHMER/longer regressions, and honestly flag still-too-long lines', async () => {
+test('4. Shared 1-pass repair keeps shorter valid candidate, rejects SPOKEN_KHMER/longer regressions, and honestly flags still-too-long lines', async () => {
   let retryCalls = 0;
-  let singleRescueCalls = 0;
   const mockAiClient = {
     models: {
       generateContent: async ({ contents }) => {
         const prompt = String(contents[0] || '');
-        if (prompt.includes('RECOVER SINGLE MISSING KHMER LINE')) {
-          singleRescueCalls++;
-          return { text: JSON.stringify({ khmerText: 'ខ្លី។' }) };
-        }
-        if (prompt.includes('RECOVER MISSING OR BROKEN KHMER DIALOGUE SEGMENTS')) {
+        if (prompt.includes('RETRY REPAIR:')) {
           retryCalls++;
-          if (retryCalls === 1) {
-            // Round 1: c1 improves 39 -> 25 (still > maxFit=20 for 1.14s, valid លួចថង់លុយ),
-            // c2 returns a worse LONGER string (47ch) -> must keep original 33ch
-            return {
-              text: JSON.stringify({
-                segments: [
-                  { index: 1, segmentId: 1, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'គេចោទថាខ្ញុំលួចថង់លុយគេ។' },
-                  { index: 2, segmentId: 2, sourceCueId: 'c2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ហ៊ឹស មករកដល់កន្លែងដោយខ្លួនឯងទៀតហើយណាអាមនុស្សខូច!' },
-                ],
-              }),
-            };
-          }
-          // Round 2: c1 tries SPOKEN_KHMER-broken text (ប្រតាក) -> rejected; keeps 25ch shortest valid!
-          // c2 improves 33 -> 24 (still > maxFit=20 for 1.14s) -> keeps 24ch!
+          // Single repair pass: c1 improves 39 -> 25 (still > maxKhmerChars=17 for 1.14s, valid លួចថង់លុយ),
+          // c2 returns a worse LONGER string (47ch) -> must keep original 33ch!
           return {
             text: JSON.stringify({
               segments: [
-                { index: 1, segmentId: 1, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ប្រតាកថាខ្ញុំលួចថង់លុយ!' },
-                { index: 2, segmentId: 2, sourceCueId: 'c2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'មករកដល់ទីនេះដោយខ្លួនឯង!' },
+                { index: 1, segmentId: 1, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'គេចោទថាខ្ញុំលួចថង់លុយគេ។' },
+                { index: 2, segmentId: 2, sourceCueId: 'c2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ហ៊ឹស មករកដល់កន្លែងដោយខ្លួនឯងទៀតហើយណាអាមនុស្សខូច!' },
               ],
             }),
           };
@@ -376,9 +336,9 @@ test('4. Bounded retries keep shortest valid candidate, reject SPOKEN_KHMER/long
             summary: 'test',
             detectedGenre: 'ancient',
             segments: [
-              // c1: 39ch in 1.14s (maxFit=20), valid meaning (លួចថង់លុយ)
+              // c1: 39ch in 1.14s (maxKhmerChars=17), valid meaning (លួចថង់លុយ)
               { index: 1, segmentId: 1, sourceCueId: 'c1', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'គេចេះតែចោទថាខ្ញុំបានលួចថង់លុយរបស់គេណា។' },
-              // c2: 33ch in 1.14s (maxFit=20), valid meaning
+              // c2: 33ch in 1.14s (maxKhmerChars=17), valid meaning
               { index: 2, segmentId: 2, sourceCueId: 'c2', speaker: 'តួឯកស្រី', gender: 'female', khmerText: 'ហ៊ានមករកដល់ទីនេះដោយខ្លួនឯងហ្អេ៎!' },
             ],
           }),
@@ -401,20 +361,19 @@ test('4. Bounded retries keep shortest valid candidate, reject SPOKEN_KHMER/long
     retryDelayMs: 0,
   });
 
-  // Capped at 2 bounded batch retry rounds, zero 1-by-1 single-line rescue spam
-  assert.equal(retryCalls, 2);
-  assert.equal(singleRescueCalls, 0);
+  // Verifier reject+repair runs AT MOST ONCE (zero second-round spam)
+  assert.equal(retryCalls, 1);
 
   const [c1, c2] = result.scriptSegments;
-  // c1 kept Round 1 shorter valid line (25ch), NOT Round 2 SPOKEN_KHMER regression
+  // c1 kept shorter valid repair line (25ch) and stays honestly flagged OVER_DURATION_BUDGET (>17)
   assert.equal(c1.khmerText, 'គេចោទថាខ្ញុំលួចថង់លុយគេ។');
   assert.equal(c1.reviewNeeded, true, 'Consistency pass must NOT erase honest OVER_DURATION_BUDGET reviewNeeded');
   assert.equal(c1.translationWarning, 'OVER_DURATION_BUDGET');
   assert.equal(c1.translationStatus, 'translated');
   assert.ok(c1.validationWarnings.some((w) => w.includes('OVER_DURATION_BUDGET')));
 
-  // c2 rejected longer Round 1 and kept shorter valid Round 2 (24ch), still honestly flagged (>20)
-  assert.equal(c2.khmerText, 'មករកដល់ទីនេះដោយខ្លួនឯង!');
+  // c2 rejected longer regression and kept original shorter 33ch line, still honestly flagged (>17)
+  assert.equal(c2.khmerText, 'ហ៊ានមករកដល់ទីនេះដោយខ្លួនឯងហ្អេ៎!');
   assert.equal(c2.reviewNeeded, true);
   assert.equal(c2.translationWarning, 'OVER_DURATION_BUDGET');
   assert.equal(c2.translationStatus, 'translated');

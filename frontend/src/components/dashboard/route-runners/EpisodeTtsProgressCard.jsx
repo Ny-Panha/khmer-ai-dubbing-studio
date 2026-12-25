@@ -11,12 +11,16 @@ import { subscribeToStepProgress } from '../../../services/stepProgressStream';
  */
 export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null, onKill = null, onRequestConfirm = null }) {
   const [internalLiveStats, setInternalLiveStats] = useState(null);
+  const runStartedAt = Number(liveStats?.runStartedAt) || 0;
+  const parentExplicitlyRunning = liveStats?.isDone === false;
 
   useEffect(() => {
+    setInternalLiveStats(null);
     const sId = seriesId || ep?.seriesId || 'drama_project';
     const epId = ep?.id;
     const totalSegs = ep?.scriptData?.segments?.length || ep?.scriptData?.totalSegments || 1;
     if (!epId) return;
+    const minUpdatedAt = runStartedAt > 0 ? runStartedAt : Date.now();
 
     const poll = async () => {
       try {
@@ -24,11 +28,19 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
         if (!res.ok) return null;
         const data = await res.json();
         if (data?.success) {
+          // On a forced rerun, ignore stale disk-fallback completed status before the backend registers the new run.
+          if (parentExplicitlyRunning && !data.isRunning && (data.isDone || data.stage === 'completed')) {
+            return null;
+          }
+          const isReviewStage = data.stage === 'review' || Boolean(data.reviewNeeded);
           return {
             ...data,
-            status: data.isDone || data.stage === 'completed'
-              ? 'completed'
-              : (data.isRunning ? 'running' : (data.isFailed ? 'error' : 'idle')),
+            reviewNeeded: isReviewStage,
+            status: isReviewStage
+              ? 'review_needed'
+              : (data.isDone || data.stage === 'completed'
+                ? 'completed'
+                : (data.isRunning ? 'running' : (data.isFailed ? 'error' : 'idle'))),
           };
         }
         return null;
@@ -39,35 +51,46 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
       step: 'tts',
       seriesId: sId,
       episodeId: epId,
+      minUpdatedAt,
       poll,
       onProgress: (data) => {
           const cur = data.current || 0;
           const tot = data.total || totalSegs;
           const stagePct = data.stage === 'syncing' ? 98 : (tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 0);
           const epPct = Math.max(stagePct, Number(data.progress ?? data.percent ?? 0));
-          if (cur > 0 || epPct > 0 || ['completed', 'error', 'failed'].includes(data.status)) {
+          if (cur > 0 || epPct > 0 || ['completed', 'error', 'failed', 'review_needed'].includes(data.status)) {
             setInternalLiveStats((prev) => {
               const prevPct = Number(prev?.percent || 0);
               const prevCur = Number(prev?.current || 0);
               const nextCur = Math.max(prevCur, cur);
               const nextPct = Math.max(prevPct, epPct);
+              const isReviewEvt = data.status === 'review_needed' || data.stage === 'review' || Boolean(data.reviewNeeded);
+              const reviewCues = Array.isArray(data.reviewCues) ? data.reviewCues : [];
+              const cueHint = reviewCues.slice(0, 6).map((c) => `#${c.id}`).join(', ');
+              const evtMsg = isReviewEvt
+                ? (data.message || `⚠️ មានឃ្លាលើស slot${cueHint ? ` (${cueHint})` : ''} — ត្រូវការពិនិត្យ`)
+                : (data.stage === 'syncing'
+                  ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
+                  : `កំពុងសំយោគ ${nextCur}/${tot} ឃ្លា (${nextPct}%)...`);
               return {
                 current: nextCur,
                 total: tot,
-                percent: nextPct,
-                status: data.status,
-                isFailed: ['error', 'failed'].includes(data.status),
-                isDone: data.status === 'completed',
-                message: data.stage === 'syncing'
-                  ? '🎧 FFmpeg Hierarchical Sync: កំពុងផ្គុំសំឡេងខ្មែរ Master Narration...'
-                  : `កំពុងសំយោគ ${nextCur}/${tot} ឃ្លា (${nextPct}%)...`,
+                percent: isReviewEvt ? 100 : nextPct,
+                status: isReviewEvt ? 'review_needed' : data.status,
+                reviewNeeded: isReviewEvt,
+                reviewCues,
+                isFailed: !isReviewEvt && ['error', 'failed'].includes(data.status),
+                isDone: !isReviewEvt && data.status === 'completed',
+                message: evtMsg,
                 logs: [
                   {
                     time: new Date().toLocaleTimeString(),
-                    progress: nextPct,
-                    message: data.stage === 'syncing'
-                      ? '🎧 FFmpeg Hierarchical Audio Sync: កំពុងតម្រឹម & ផ្គុំសំឡេងខ្មែរ Master Narration...'
-                      : `🎙️ សំយោគសំឡេង: ${nextCur}/${tot} ឃ្លា (${nextPct}%)`,
+                    progress: isReviewEvt ? 100 : nextPct,
+                    message: isReviewEvt
+                      ? evtMsg
+                      : (data.stage === 'syncing'
+                        ? '🎧 FFmpeg Hierarchical Audio Sync: កំពុងតម្រឹម & ផ្គុំសំឡេងខ្មែរ Master Narration...'
+                        : `🎙️ សំយោគសំឡេង: ${nextCur}/${tot} ឃ្លា (${nextPct}%)`),
                   },
                 ],
               };
@@ -75,10 +98,11 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
           }
       },
     });
-  }, [ep, seriesId]);
+  }, [ep, seriesId, runStartedAt, parentExplicitlyRunning]);
 
-  const internalTerminal = ['completed', 'error', 'failed', 'cancelled'].includes(internalLiveStats?.status);
-  const currentLive = (internalLiveStats && (internalTerminal || Number(internalLiveStats.percent || 0) > Number(liveStats?.percent || 0)))
+  const internalTerminal = ['completed', 'error', 'failed', 'cancelled', 'review_needed'].includes(internalLiveStats?.status);
+  const parentTerminal = Boolean(liveStats?.isDone || liveStats?.isFailed || liveStats?.reviewNeeded || liveStats?.status === 'review_needed');
+  const currentLive = (!parentTerminal && internalLiveStats && (internalTerminal || Number(internalLiveStats.percent || 0) > Number(liveStats?.percent || 0)))
     ? {
         ...internalLiveStats,
         current: Math.max(Number(internalLiveStats.current || 0), Number(liveStats?.current || 0)),
@@ -114,8 +138,13 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
     return () => clearTimeout(timer);
   }, [targetPercent, smoothProgress]);
 
-  const isDone = Boolean(currentLive?.isDone || smoothProgress >= 100);
-  const isFailed = Boolean(currentLive?.isFailed);
+  const isReviewNeeded = Boolean(
+    currentLive?.reviewNeeded ||
+    currentLive?.status === 'review_needed' ||
+    currentLive?.stage === 'review'
+  );
+  const isFailed = Boolean(currentLive?.isFailed && (!isReviewNeeded || Number(currentLive?.failedCount || 0) > 0));
+  const isDone = Boolean(!isFailed && !isReviewNeeded && (currentLive?.isDone || smoothProgress >= 100));
   const review = isDone && !isFailed && !['cancelled', 'partial', 'review_needed'].includes(currentLive?.status)
     ? scriptReview(ep?.scriptData, currentLive?.reviewSummary ?? ep?.summaryStats?.reviewSummary) : null;
   const logs = Array.isArray(currentLive?.logs) ? currentLive.logs : [];
@@ -126,8 +155,8 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
     }
   }, [logs.length, smoothProgress, showConsole]);
 
-  const stateColor = isFailed ? '#ef4444' : (isDone ? '#10b981' : '#FF8577');
-  const stateBorder = isFailed ? 'rgba(239, 68, 68, 0.55)' : (isDone ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255, 133, 119, 0.55)');
+  const stateColor = isFailed ? '#ef4444' : (isReviewNeeded ? '#f59e0b' : (isDone ? '#10b981' : '#FF8577'));
+  const stateBorder = isFailed ? 'rgba(239, 68, 68, 0.55)' : (isReviewNeeded ? 'rgba(245, 158, 11, 0.55)' : (isDone ? 'rgba(16, 185, 129, 0.5)' : 'rgba(255, 133, 119, 0.55)'));
 
   return (
     <div
@@ -149,38 +178,42 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
             width: 26,
             height: 26,
             borderRadius: '50%',
-            background: isFailed ? 'rgba(239, 68, 68, 0.2)' : (isDone ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 133, 119, 0.2)'),
-            border: `1px solid ${isFailed ? 'rgba(239, 68, 68, 0.4)' : (isDone ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 133, 119, 0.4)')}`,
+            background: isFailed ? 'rgba(239, 68, 68, 0.2)' : (isReviewNeeded ? 'rgba(245, 158, 11, 0.2)' : (isDone ? 'rgba(16, 185, 129, 0.2)' : 'rgba(255, 133, 119, 0.2)')),
+            border: `1px solid ${isFailed ? 'rgba(239, 68, 68, 0.4)' : (isReviewNeeded ? 'rgba(245, 158, 11, 0.45)' : (isDone ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 133, 119, 0.4)'))}`,
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
             color: stateColor,
-            boxShadow: `0 0 10px ${isFailed ? 'rgba(239, 68, 68, 0.4)' : (isDone ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 133, 119, 0.4)')}`,
+            boxShadow: `0 0 10px ${isFailed ? 'rgba(239, 68, 68, 0.4)' : (isReviewNeeded ? 'rgba(245, 158, 11, 0.4)' : (isDone ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 133, 119, 0.4)'))}`,
             flexShrink: 0,
           }}>
-            {isFailed ? <AlertCircle size={15} /> : (isDone ? <CheckCircle2 size={15} /> : <Loader2 size={15} className="animate-spin" />)}
+            {(isFailed || isReviewNeeded) ? <AlertCircle size={15} /> : (isDone ? <CheckCircle2 size={15} /> : <Loader2 size={15} className="animate-spin" />)}
           </div>
           <div style={{ minWidth: 0, flex: 1 }}>
             <div style={{
               fontSize: '0.80rem',
               fontWeight: 800,
-              color: isFailed ? '#fca5a5' : '#f8fafc',
+              color: isFailed ? '#fca5a5' : (isReviewNeeded ? '#fde68a' : '#f8fafc'),
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
               letterSpacing: '-0.01em',
             }}>
-              {isFailed ? '⚠️ បរាជ័យក្នុងការបង្កើតសំឡេង' : review ? reviewMessage(review) : (isDone ? '🎉 🎙️ 2. AI Translate Voice រួចរាល់ ១០០%' : '🎙️ 2. AI កំពុងបង្កើតសំឡេងខ្មែរ (Edge-TTS)...')}
+              {isFailed
+                ? '⚠️ បរាជ័យក្នុងការបង្កើតសំឡេង'
+                : (isReviewNeeded
+                  ? '⚠️ សំឡេងរួចរាល់ — ត្រូវការពិនិត្យឃ្លាលើស slot'
+                  : (review ? reviewMessage(review) : (isDone ? '🎉 🎙️ 2. AI Translate Voice រួចរាល់ ១០០%' : '🎙️ 2. AI កំពុងបង្កើតសំឡេងខ្មែរ (Edge-TTS)...')))}
             </div>
             <div style={{
               fontSize: '0.68rem',
-              color: isFailed ? '#f87171' : (isDone ? '#34d399' : '#fda4af'),
+              color: isFailed ? '#f87171' : (isReviewNeeded ? '#fbbf24' : (isDone ? '#34d399' : '#fda4af')),
               whiteSpace: 'nowrap',
               overflow: 'hidden',
               textOverflow: 'ellipsis',
             }}>
-              {isFailed
-                ? 'សូមពិនិត្យមើល Console Logs ខាងក្រោម...'
+              {(isFailed || isReviewNeeded)
+                ? (currentLive?.message || 'សូមពិនិត្យមើល Console Logs ខាងក្រោម...')
                 : (isDone
                   ? `Master Narration រួចរាល់ (${current}/${total} ឃ្លា${segments.length > 0 ? ` • 👨 ${maleCues} / 👩 ${femaleCues}` : ''})`
                   : (smoothProgress >= 95
@@ -192,7 +225,7 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
 
         {/* Tabular Percentage & Kill Button */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, marginLeft: 8 }}>
-          {!isDone && !isFailed && onKill && (
+          {!isDone && !isFailed && !isReviewNeeded && onKill && (
             <button
               type="button"
               onClick={async (e) => {
@@ -262,15 +295,19 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
             transition: 'width 0.22s ease-out',
             background: isFailed
               ? 'linear-gradient(90deg, #f87171, #ef4444)'
-              : (isDone
-                ? 'linear-gradient(90deg, #10b981, #34d399)'
-                : 'linear-gradient(90deg, #FF8577, #f43f5e)'),
+              : (isReviewNeeded
+                ? 'linear-gradient(90deg, #fbbf24, #f59e0b)'
+                : (isDone
+                  ? 'linear-gradient(90deg, #10b981, #34d399)'
+                  : 'linear-gradient(90deg, #FF8577, #f43f5e)')),
             borderRadius: 9999,
             boxShadow: isFailed
               ? '0 0 12px rgba(239, 68, 68, 0.7)'
-              : (isDone
-                ? '0 0 12px rgba(16, 185, 129, 0.7)'
-                : '0 0 12px rgba(255, 133, 119, 0.7)'),
+              : (isReviewNeeded
+                ? '0 0 12px rgba(245, 158, 11, 0.65)'
+                : (isDone
+                  ? '0 0 12px rgba(16, 185, 129, 0.7)'
+                  : '0 0 12px rgba(255, 133, 119, 0.7)')),
           }}
         />
       </div>
@@ -369,7 +406,7 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-            <Terminal size={10} color={isFailed ? '#ef4444' : (isDone ? '#34d399' : '#FF8577')} style={{ flexShrink: 0 }} />
+            <Terminal size={10} color={isFailed ? '#ef4444' : (isReviewNeeded ? '#f59e0b' : (isDone ? '#34d399' : '#FF8577'))} style={{ flexShrink: 0 }} />
             <span style={{
               fontSize: '10px',
               fontWeight: 700,
@@ -390,7 +427,7 @@ export default function EpisodeTtsProgressCard({ liveStats, ep, seriesId = null,
               background: stateColor,
             }} />
             <span style={{ fontSize: '9.5px', color: stateColor, fontWeight: 700 }}>
-              {isFailed ? 'FAILED' : (isDone ? 'DONE' : 'LIVE')}
+              {isFailed ? 'FAILED' : (isReviewNeeded ? 'REVIEW' : (isDone ? 'DONE' : 'LIVE'))}
             </span>
             {showConsole ? <ChevronUp size={11} color="#64748b" /> : <ChevronDown size={11} color="#64748b" />}
           </div>

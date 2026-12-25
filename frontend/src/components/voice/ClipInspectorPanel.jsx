@@ -8,8 +8,8 @@ import {
   Copy, Check, User, UserCheck, Play, Film, MessageSquare,
   ChevronLeft, ChevronRight, Zap
 } from 'lucide-react';
-import { verifiedDialogueGender, shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
-import { isGrandparentSpeakerLabel } from '../../utils/pronounUtils';
+import { shouldSkipNonSpeechTts, getNonSpeechLabel } from '../../utils/translationQuality';
+import { buildDialogueContext, countKhmerChars, dialogueSlot, resolveDialogueSegmentIndex } from '../../utils/dialogueTranslation.js';
 import { retranslateSegmentApi } from '../../services/api';
 import {
   CLIP_SPEED_MIN,
@@ -59,6 +59,8 @@ export default function ClipInspectorPanel({
   onSegmentChineseChange = null,
   seriesId = null,
   episodeId = null,
+  activeSeries = null,
+  speakerRegistry = null,
 }) {
   const [copiedChinese, setCopiedChinese] = useState(false);
   const [cooldownNow, setCooldownNow] = useState(Date.now);
@@ -86,7 +88,7 @@ export default function ClipInspectorPanel({
   const [isRetranslating, setIsRetranslating] = useState(false);
   const [retranslateData, setRetranslateData] = useState(null);
   const [retranslateError, setRetranslateError] = useState(null);
-  const retranslateCacheRef = React.useRef({});
+  const translationRequest = React.useRef(0);
 
   const originalChinese = selectedSegment?.originalChineseText || selectedSegment?.chineseText || selectedSegment?.originalText || selectedSegment?.original || selectedSegment?.chinese || '';
   const khmerText = resolveCanonicalKhmerText(selectedSegment);
@@ -161,11 +163,19 @@ export default function ClipInspectorPanel({
       lastCommittedChineseRef.current = originalChinese;
       prevPropChineseTextRef.current = originalChinese;
 
-      const cached = retranslateCacheRef.current[currentSegKey];
-      setRetranslateData(cached?.chinese === originalChinese.trim() ? cached : null);
-      setRetranslateError(null);
     }
-  }, [currentSegKey, flushPendingCommit]);
+  }, [currentSegKey, seriesId, episodeId, flushPendingCommit]);
+
+  // A delayed response for the old clip must never appear on the new clip,
+  // even when both episodes use the same numeric segment IDs.
+  React.useLayoutEffect(() => {
+    setRetranslateData(null);
+    setRetranslateError(null);
+    setIsRetranslating(false);
+    return () => { translationRequest.current += 1; };
+  }, [seriesId, episodeId, currentSegKey, scriptImportAt,
+    localChineseText, selectedSegment?.speaker, selectedSegment?.speakerGender,
+    selectedSegment?.voiceGender, selectedSegment?.addressee, selectedSegment?.startSec, selectedSegment?.endSec]);
 
   // Flush pending changes on unmount (e.g. Inspector unmounting when playhead enters a gap)
   React.useEffect(() => {
@@ -322,6 +332,17 @@ export default function ClipInspectorPanel({
   }
 
   const isNonSpeech = shouldSkipNonSpeechTts(selectedSegment);
+  const resolvedSegmentIndex = resolveDialogueSegmentIndex(
+    scriptData?.segments,
+    selectedSegmentIndex,
+    selectedSegment
+  );
+  const slot = dialogueSlot(
+    selectedSegment,
+    resolvedSegmentIndex >= 0 ? scriptData?.segments?.[resolvedSegmentIndex + 1] : null
+  );
+  const slotCharBudget = retranslateData?.maxKhmerChars || slot.maxKhmerChars;
+  const currentChars = countKhmerChars(localKhmerText);
   const nonSpeechLabel = isNonSpeech ? getNonSpeechLabel(originalChinese || selectedSegment.spokenAudioText) : '';
   const retrySeconds = regenRetryAt ? Math.max(0, Math.ceil((regenRetryAt - cooldownNow) / 1000)) : 0;
   const voiceRetrySeconds = voiceNextRetryAt ? Math.max(0, Math.ceil((voiceNextRetryAt - cooldownNow) / 1000)) : 0;
@@ -392,6 +413,10 @@ export default function ClipInspectorPanel({
   };
 
   const handleKhmerTextChange = (e) => {
+    translationRequest.current += 1;
+    setIsRetranslating(false);
+    setRetranslateData(null);
+    setRetranslateError(null);
     const val = e.target.value;
     const capturedIndex = selectedSegmentIndexRef.current;
     const capturedCb = onSegmentTextChangeRef.current;
@@ -419,203 +444,57 @@ export default function ClipInspectorPanel({
     }
   };
 
-  const formatRetranslateUiError = (err) => {
-    let rawMsg = String(err?.message || err || 'បរាជ័យក្នុងការបកប្រែឡើងវិញ');
-    try {
-      if (rawMsg.includes('{"error":')) {
-        const jsonMatch = rawMsg.match(/\{"error":.*\}/);
-        if (jsonMatch) {
-          const parsed = JSON.parse(jsonMatch[0]);
-          if (parsed?.error?.message) {
-            rawMsg = parsed.error.message;
-          }
-        }
-      }
-    } catch (_) {}
-    if (err?.status === 429 || /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(rawMsg)) {
-      return rawMsg.includes('Gemini API Quota')
-        ? rawMsg
-        : 'Gemini API Quota ពេញហើយ (429) — សូមរង់ចាំបន្តិច ឬពិនិត្យ API Key ក្នុង Settings។';
-    }
-    if (err?.status === 503 || /\b503\b|high demand|unavailable/i.test(rawMsg)) {
-      return 'Google Gemini AI កំពុងមានអ្នកប្រើច្រើន (High Demand / 503) — សូមចុច "សាកម្តងទៀត" បន្តិចទៀត!';
-    }
-    if (err?.status === 401 || err?.status === 403) {
-      return rawMsg.includes('Gemini API Key')
-        ? rawMsg
-        : 'Gemini API Key មិនត្រឹមត្រូវ ឬអស់សុពលភាព (401/403)។';
-    }
-    return rawMsg;
-  };
-
-  const pickPreferredCompactOption = (options = []) => {
-    if (!Array.isArray(options) || options.length === 0) return null;
-    return (
-      options.find((opt) => opt?.style === 'compact' || String(opt?.label || '').includes('ខ្លីចំអត្ថន័យ')) ||
-      options[1] ||
-      options[0]
-    );
-  };
-
-  // Neighboring Chinese is evidence; old Khmer translations are not.
-  const getChineseDialogueContext = () => {
-    const allSegs = scriptData?.segments || [];
-    const segIdx = allSegs.findIndex(s =>
-      (selectedSegment?.id != null && s.id === selectedSegment.id) ||
-      (selectedSegment?._uid != null && s._uid === selectedSegment._uid) ||
-      (selectedSegment?.sourceCueId != null && s.sourceCueId === selectedSegment.sourceCueId)
-    );
-    if (segIdx < 0) return '';
-    const source = s => String(s?.originalChineseText || s?.chineseText || s?.originalText || s?.original || '').trim();
-    return [
-      ...allSegs.slice(Math.max(0, segIdx - 2), segIdx).map(s => ({ position: 'before', chinese: source(s) })),
-      ...allSegs.slice(segIdx + 1, segIdx + 3).map(s => ({ position: 'after', chinese: source(s) })),
-    ].filter(s => s.chinese).map(s => JSON.stringify(s)).join('\n');
-  };
-
-  // ✨ AI In-App Re-Translation handler (generates 3 options & auto-applies Option #2 "📝 ខ្លីចំអត្ថន័យ")
+  // Show all three choices. Only a deliberate selection changes this clip.
   const handleAiRetranslate = async () => {
-    const textToTranslate = (localChineseText || originalChinese || '').trim();
+    const textToTranslate = localChineseText.trim();
     if (isNonSpeech || !textToTranslate || isRetranslating) return;
+    const request = ++translationRequest.current;
     setIsRetranslating(true);
     setRetranslateError(null);
     setRetranslateData(null);
-    delete retranslateCacheRef.current[currentSegKey];
     try {
-      // Context enrichment: previous translation + surrounding dialogue context + time slot duration
-      const previousTranslation = (localKhmerText || selectedSegment?.khmerText || selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || '').trim();
-      const surroundingContext = getChineseDialogueContext();
-
-      const rawStart = Number(selectedSegment?.startSec ?? selectedSegment?.startTime ?? 0);
-      const rawEnd = Number(selectedSegment?.endSec ?? selectedSegment?.endTime ?? 0);
-      const segDurationSec = Number(selectedSegment?.duration) > 0
-        ? Number(selectedSegment.duration)
-        : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
-
-      const safeSpeaker = isGrandparentSpeakerLabel(selectedSegment?.speaker) ? undefined : selectedSegment?.speaker;
-      const res = await retranslateSegmentApi(textToTranslate, {
-        speaker: safeSpeaker,
-        verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
-        previousTranslation,
-        context: surroundingContext,
-        durationSec: segDurationSec,
+      const context = buildDialogueContext({
+        scriptData,
+        segmentIndex: resolvedSegmentIndex,
+        targetSegment: selectedSegment,
+        seriesId,
+        episodeId,
+        activeSeries,
+        speakerRegistry,
+        currentKhmer: localKhmerText,
       });
-      if (res && Array.isArray(res.options) && res.options.length > 0) {
-        const sanitizedRes = {
-          ...res,
-          note: cleanKhmerText(res.note),
-          options: res.options.map((opt) => ({ ...opt, text: cleanKhmerText(opt.text) })),
-        };
-        setRetranslateData(sanitizedRes);
-        retranslateCacheRef.current[currentSegKey] = sanitizedRes;
-        // Display only — do not auto-pick for the user so user can review word count vs slot budget
+      const res = await retranslateSegmentApi(textToTranslate, context);
+      if (request !== translationRequest.current) return;
+      if (res?.keepOriginal || res?.skipTts) {
+        setRetranslateError('ឃ្លានេះរក្សាសំឡេងដើម។');
+      } else if (res?.options?.length) {
+        setRetranslateData(res);
       } else {
         setRetranslateError('AI មិនបានបញ្ជូនជម្រើសបកប្រែត្រឡប់មកវិញទេ។ សូមសាកល្បងម្ដងទៀត។');
       }
     } catch (err) {
-      console.error('AI Re-translation failed:', err);
-      setRetranslateError(formatRetranslateUiError(err));
+      if (request === translationRequest.current) {
+        setRetranslateError(err?.message || 'បរាជ័យក្នុងការបកប្រែឡើងវិញ');
+      }
     } finally {
-      setIsRetranslating(false);
+      if (request === translationRequest.current) setIsRetranslating(false);
     }
   };
 
-  // ✨ One-Click AI Translation Remedy for Missing-Text Segments
+  // The separate one-click missing-text remedy uses the same endpoint and
+  // applies its first option. Never submit a second request after a failure.
   const handleTranslateThisLine = async () => {
-    const textToTranslate = (localChineseText || originalChinese || selectedSegment?.chineseText || selectedSegment?.originalText || selectedSegment?.original || '').trim();
-    if (isNonSpeech) return;
-    if (!textToTranslate || isRetranslating) {
-      if (!textToTranslate) {
-        setRetranslateError('មិនមានអត្ថបទចិនដើមសម្រាប់បកប្រែឡើយ!');
-      }
-      return;
-    }
+    if (isNonSpeech || isRetranslating) return;
+    if (!onTranslateSegment) return handleAiRetranslate();
+    const request = ++translationRequest.current;
     setIsRetranslating(true);
     setRetranslateError(null);
     try {
-      let bestText = null;
-      let resOptions = null;
-
-      if (onTranslateSegment && selectedSegment) {
-        const updated = await onTranslateSegment(selectedSegment.id || selectedSegmentIndex, selectedSegmentIndex);
-        if (updated) {
-          bestText = updated.khmer || updated.khmerText || updated.khmerTranslatedText;
-        }
-      }
-
-      if (!bestText) {
-        const rawStart = Number(selectedSegment?.startSec ?? selectedSegment?.startTime ?? 0);
-        const rawEnd = Number(selectedSegment?.endSec ?? selectedSegment?.endTime ?? 0);
-        const segDurationSec = Number(selectedSegment?.duration) > 0
-          ? Number(selectedSegment.duration)
-          : (rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined);
-        const previousTranslation = (localKhmerText || selectedSegment?.khmerText || selectedSegment?.khmerTranslatedText || selectedSegment?.khmer || '').trim();
-        const safeSpeaker = isGrandparentSpeakerLabel(selectedSegment?.speaker) ? undefined : selectedSegment?.speaker;
-        const res = await retranslateSegmentApi(textToTranslate, {
-          speaker: safeSpeaker,
-          verifiedSpeakerGender: verifiedDialogueGender(selectedSegment) || 'unknown',
-          previousTranslation,
-          context: getChineseDialogueContext(),
-          durationSec: segDurationSec,
-        });
-        if (res && Array.isArray(res.options) && res.options.length > 0) {
-          const preferredOpt = pickPreferredCompactOption(res.options);
-          bestText = cleanKhmerText(preferredOpt?.text || res.options[0].text);
-          if (preferredOpt?.text) {
-            handleApplyOption(preferredOpt.text);
-          }
-          resOptions = res;
-        }
-      }
-
-      if (bestText) {
-        if (debounceTimerRef.current) {
-          clearTimeout(debounceTimerRef.current);
-          debounceTimerRef.current = null;
-        }
-        setLocalKhmerText(bestText);
-        localKhmerTextRef.current = bestText;
-        lastCommittedTextRef.current = bestText;
-        prevPropKhmerTextRef.current = bestText;
-
-        if (selectedSegment) {
-          delete selectedSegment.regenError;
-          selectedSegment.khmer = bestText;
-          selectedSegment.khmerText = bestText;
-          selectedSegment.khmerTranslatedText = bestText;
-          selectedSegment.textKh = bestText;
-          selectedSegment.audioOutdated = true;
-          selectedSegment.textStatus = 'text_updated';
-          selectedSegment.reviewNeeded = false;
-          selectedSegment.ttsStatus = 'pending';
-          if (Array.isArray(selectedSegment.validationErrors)) {
-            selectedSegment.validationErrors = selectedSegment.validationErrors.filter((e) => !e.includes('មិនទាន់មានអត្ថបទបកប្រែ'));
-          }
-        }
-
-        if (onSegmentTextChange) {
-          onSegmentTextChange(selectedSegmentIndex, bestText);
-        }
-        if (onSegmentTextBlur) {
-          onSegmentTextBlur(selectedSegmentIndex, bestText);
-        }
-
-        if (resOptions) {
-          const sanitizedRes = {
-            ...resOptions,
-            note: cleanKhmerText(resOptions.note),
-            options: resOptions.options.map((opt) => ({ ...opt, text: cleanKhmerText(opt.text) })),
-          };
-          setRetranslateData(sanitizedRes);
-          retranslateCacheRef.current[currentSegKey] = sanitizedRes;
-        }
-      }
+      await onTranslateSegment(selectedSegment.id ?? selectedSegmentIndex, selectedSegmentIndex);
     } catch (err) {
-      console.error('[Inspector] Translate line failed:', err);
-      const friendly = formatRetranslateUiError(err);
-      setRetranslateError(friendly);
+      if (request === translationRequest.current) setRetranslateError(err?.message || 'បរាជ័យក្នុងការបកប្រែ');
     } finally {
-      setIsRetranslating(false);
+      if (request === translationRequest.current) setIsRetranslating(false);
     }
   };
   const handleApplyOption = (newText) => {
@@ -783,6 +662,13 @@ export default function ClipInspectorPanel({
               <span style={{ fontFamily: 'var(--font-mono)', background: 'rgba(56, 189, 248, 0.14)', border: '1px solid rgba(56, 189, 248, 0.3)', color: 'var(--primary-accent)', padding: '1px 5px', borderRadius: 'var(--radius-xs)', fontSize: '10.5px', fontWeight: 700 }}>KH</span>
               <span>អត្ថបទខ្មែរ</span>
             </label>
+            {!isNonSpeech && (
+              <span data-testid="clip-translation-budget" style={{
+                fontSize: '11px', color: currentChars > slotCharBudget ? '#FCA5A5' : 'var(--text-secondary)',
+              }}>
+                {currentChars}/{slotCharBudget} អក្សរ · {slot.durationSec.toFixed(2)}s
+              </span>
+            )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             {isGenerating && (
@@ -852,17 +738,7 @@ export default function ClipInspectorPanel({
         />
 
         {/* AI Re-Translation Suggestion Options (Clean Flat Darkroom Cards) */}
-        {retranslateData?.options && retranslateData.options.length > 0 && (() => {
-          const rawSegStart = Number(selectedSegment?.startSec ?? selectedSegment?.startTime ?? 0);
-          const rawSegEnd = Number(selectedSegment?.endSec ?? selectedSegment?.endTime ?? 0);
-          const currentSegDuration = Number(selectedSegment?.duration) > 0
-            ? Number(selectedSegment.duration)
-            : (rawSegEnd > rawSegStart ? Number((rawSegEnd - rawSegStart).toFixed(2)) : 0);
-          const slotWordBudget = retranslateData?.maxKhmerWords || (currentSegDuration > 0
-            ? Math.min(14, Math.max(2, Math.ceil(Math.min(currentSegDuration, 4.5) * 2.5)))
-            : null);
-
-          return (
+        {retranslateData?.options?.length > 0 && (
             <div style={{
               padding: '8px',
               background: 'var(--bg-elevated-panel)',
@@ -883,12 +759,12 @@ export default function ClipInspectorPanel({
                     fontWeight: 700,
                     padding: '1px 6px',
                     borderRadius: 4,
-                    background: slotWordBudget ? 'rgba(56, 189, 248, 0.14)' : 'rgba(16, 185, 129, 0.14)',
-                    border: slotWordBudget ? '1px solid rgba(56, 189, 248, 0.35)' : '1px solid rgba(16, 185, 129, 0.35)',
-                    color: slotWordBudget ? 'var(--primary-accent)' : '#6EE7B7',
+                    background: 'rgba(56, 189, 248, 0.14)',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    color: 'var(--primary-accent)',
                     whiteSpace: 'nowrap',
                   }}>
-                    {slotWordBudget ? `Budget: <= ${slotWordBudget} ពាក្យ` : 'ជ្រើសរើសជម្រើសសមស្រប'}
+                    អតិបរមា {slotCharBudget} អក្សរ
                   </span>
                 </div>
                 {retranslateData.note && (
@@ -897,11 +773,11 @@ export default function ClipInspectorPanel({
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                 {retranslateData.options.map((opt, i) => {
-                  const isCompactOpt = opt.style === 'compact' || String(opt.label || '').includes('ខ្លីចំអត្ថន័យ');
+                  const isBest = opt.style === 'compact' || i === 1;
                   const cleanOptText = cleanKhmerText(opt.text);
                   const isAppliedOpt = Boolean(cleanOptText && cleanKhmerText(localKhmerText) === cleanOptText);
-                  const optWords = cleanOptText ? cleanOptText.trim().split(/\s+/).filter(Boolean).length : 0;
-                  const isFit = slotWordBudget ? optWords <= slotWordBudget : true;
+                  const optChars = countKhmerChars(cleanOptText);
+                  const isFit = optChars <= slotCharBudget;
 
                   return (
                     <button
@@ -917,10 +793,10 @@ export default function ClipInspectorPanel({
                         padding: '7px 8px',
                         background: isAppliedOpt
                           ? 'rgba(56, 189, 248, 0.16)'
-                          : (isCompactOpt ? 'rgba(56, 189, 248, 0.08)' : 'var(--bg-secondary-panel)'),
+                          : (isBest ? 'rgba(56, 189, 248, 0.08)' : 'var(--bg-secondary-panel)'),
                         border: isAppliedOpt
                           ? '1px solid var(--primary-accent)'
-                          : (isCompactOpt ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid var(--border-subtle)'),
+                          : (isBest ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid var(--border-subtle)'),
                         borderRadius: 'var(--radius-xs)',
                         color: 'var(--text-primary)',
                         fontSize: 'var(--text-sm)',
@@ -936,19 +812,18 @@ export default function ClipInspectorPanel({
                           fontSize: '10.5px',
                           padding: '1px 6px',
                           borderRadius: 'var(--radius-xs)',
-                          background: isAppliedOpt || isCompactOpt ? 'var(--btn-primary-bg)' : 'var(--bg-elevated-panel)',
-                          color: isAppliedOpt || isCompactOpt ? '#FFFFFF' : 'var(--text-secondary)',
+                          background: isAppliedOpt || isBest ? 'var(--btn-primary-bg)' : 'var(--bg-elevated-panel)',
+                          color: isAppliedOpt || isBest ? '#FFFFFF' : 'var(--text-secondary)',
                           fontWeight: 700,
                           whiteSpace: 'nowrap',
                         }}>
-                          {opt.label}
+                          {i + 1} · {opt.label}
                         </span>
-                        <span style={{ flex: 1, fontWeight: isAppliedOpt || isCompactOpt ? 600 : 400 }}>{cleanOptText}</span>
+                        <span style={{ flex: 1, fontWeight: isAppliedOpt || isBest ? 600 : 400 }}>{cleanOptText}</span>
                         {isAppliedOpt && (
                           <CheckCircle2 size={13} color="#34D399" style={{ flexShrink: 0, marginTop: 2 }} />
                         )}
                       </div>
-                      {slotWordBudget && (
                         <div style={{ paddingLeft: '2px', display: 'flex', alignItems: 'center', gap: 4 }}>
                           <span style={{
                             fontSize: '11px',
@@ -956,18 +831,16 @@ export default function ClipInspectorPanel({
                             color: isFit ? '#34D399' : '#F87171',
                           }}>
                             {isFit
-                              ? `${optWords}/${slotWordBudget} ពាក្យ ✓ ចូល slot`
-                              : `${optWords}/${slotWordBudget} ពាក្យ ⚠ លើស`}
+                              ? `${optChars}/${slotCharBudget} អក្សរ ✓ ចូល slot`
+                              : `${optChars}/${slotCharBudget} អក្សរ ⚠ លើស`}
                           </span>
                         </div>
-                      )}
                     </button>
                   );
                 })}
               </div>
             </div>
-          );
-        })()}
+        )}
 
         {/* Missing Text Remedy */}
         {isKhmerEmpty && (
@@ -988,7 +861,7 @@ export default function ClipInspectorPanel({
             <button
               type="button"
               disabled={isRetranslating || isNonSpeech}
-              onClick={handleTranslateThisLine}
+              onClick={handleAiRetranslate}
               className="btn-primary"
               style={{ minHeight: 28, padding: '3px 10px', fontSize: '12px' }}
             >

@@ -172,6 +172,11 @@ function MediaLibrary({
       customPrompt: options?.customPrompt !== undefined ? String(options.customPrompt).trim() : promptInput.trim(),
       force: Boolean(options?.force),
       confirmed: Boolean(options?.confirmed),
+      overwriteEditedClips: Boolean(
+        options?.overwriteEditedClips !== undefined
+          ? options.overwriteEditedClips
+          : (options?.force || options?.confirmed)
+      ),
     });
   };
 
@@ -530,6 +535,7 @@ function MediaLibrary({
       {activeTab === 'subtitles' && (
         <ScriptReviewTab
           scriptData={scriptData}
+          activeSeries={activeSeries}
           activeEpisode={activeEpisode}
           selectedVideo={selectedVideo}
           seriesId={seriesId}

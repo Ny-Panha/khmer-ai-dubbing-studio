@@ -144,8 +144,8 @@ test('retranslateBatchDialogues works cleanly with OpenAI JSON array responses',
   const mockOpenAiClient = createSmartOpenAIClient('sk-batch-test', {
     fetchImpl: async (_url, init) => {
       const payload = JSON.parse(init.body);
-      // JSON Array prompt must NOT force json_object
-      assert.equal(payload.response_format, undefined);
+      // Shared dialoguePrompt requests a JSON object wrapper while parser still accepts JSON array replies cleanly
+      assert.deepEqual(payload.response_format, { type: 'json_object' });
       return {
         ok: true,
         status: 200,

@@ -15,16 +15,11 @@ const {
 const { validateStrictSourceCueMapping } = require('../pipelineTypes');
 const {
   cleanKhmerDialogueText,
-  MAX_TTS_FIT_SPEED,
-  computeMaxFitKhmerChars,
-  computeKhmerSlotBudget,
   hasExplicitSegmentTiming,
   getSegmentEffectiveDuration,
 } = require('./stage6PromptAndConsistency');
-const {
-  detectBookishKhmerIssues,
-  formatBookishRepairFeedback,
-} = require('../../../utils/dubbingPromptRules');
+const { formatBookishRepairFeedback } = require('../../../utils/dubbingPromptRules');
+const { verifyDialogue, computeDialogueBudget } = require('../../dialogueVerifier');
 const {
   classifyTextEvent,
   isIntroductionCategory,
@@ -127,13 +122,30 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
     const qualityCheck = issue || validateKhmerTranslationQuality(khmerText, origChinese, seg);
     const isRecapMode = mode === 'recap' || mode === 'cinematic_recap';
     const isManualText = Boolean(seg.manualTextOverridden || seg.translationSource === 'manual' || seg.userOverridden);
-    const bookishIssues = (!keepOriginalCue && !isRecapMode && !isManualText && khmerText)
-      ? detectBookishKhmerIssues(khmerText, {
-          genre: seg.genre || genre,
-          isRecap: false,
-          durationSec: seg.duration,
-        })
-      : { hard: [], context: [], totalHard: 0, totalContext: 0, total: 0, needsRepair: false };
+    const hasTiming = hasExplicitSegmentTiming(seg);
+    const effectiveDurSec = hasTiming ? getSegmentEffectiveDuration(scriptSegments, idx) : null;
+    const slotBudget = computeDialogueBudget(effectiveDurSec);
+    const verifierCue = {
+      ...seg,
+      sourceChineseToTranslate: origChinese,
+      durationSec: slotBudget.durationSec,
+      slotSec: slotBudget.slotSec,
+      maxKhmerChars: slotBudget.maxKhmerChars,
+    };
+    const verifierRes = (!keepOriginalCue && !isRecapMode && !isManualText)
+      ? verifyDialogue(verifierCue, khmerText, { genre: seg.genre || genre })
+      : null;
+    const bookishIssues = verifierRes?.bookish
+      || { hard: [], context: [], strictContextHits: [], totalHard: 0, totalContext: 0, total: 0, needsRepair: false };
+    const blockingVerifierCodes = verifierRes
+      ? verifierRes.issues.filter((code) => (
+          code === 'ACKNOWLEDGMENT_GENDER_MISMATCH' ||
+          code === 'PRONOUN_REPEATED_3PLUS' ||
+          code === 'REPEATED_WORD_3PLUS' ||
+          code === 'INVALID_SHORT_REPLY' ||
+          code === 'SOUND_LABEL'
+        ))
+      : [];
     if (isPlaceholderKhmer || isPunctuationOnlyKhmer || (hasChineseLeak && !hasAnyKhmerLetter)) {
       khmerText = '';
     }
@@ -191,7 +203,18 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
       errors.push(
         `អត្ថបទបកប្រែមិនត្រឹមត្រូវ "${khmerText}" (${qualityCheck.code || 'INVALID_TRANSLATION'} — ត្រូវបកប្រែជាភាសាខ្មែរពេញលេញឡើងវិញ)`
       );
-    } else if (bookishIssues.totalHard > 0) {
+    } else if (blockingVerifierCodes.length > 0) {
+      missingTranslationCount++;
+      const cueRef = seg.sourceCueId || seg.segmentId || idx + 1;
+      missingCueIds.push(cueRef);
+      seg.translationWarning = seg.translationWarning || blockingVerifierCodes[0];
+      seg.translationStatus = 'review_needed';
+      seg.reviewNeeded = true;
+      seg.translationIssues = [...new Set([...(seg.translationIssues || []), ...(verifierRes?.reasons || [])])];
+      errors.push(
+        `[${blockingVerifierCodes.join(',')}] អត្ថបទបកប្រែមិនត្រឹមត្រូវ "${khmerText}" — ${verifierRes.reason}`
+      );
+    } else if (bookishIssues.needsRepair) {
       const cueRef = seg.sourceCueId || seg.segmentId || idx + 1;
       bookishReviewCueIds.push(cueRef);
       missingCueIds.push(cueRef);
@@ -199,8 +222,11 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
       seg.translationStatus = 'review_needed';
       seg.reviewNeeded = true;
       translatedCount++;
+      const flaggedBookish = bookishIssues.totalHard > 0
+        ? bookishIssues.hard
+        : (bookishIssues.strictContextHits?.length ? bookishIssues.strictContextHits : bookishIssues.context);
       errors.push(
-        `[BOOKISH_KHMER] ឃ្លាបែបភាសាសៀវភៅ "${khmerText}" — ${formatBookishRepairFeedback(bookishIssues)}`
+        `[BOOKISH_KHMER] ឃ្លាបែបភាសាសៀវភៅ "${khmerText}" — ${formatBookishRepairFeedback(flaggedBookish)}`
       );
     } else {
       translatedCount++;
@@ -210,30 +236,40 @@ async function translateAndValidateKhmer({ fastOcr = false, scriptSegments = [],
       }
     }
 
-    // Advisory only: length cannot prove semantic accuracy. Preserve the text and
-    // cue mapping, but expose extreme compression for review rather than silently
-    // treating it as verified meaning. Never alter user-authored translations.
-    if (!seg.manualTextOverridden && seg.translationSource !== 'manual' && !seg.userOverridden &&
-        isSuspiciouslyShortKhmerTranslation(origChinese, khmerText)) {
-      semanticReviewCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
+    // Advisory only: length and semantic-drop checks expose compression/meaning loss for review
+    // without breaking 1:1 mapping or altering user-authored translations.
+    const cueRefForReview = seg.sourceCueId || seg.segmentId || idx + 1;
+    const isShortSuspicious = !seg.manualTextOverridden && seg.translationSource !== 'manual' && !seg.userOverridden &&
+      isSuspiciouslyShortKhmerTranslation(origChinese, khmerText);
+    const hasMeaningDrop = Boolean(verifierRes?.meaningLoss && !blockingVerifierCodes.length);
+    if (isShortSuspicious || hasMeaningDrop) {
+      if (!semanticReviewCueIds.includes(cueRefForReview)) {
+        semanticReviewCueIds.push(cueRefForReview);
+      }
       seg.reviewNeeded = true;
-      const warning = 'POTENTIAL_SEMANTIC_LOSS: អត្ថបទខ្មែរខ្លីខ្លាំងធៀបនឹងអត្ថបទចិនដើម សូមពិនិត្យអត្ថន័យ';
-      seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
-    }
-
-    // Advisory duration-budget check (honest review flag when valid Khmer still exceeds <=1.25x Edge TTS fit ceiling).
-    if (!keepOriginalCue && !isRecapMode && !isManualText && khmerText &&
-        qualityCheck.valid && !hasChineseLeak && !hasForeignLeak && !isDescriptiveSoundSubstitution &&
-        hasExplicitSegmentTiming(seg)) {
-      const budget = computeKhmerSlotBudget(getSegmentEffectiveDuration(scriptSegments, idx));
-      const maxFitChars = computeMaxFitKhmerChars(budget.durationSec, MAX_TTS_FIT_SPEED, khmerText);
-      if (khmerText.length > maxFitChars) {
-        overBudgetCueIds.push(seg.sourceCueId || seg.segmentId || idx + 1);
-        seg.reviewNeeded = true;
-        seg.translationWarning = seg.translationWarning || 'OVER_DURATION_BUDGET';
-        const warning = `OVER_DURATION_BUDGET: អត្ថបទខ្មែរ ${khmerText.length} តួអក្សរ វែងជាងដែនកំណត់ ${maxFitChars} តួ (គោលដៅ ${budget.maxKhmerChars} តួ) សម្រាប់រយៈពេល ${budget.durationSec}s`;
+      if (isShortSuspicious) {
+        const warning = 'POTENTIAL_SEMANTIC_LOSS: អត្ថបទខ្មែរខ្លីខ្លាំងធៀបនឹងអត្ថបទចិនដើម សូមពិនិត្យអត្ថន័យ';
         seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
       }
+      if (hasMeaningDrop) {
+        const meaningReasons = verifierRes.reasons.filter((r) => r.startsWith('MISSING_'));
+        if (meaningReasons.length) {
+          seg.translationIssues = [...new Set([...(seg.translationIssues || []), ...meaningReasons])];
+          seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), `MEANING_REVIEW: ${meaningReasons.join('; ')}`])];
+        }
+      }
+    }
+
+    // Advisory duration-budget check aligned with dialogueVerifier computeDialogueBudget (15 ch/s).
+    if (!keepOriginalCue && !isRecapMode && !isManualText && khmerText &&
+        qualityCheck.valid && !hasChineseLeak && !hasForeignLeak && !isDescriptiveSoundSubstitution &&
+        hasTiming && verifierRes?.issues?.includes('OVER_DURATION_BUDGET')) {
+      overBudgetCueIds.push(cueRefForReview);
+      seg.reviewNeeded = true;
+      seg.translationWarning = seg.translationWarning || 'OVER_DURATION_BUDGET';
+      const warning = `OVER_DURATION_BUDGET: អត្ថបទខ្មែរ ${verifierRes.charCount} តួអក្សរ វែងជាងដែនកំណត់ ${verifierRes.maxKhmerChars} តួ សម្រាប់រយៈពេល ${slotBudget.slotSec}s`;
+      seg.validationWarnings = [...new Set([...(seg.validationWarnings || []), warning])];
+      seg.translationIssues = [...new Set([...(seg.translationIssues || []), ...verifierRes.reasons.filter((r) => r.startsWith('OVER_DURATION_BUDGET'))])];
     }
 
     // Validate start/end timing invariant

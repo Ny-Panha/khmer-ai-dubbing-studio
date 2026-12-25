@@ -255,7 +255,8 @@ Return JSON ONLY matching this schema:
     if (pronouns.some(word => c.currentKhmer.includes(word) && !rewritten.includes(word))) continue;
     if ((c.currentKhmer.match(/[?？]/g) || []).length > 1 &&
         (rewritten.match(/[?？]/g) || []).length < 2) continue;
-    if (rewritten === c.currentKhmer) continue;
+    const stripPunct = (str) => String(str || '').replace(/[!?！？.,។៖…\s]+/g, '');
+    if (rewritten === c.currentKhmer || stripPunct(rewritten) === stripPunct(c.currentKhmer)) continue;
     if (!ttsOptions.compareBaseDur && !c.hasHanzi && rewritten.length >= c.currentKhmer.length) continue;
     const attemptKey = JSON.stringify([segId, rewritten]);
     if (ttsOptions.attemptedRewrites?.has(attemptKey)) continue;

@@ -179,7 +179,7 @@ function resolveOpenAICascadeModels(requestedModel = null) {
 }
 
 /**
- * Resolve effective translation provider ('openai' | 'gemini').
+ * Resolve effective translation provider ('muse4ai' | 'openai' | 'gemini').
  * 'auto' uses OpenAI GPT automatically whenever OPENAI_API_KEY is configured (unless TRANSLATION_PROVIDER=gemini).
  */
 function resolveTranslationProvider({
@@ -190,10 +190,12 @@ function resolveTranslationProvider({
     syncOpenAIKeysFromEnvFilesIfChanged();
   }
   const normReq = String(requestedProvider || '').trim().toLowerCase();
+  if (normReq === 'muse4ai' || normReq === 'muse') return 'muse4ai';
   if (normReq === 'openai' || normReq === 'gpt') return 'openai';
   if (normReq === 'gemini') return 'gemini';
 
   const envPref = String(process.env.TRANSLATION_PROVIDER || 'auto').trim().toLowerCase();
+  if (envPref === 'muse4ai' || envPref === 'muse') return 'muse4ai';
   if (envPref === 'openai' || envPref === 'gpt') return 'openai';
   if (envPref === 'gemini') return 'gemini';
 

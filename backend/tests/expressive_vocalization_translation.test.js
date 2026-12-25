@@ -248,14 +248,14 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
         const prompt = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
         const sysInst = config?.systemInstruction || '';
         seenConfigs.push({ prompt, systemInstruction: sysInst });
-        if ((prompt + '\n' + sysInst).includes('Return EXACTLY 3 options')) {
+        if ((prompt + '\n' + sysInst).includes('Return exactly 3 requested styles') || (prompt + '\n' + sysInst).includes('"options":[')) {
           return {
             text: JSON.stringify({
               chinese: '我等你',
               options: [
                 { style: 'classical', label: '🎭 សម្ដីកុនបុរាណ', text: 'ខ្ញុំនឹងចាំបង។' },
                 { style: 'compact', label: '📝 ខ្លីចំអត្ថន័យ', text: 'ខ្ញុំចាំបង។' },
-                { style: 'dramatic', label: '⚡ អារម្មណ៍តួអង្គ', text: 'ខ្ញុំនឹងចាំបង។' },
+                { style: 'dramatic', label: '⚡ អារម្មណ៍តួអង្គ', text: 'ខ្ញុំនៅចាំបងជានិច្ច!' },
               ],
               note: 'ចាំបង',
             }),
@@ -277,7 +277,8 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
 
   const singleRes = await retranslateSingleDialogue('我等你', null, { aiClient: mockAiClient });
   assert.equal(singleRes.options[1].text, 'ខ្ញុំចាំបង។');
-  assert.match(seenConfigs[0].systemInstruction, /EXPRESSIVE SOUNDS/);
+  assert.match(seenConfigs[0].prompt, /STUTTER & EMOTION RULES:/);
+  assert.match(seenConfigs[0].prompt, /Pure interjections alone/);
 
   const soundOnlyBatch = await retranslateBatchDialogues([
     { id: 8, originalChineseText: '呵呵', khmerText: 'ហេហេ' },
@@ -302,14 +303,14 @@ test('geminiService single, batch normal & compact dubbing prompts include expre
   assert.equal(compactOut[1].sourceCueId, 'cue_11');
   assert.equal(compactOut[1].khmer, 'ខ្ញុំដឹងហើយ។');
   assert.equal(compactOut[1].voice, 'km-KH-PisethNeural');
-  assert.match(seenConfigs[1].prompt, /Expressive Sounds & Emotional Vocalizations \(AUTO-COMPACT SAFE\)/);
-  assert.match(seenConfigs[1].prompt, /ហាហាហាហា!/);
+  assert.match(seenConfigs[1].prompt, /STUTTER & EMOTION RULES:/);
+  assert.match(seenConfigs[1].prompt, /Pure interjections alone/);
 
   await retranslateBatchDialogues(inputSegs, null, {
     aiClient: mockAiClient,
     style: 'natural',
   });
-  assert.match(seenConfigs[2].prompt, /EXPRESSIVE SOUNDS/);
+  assert.match(seenConfigs[2].prompt, /STUTTER & EMOTION RULES:/);
 });
 
 test('Stage 9 does not shorten vocal-only cues and still repairs overflowing dialogue', async () => {

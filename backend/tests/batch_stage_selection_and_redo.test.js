@@ -709,3 +709,229 @@ test('Script Fast processes selected fresh and broken episodes, respects cancell
   await dispatch(false);
   assert.equal(calls.length, 1);
 });
+
+test('8. Batch Again / Redo clears old output & done status first across all steps on 117/117 done SS2-style episodes', async () => {
+  const mod = await import(HELPER_URL);
+  const helpersMod = await import(
+    pathToFileURL(path.join(FRONTEND_SRC, 'components', 'dashboard', 'geminiRouteHelpers.js')).href
+  );
+
+  // Build 117 lightweight summary episodes matching real SS2 Clean BGM 117/117 done state
+  const ss2SummaryDone = Array.from({ length: 117 }, (_, idx) => ({
+    id: `ep_${idx + 1}`,
+    episodeNumber: idx + 1,
+    title: `ភាគទី ${idx + 1}`,
+    hasVideo: true,
+    video: {},
+    isSummary: true,
+    audioGenerated: true,
+    hasAudio: true,
+    audioOutdated: false,
+    isDemucsDone: true,
+    hasDemucs: true,
+    separationPreset: 'turbo',
+    cleanBgmMode: 'smart',
+    separationPresetsReady: ['turbo'],
+    summaryStats: { n: 40, tb: 0, vb: 0, b: 0, av: 1, ar: 1, vr: 38, sc: 38, vm: 0, af: 1, cm: 1, ocr: 0 },
+  }));
+
+  const smartCtx = { separationPreset: 'turbo', cleanBgmMode: 'smart' };
+  const beforeStats = mod.computeBatchSidebarStats(ss2SummaryDone, smartCtx);
+  assert.equal(beforeStats.cleanBgmCount, 117);
+  assert.equal(beforeStats.voicedCount, 117);
+  assert.equal(beforeStats.autofitCount, 117);
+  assert.equal(beforeStats.compactCount, 117);
+  assert.equal(beforeStats.scriptedCount, 117);
+
+  // 1) Clean BGM force rerun clears 117/117 -> 0/117 immediately (while preserving sibling fight_sfx preset on multi-preset episodes)
+  const clearedBgm = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'clean_bgm', { separationPreset: 'turbo' }));
+  assert.equal(mod.computeBatchSidebarStats(clearedBgm, smartCtx).cleanBgmCount, 0);
+  assert.equal(mod.computeUnifiedStageSummary(clearedBgm, 'demucs', smartCtx).todo, 117);
+  assert.equal(mod.computeUnifiedStageSummary(clearedBgm, 'demucs', smartCtx).done, 0);
+
+  const multiPresetEp = makeEpisode(1, { hasScript: true, hasAudio: true, hasAutoFit: true, hasDemucsTurbo: true, hasDemucsFight: true });
+  const clearedTurboOnly = mod.applyEpisodeForceRerunClear(multiPresetEp, 'clean_bgm', { separationPreset: 'turbo' });
+  assert.equal(helpersMod.checkEpisodeHasDemucsReady(clearedTurboOnly, null, null, 'turbo', 'smart'), false, 'Cleared turbo preset must not be marked ready');
+  assert.equal(helpersMod.checkEpisodeHasDemucsReady(clearedTurboOnly, null, null, 'fight_sfx'), true, 'Sibling fight_sfx preset must stay intact');
+
+  // 2) Voice force rerun clears voicedCount 117 -> 0 while keeping script intact
+  const clearedVoice = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'voice'));
+  assert.equal(mod.computeBatchSidebarStats(clearedVoice, smartCtx).voicedCount, 0);
+  assert.equal(mod.computeBatchSidebarStats(clearedVoice, smartCtx).scriptedCount, 117);
+  const fullVoicedEp = makeEpisode(2, { hasScript: true, hasAudio: true, hasAutoFit: true, hasDemucsTurbo: true });
+  const clearedFullVoice = mod.applyEpisodeForceRerunClear(fullVoicedEp, 'voice');
+  assert.equal(helpersMod.checkEpisodeHasAudioReady(clearedFullVoice), false);
+  assert.equal(helpersMod.checkEpisodeHasScript(clearedFullVoice), true);
+
+  // 3) Auto-Fit force rerun clears autofitCount 117 -> 0 on BOTH summary and full episodes
+  const clearedAutoFit = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'autofit'));
+  assert.equal(mod.computeBatchSidebarStats(clearedAutoFit, smartCtx).autofitCount, 0);
+  const clearedFullAutoFit = mod.applyEpisodeForceRerunClear(fullVoicedEp, 'autofit');
+  assert.equal(helpersMod.checkEpisodeHasAutoFitReady(clearedFullAutoFit), false);
+
+  // 4) Compact force rerun clears compactCount 117 -> 0
+  const clearedCompact = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'compact'));
+  assert.equal(mod.computeBatchSidebarStats(clearedCompact, smartCtx).compactCount, 0);
+
+  // 5) Translate force rerun clears script 117 -> 0 while keeping hasVideo intact
+  const clearedTranslate = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'translate'));
+  assert.equal(mod.computeBatchSidebarStats(clearedTranslate, smartCtx).scriptedCount, 0);
+  assert.equal(clearedTranslate.every((ep) => ep.hasVideo === true), true);
+
+  // 6) All3 force rerun clears all stages to 0
+  const clearedAll = ss2SummaryDone.map((ep) => mod.applyEpisodeForceRerunClear(ep, 'all3', { separationPreset: 'turbo' }));
+  const allAfter = mod.computeBatchSidebarStats(clearedAll, smartCtx);
+  assert.equal(allAfter.scriptedCount, 0);
+  assert.equal(allAfter.voicedCount, 0);
+  assert.equal(allAfter.cleanBgmCount, 0);
+  assert.equal(allAfter.allDoneCount, 0);
+});
+
+test('9. Backend force=true bypasses fast-remix cache, clears old stems first, and UI renders live running progress on Again', async () => {
+  const os = require('node:os');
+  const { spawnSync } = require('node:child_process');
+  const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
+  const audioSeparationService = require('../services/audioSeparationService');
+
+  // A. Isolated tmpdir check: separateAudio({ force: true }) removes stale selective_clean_bgm.wav & provenance and reruns cleanly
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'batch_again_force_'));
+  const cacheOutDir = path.join(tmpDir, 'cache');
+  const wavPath = path.join(tmpDir, 'ep_done.wav');
+  try {
+    spawnSync(ffmpegPath, [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
+      '-ac', '2', '-ar', '44100', wavPath,
+    ], { stdio: 'ignore', windowsHide: true });
+
+    const first = await audioSeparationService.separateAudio({
+      audioPath: wavPath,
+      outputDir: cacheOutDir,
+      seriesId: 'series_again_test',
+      episodeId: 'ep_1',
+      separationPreset: 'ffmpeg_fast',
+      jobId: 'sep_ep_1_first',
+      force: false,
+    });
+    assert.equal(first.status, 'success');
+    // Plant stale selective artifact from old run
+    const staleSelective = path.join(cacheOutDir, 'selective_clean_bgm.wav');
+    const staleMeta = path.join(cacheOutDir, 'selective_clean_bgm.meta.json');
+    fs.writeFileSync(staleSelective, 'stale_v3_bytes');
+    fs.writeFileSync(staleMeta, JSON.stringify({ version: 'v3_inward_fades' }));
+
+    const rerun = await audioSeparationService.separateAudio({
+      audioPath: wavPath,
+      outputDir: cacheOutDir,
+      seriesId: 'series_again_test',
+      episodeId: 'ep_1',
+      separationPreset: 'ffmpeg_fast',
+      jobId: 'sep_ep_1_again',
+      force: true,
+    });
+    assert.equal(rerun.status, 'success');
+    assert.equal(rerun.isCached, false, 'force=true must rerun instead of returning cache');
+    assert.equal(rerun.jobId, 'sep_ep_1_again');
+    assert.equal(fs.existsSync(staleSelective), false, 'Stale selective_clean_bgm.wav must be cleared before rerun');
+    assert.equal(fs.existsSync(staleMeta), false, 'Stale selective_clean_bgm.meta.json must be cleared before rerun');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // B. Static & wiring invariants across backend route, runner context, queue bar, episode card, and progress cards
+  const sepRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, 'backend', 'routes', 'audio', 'audioSeparationRoutes.js'), 'utf8');
+  const sepHelpersSrc = fs.readFileSync(path.join(ROOT_DIR, 'backend', 'routes', 'audio', 'audioSeparationHelpers.js'), 'utf8');
+  const runnerCtxSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingRunnerContext.jsx'), 'utf8');
+  const focusBarSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'BatchStageFocusBar.jsx'), 'utf8');
+  const queueSectionSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'BatchQueueSection.jsx'), 'utf8');
+  const epCardSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'BatchEpisodeCard.jsx'), 'utf8');
+  const demucsCardSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'route-runners', 'EpisodeDemucsProgressCard.jsx'), 'utf8');
+  const ttsCardSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'route-runners', 'EpisodeTtsProgressCard.jsx'), 'utf8');
+  const autofitCardSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'route-runners', 'EpisodeAutoFitProgressCard.jsx'), 'utf8');
+  const batchDemucsSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'useBatchDemucsRunner.js'), 'utf8');
+  const audioApiSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'services', 'api', 'audioApi.js'), 'utf8');
+
+  assert.ok(sepRoutesSrc.includes('const forceFullRerun = Boolean(forceDemucs || (force && !remixOnly));'));
+  assert.ok(sepRoutesSrc.includes('if (!forceFullRerun && separationPreset !== "fight_sfx")'));
+  assert.ok(sepRoutesSrc.includes('await clearCleanBgmMetadata(pSeriesId, pEpisodeId, separationPreset);'));
+  assert.ok(sepHelpersSrc.includes('async function clearCleanBgmMetadata'));
+  assert.ok(audioApiSrc.includes('forceDemucs: true'));
+  assert.ok(runnerCtxSrc.includes('clearEpisodesForForceRerun(originSeriesId, stepType, queue, options);'));
+  assert.ok(focusBarSrc.includes('const redoDisabled = !actionTargets.canRedo || selectionLocked;'));
+  assert.ok(focusBarSrc.includes('data-testid="top-stage-running-progress"'));
+  assert.ok(focusBarSrc.includes("onBeforeStageRedo?.('clean_bgm'"));
+  assert.ok(queueSectionSrc.includes('data-testid="clean-bgm-queue-running-badge"'));
+  assert.ok(queueSectionSrc.includes("if (stageStatusFilter === 'done')"));
+  assert.ok(epCardSrc.includes('isFocusedStageRunning'));
+  assert.ok(epCardSrc.includes('runSingleAutoFitSpeed(ep, { force: isAutoFitted })'));
+  assert.ok(batchDemucsSrc.includes("buildEpisodeForceRerunClearPatch(prevEp || targetEp, 'clean_bgm'"));
+  assert.ok(demucsCardSrc.includes('minUpdatedAt') && demucsCardSrc.includes('setInternalLiveStats(null)'));
+  assert.ok(ttsCardSrc.includes('minUpdatedAt') && ttsCardSrc.includes('setInternalLiveStats(null)'));
+  assert.ok(autofitCardSrc.includes('minUpdatedAt') && autofitCardSrc.includes('setInternalLiveStats(null)'));
+});
+
+test('10. Step 1 Again confirmation sets overwriteEditedClips only for selected reruns while first run & fillMissing keep preserve guard', async () => {
+  const stageMod = await import(HELPER_URL);
+  const adapterMod = await import(pathToFileURL(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'dubbingExecutionAdapter.js')).href);
+
+  const episodes = buildEpisodeSeries(5, () => ({ hasScript: true }));
+  const selected = new Set(['ep_3', 'ep_4']);
+
+  // Redo dispatch targets ONLY selected EP3 & EP4 with overwriteEditedClips=true
+  for (const stageKey of ['script', 'all']) {
+    const dispatch = stageMod.buildStageRedoDispatch({
+      episodes,
+      stageKey,
+      selectedEpIds: selected,
+    });
+    assert.ok(dispatch);
+    assert.deepEqual(dispatch.episodes.map((e) => e.id), ['ep_3', 'ep_4']);
+    assert.equal(dispatch.options.force, true);
+    assert.equal(dispatch.options.confirmed, true);
+    assert.equal(dispatch.options.overwriteEditedClips, true);
+
+    const plan = stageMod.resolveStageActionTargets({ episodes, stageKey, selectedEpIds: selected });
+    const dialog = stageMod.buildStageRedoConfirmDialog(plan, {});
+    assert.ok(dialog.message.includes('ឃ្លាដែលបានកែដោយដៃ'), `${stageKey}: redo dialog must inform user about edited clips`);
+  }
+
+  // normalizeDubbingOptions: first run & fillMissing keep overwriteEditedClips=false; Again sets true
+  const ep3 = episodes[2];
+  const firstRunNorm = adapterMod.normalizeDubbingOptions(ep3, 'translate', {}, { seriesId: 's1' });
+  assert.equal(firstRunNorm.force, false);
+  assert.equal(firstRunNorm.confirmed, false);
+  assert.equal(firstRunNorm.overwriteEditedClips, false);
+
+  const fillMissingNorm = adapterMod.normalizeDubbingOptions(
+    ep3,
+    'translate',
+    { fillMissing: true, force: true, overwriteEditedClips: true },
+    { seriesId: 's1' }
+  );
+  assert.equal(fillMissingNorm.fillMissing, true);
+  assert.equal(fillMissingNorm.overwriteEditedClips, false, 'fillMissing must never overwrite edited clips');
+
+  const againNorm = adapterMod.normalizeDubbingOptions(
+    ep3,
+    'translate',
+    { force: true, confirmed: true, overwriteEditedClips: true },
+    { seriesId: 's1' }
+  );
+  assert.equal(againNorm.overwriteEditedClips, true);
+
+  // End-to-end wiring checks across frontend & backend entrypoints
+  const batchHelpersSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'gemini-route', 'geminiRouteBatchHelpers.js'), 'utf8');
+  const singleRunnersSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'singleEpisodeRunners.js'), 'utf8');
+  const focusBarSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'components', 'dashboard', 'BatchStageFocusBar.jsx'), 'utf8');
+  const stepCardsSrc = fs.readFileSync(path.join(FRONTEND_SRC, 'features', 'dubbing-runner', 'DubbingStepCardsBar.jsx'), 'utf8');
+  const jobRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, 'backend', 'routes', 'jobRoutes.js'), 'utf8');
+  const scriptRoutesSrc = fs.readFileSync(path.join(ROOT_DIR, 'backend', 'routes', 'scriptRoutes.js'), 'utf8');
+  const persistSrc = fs.readFileSync(path.join(ROOT_DIR, 'backend', 'services', 'episode', 'episodeScriptPersist.js'), 'utf8');
+
+  assert.ok(batchHelpersSrc.includes('overwriteEditedClips: force === true'));
+  assert.ok(singleRunnersSrc.includes('overwriteEditedClips: Boolean(norm.overwriteEditedClips)'));
+  assert.ok(focusBarSrc.includes('overwriteEditedClips: true'));
+  assert.ok(stepCardsSrc.includes('overwriteEditedClips: true'));
+  assert.ok(jobRoutesSrc.includes('overwriteEditedClips'));
+  assert.ok(scriptRoutesSrc.includes('overwriteEditedClips: allowOverwriteEditedClips'));
+  assert.ok(persistSrc.includes('const allowOverwriteEditedClips = Boolean(overwriteEditedClips) && !fillMissingMergeInfo;'));
+});

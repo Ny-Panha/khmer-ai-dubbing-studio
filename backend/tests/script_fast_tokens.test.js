@@ -21,8 +21,8 @@ test('An isolated OCR mismatch with strong context keeps the original and manual
     khmerText: 'កែដោយដៃ', voiceOverride: 'custom', voiceGender: 'male' };
   const [cue] = alignSubtitleSpeech([{ startSec: 2, endSec: 4, chineseText: prev.chineseText }],
     [span('指不定现在憋着坏怎么骂我呢', 2)]);
-  assert.equal(cue.chineseText, '指不定现在憋着坏怎么骂我呢');
-  assert.equal(cue.ocrOriginalText, prev.chineseText);
+  assert.equal(cue.chineseText, prev.chineseText);
+  assert.equal(cue.timingSource, 'asr');
   const [saved] = restoreScriptCorrections([cue], [prev]);
   assert.equal(saved.khmerText, prev.khmerText);
   assert.equal(applyFastVoiceEvidence(saved).voiceId, 'custom');
@@ -97,7 +97,7 @@ test('Script Fast preserves corrected source, manual translation and pitch conte
     }) }) } }, report() {}, checkAbort() {},
   });
   assert.equal(saved[0].chineseText, cues[0].chineseText);
-  assert.equal(saved[0].ocrOriginalText, raw[0].chineseText);
+  assert.equal(saved[0].originalChineseText, raw[0].chineseText);
   assert.equal(saved[0].voiceId, 'km-KH-PisethNeural');
   assert.equal(saved[0].khmerText, 'ខ្ញុំកែដោយដៃ។');
   assert.equal(saved[1].voiceId, 'km-KH-SreymomNeural');

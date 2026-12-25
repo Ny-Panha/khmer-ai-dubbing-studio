@@ -33,8 +33,6 @@ const {
   stripDecorativeSubtitleNoise,
   stripRepeatedLeadingTimeCardPrefix,
   sameSubtitleText,
-  isSingleCharOcrFlickerMatch,
-  shouldPreferFlickerReplacement,
   isExactChineseSubtitleMatch,
   deduplicateFuzzyOcrCues,
   areChineseTextsEquivalent,
@@ -232,6 +230,8 @@ async function extractChineseSubtitles({
         (Array.isArray(cached.rawObservations) && cached.rawObservations.some((o) => o.ocrFailed || o.isVerified === false || o.ocrStatus === 'failed' || o.ocrStatus === 'missing'))
       );
       if (!hasUnresolved && cached.ocrMeta?.independentSamples && Array.isArray(cached.visualSegments) && Array.isArray(cached.rawObservations) && cached.visualSegments.length > 0) {
+        cached.visualSegments = deduplicateFuzzyOcrCues(cached.visualSegments);
+        Object.assign(cached.ocrMeta, require('../../../utils/subtitleRuns').mergeSummary(cached.visualSegments));
         if (!cached.ocrMeta?.introConsolidationVersion) {
           const upgradedSegs = consolidateContinuousIntroductionCues(cached.visualSegments, {
             rawObservations: cached.rawObservations,
@@ -2044,66 +2044,13 @@ async function extractChineseSubtitles({
   if (evaluatedCueStates && evaluatedCueStates.length > 0) {
     evaluatedCueStates.sort((a, b) => a.startSec - b.startSec);
 
-    // Pass 2: Merge adjacent states ONLY when exact normalized Chinese text matches,
-    // gap <= 0.25s, and no verified empty frame intervened between them.
+    // Keep frame evidence until the common run merger can report every source clip.
     for (const cue of evaluatedCueStates) {
-      if (visualSegments.length === 0) {
-        visualSegments.push({ ...cue });
-        continue;
-      }
-      const prev = visualSegments[visualSegments.length - 1];
-      const gap = parseFloat((cue.startSec - prev.endSec).toFixed(2));
-      const isAdjacent = gap <= 0.25;
-      const isExact = isExactChineseSubtitleMatch(prev.originalChineseText, cue.originalChineseText);
-      const isFlicker = !isExact && isSingleCharOcrFlickerMatch(prev.originalChineseText, cue.originalChineseText);
-      const isEquivalent = isExact || isFlicker;
-      const hasInterveningEmpty = gap > 0.05 && rawObservations.some(
-        (o) => o.isVerifiedEmpty && o.timestampSec > prev.endSec + 0.02 && o.timestampSec < cue.startSec - 0.02
+      const prev = visualSegments.at(-1);
+      const empty = prev && cue.startSec - prev.endSec > 0.05 && rawObservations.some(
+        o => o.isVerifiedEmpty && o.timestampSec > prev.endSec + 0.02 && o.timestampSec < cue.startSec - 0.02
       );
-
-      if (isAdjacent && isEquivalent && !hasInterveningEmpty) {
-        const prevDur = Math.max(0, (prev.endSec || 0) - (prev.startSec || 0));
-        const cueDur = Math.max(0, (cue.endSec || 0) - (cue.startSec || 0));
-        prev.endSec = Math.max(prev.endSec, cue.endSec);
-        prev.duration = parseFloat((prev.endSec - prev.startSec).toFixed(2));
-        const preferCueText = cue.originalChineseText.length > prev.originalChineseText.length ||
-          (isFlicker && shouldPreferFlickerReplacement(prev.originalChineseText, cue.originalChineseText, prevDur, cueDur));
-        if (preferCueText) {
-          prev.originalChineseText = cue.originalChineseText;
-          prev.chineseText = cue.originalChineseText;
-          prev.textZh = cue.originalChineseText;
-        }
-        if (cue.ocrConfidence === 'low') {
-          prev.ocrConfidence = 'low';
-          prev.reviewNeeded = true;
-          prev.ocrDisagreement = true;
-          prev.uncertainOcr = true;
-        }
-        if (!prev.speakerVisualHint && cue.speakerVisualHint) {
-          prev.speakerVisualHint = cue.speakerVisualHint;
-        }
-        if (!prev.listenerVisualHint && cue.listenerVisualHint) {
-          prev.listenerVisualHint = normalizeListenerVisualHint(cue.listenerVisualHint);
-        }
-        if (!prev.sceneRelationHint && cue.sceneRelationHint) {
-          prev.sceneRelationHint = normalizeSceneRelationHint(cue.sceneRelationHint);
-        }
-        if ((!prev.deliveryType || prev.deliveryType === 'dialogue') && cue.deliveryType && cue.deliveryType !== 'dialogue') {
-          prev.deliveryType = cue.deliveryType;
-        }
-        if (cue.genderVotes) {
-          for (const [k, v] of Object.entries(cue.genderVotes)) {
-            prev.genderVotes[k] = (prev.genderVotes[k] || 0) + v;
-          }
-        }
-      } else {
-        // Prevent overlaps between distinct consecutive cues
-        if (cue.startSec < prev.endSec) {
-          prev.endSec = parseFloat(Math.max(prev.startSec + 0.35, cue.startSec).toFixed(2));
-          prev.duration = parseFloat((prev.endSec - prev.startSec).toFixed(2));
-        }
-        visualSegments.push({ ...cue });
-      }
+      visualSegments.push(empty ? { ...cue, verifiedEmptyBefore: true } : { ...cue });
     }
   } else {
     // Fallback: Group continuous frame observations if cueStates was empty
@@ -2350,6 +2297,7 @@ async function extractChineseSubtitles({
     isComplete,
     unresolvedFrames: Array.from(unresolvedMap.values()),
     ocrMeta: {
+      ...require('../../../utils/subtitleRuns').mergeSummary(finalizedVisualSegments),
       independentSamples: true,
       introConsolidationVersion: 2,
       ocrEngineMode,

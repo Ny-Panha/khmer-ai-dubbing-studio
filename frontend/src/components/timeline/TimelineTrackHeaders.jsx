@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Lock, Eye, EyeOff, Volume2, VolumeX } from 'lucide-react';
+import { getCanonicalBgVolume } from '../../utils/canonicalSchemas';
 
 function TimelineTrackHeaders({
   lockedTracks,
@@ -20,9 +21,14 @@ function TimelineTrackHeaders({
   // Dynamic Unlimited Voice Lanes: Always render headers for all available/empty voice lanes
   const effectiveVoiceRowCount = Math.max(2, voiceRowCount || 2);
 
-  // Compute CLEAN BGM mute state (two-way synced with voiceSettings.duckingVolume === 0)
+  // Compute CLEAN BGM mute state (two-way synced with canonical bgVolume/duckingVolume === 0)
+  const canonicalBgVol = getCanonicalBgVolume(voiceSettings, 0.15);
+  const lastNonZeroBgVolRef = useRef(canonicalBgVol > 0.005 ? canonicalBgVol : 0.15);
+  if (canonicalBgVol > 0.005) {
+    lastNonZeroBgVolRef.current = canonicalBgVol;
+  }
   const isBgmMuted = Boolean(
-    mutedTracks?.cleanBgm || (voiceSettings && typeof voiceSettings.duckingVolume === 'number' && voiceSettings.duckingVolume === 0)
+    mutedTracks?.cleanBgm || (voiceSettings && canonicalBgVol <= 0.005)
   );
 
   const handleToggleVideoMute = (rIdx, trackKey, currentlyMuted) => {
@@ -36,11 +42,14 @@ function TimelineTrackHeaders({
 
   const handleToggleCleanBgmMute = () => {
     const nextMuted = !isBgmMuted;
+    const restoredVol = lastNonZeroBgVolRef.current > 0.005 ? lastNonZeroBgVolRef.current : 0.15;
+    const nextBgVol = nextMuted ? 0 : restoredVol;
     setMutedTracks((p) => ({ ...p, cleanBgm: nextMuted }));
     if (voiceSettings && typeof onUpdateVoiceSettings === 'function') {
       onUpdateVoiceSettings({
         ...voiceSettings,
-        duckingVolume: isBgmMuted ? 0.15 : 0,
+        bgVolume: nextBgVol,
+        duckingVolume: nextBgVol,
       });
     }
   };

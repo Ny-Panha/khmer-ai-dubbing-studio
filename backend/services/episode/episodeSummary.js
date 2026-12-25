@@ -316,6 +316,13 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
   const isOcrPending = isEpisodeOcrOnly(ep) && segmentCount > 0 && brokenScan.textBrokenCount > 0;
   const scanSummary = buildScanOnlySrtSummary(ep);
   const hasZhSrt = (Boolean(scanSummary?.ready) || segments.some((s) => Boolean(extractChineseOnlyFromScriptSegment(s)))) ? 1 : 0;
+  const runtimeCues = Array.isArray(ep.autoFitRuntime?.reviewCues) ? ep.autoFitRuntime.reviewCues : [];
+  const blockedSegIds = runtimeCues.length > 0
+    ? runtimeCues.map((c) => c?.id).filter((id) => id !== undefined && id !== null)
+    : segments
+      .filter((s) => s && !isSegmentMuted(s) && (s.slotPlacementBlocked || s.autoFitStatus === 'too_long' || s.autoFitStatus === 'review'))
+      .map((s) => s.id)
+      .filter((id) => id !== undefined && id !== null);
 
   return {
     n: segmentCount,
@@ -337,6 +344,7 @@ function computeSummaryStats(ep, segments, precomputedAudioState = null) {
     scanSrtReady: Boolean(scanSummary?.ready),
     scanSrtCueCount: scanSummary ? Number(scanSummary.cueCount || 0) : 0,
     hasZhSrt,
+    ...(blockedSegIds.length > 0 ? { src: blockedSegIds.length, sr: blockedSegIds.slice(0, 6) } : {}),
   };
 }
 
@@ -554,6 +562,7 @@ function buildSeriesSummary(series, options = {}) {
     ...(series.detectedGenre ? { detectedGenre: series.detectedGenre } : {}),
     ...(series.videoEditSettings ? { videoEditSettings: series.videoEditSettings } : {}),
     ...(series.ocrRegion ? { ocrRegion: series.ocrRegion } : {}),
+    ...(series.translationProvider ? { translationProvider: series.translationProvider } : {}),
     glossary: { characters: slimChars, terms: [], relationships: slimRelationships },
     seriesSpeakerMapCount: speakerCount,
     isSummary: true,

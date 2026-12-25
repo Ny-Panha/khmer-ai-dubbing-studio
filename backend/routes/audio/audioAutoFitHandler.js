@@ -116,14 +116,14 @@ async function probeAutoFitDurationsInParallel(workItems, abortState) {
   if (workItems.length === 0) return probedMap;
 
   let probeCursor = 0;
-  const probeWorkers = Math.min(8, workItems.length);
+  const probeWorkers = Math.min(4, workItems.length);
   await Promise.all(
     Array.from({ length: probeWorkers }, async () => {
       while (probeCursor < workItems.length && !abortState.aborted) {
         const item = workItems[probeCursor++];
         const provenance = verifyAudioFileProvenance(item.resolvedAudio);
         const fileSpeed = Number(provenance.valid ? provenance.meta.appliedSpeed : item.seg.audioFileSpeed ?? 1);
-        const fileDur = await decodedFileDuration(item.resolvedAudio).catch(() => null);
+        const fileDur = await decodedFileDuration(item.resolvedAudio, abortState).catch(() => null);
         if (fileDur > 0 && fileSpeed > 0) {
           item.currentDur = fileDur * fileSpeed;
           probedMap.set(item.idx, { baseDur: item.currentDur, fileSpeed, fileDur });
@@ -161,22 +161,61 @@ function findTooLongAutoFitItems(workItems, probedMap, cap = AUTOFIT_MAX_SPEED, 
 }
 
 async function measureItemsAtCap(workItems, probedMap, cap, signal) {
-  const segments = workItems.map(it => ({
+  const results = new Map();
+  const needCapItems = [];
+  for (const it of workItems) {
+    const probed = probedMap.get(it.idx);
+    // Cues that already comfortably fit at 1.0x (with 20ms+ margin and no manual trim/shift)
+    // never need a 1.25x atempo decode pass or shortening.
+    const comfortablyFitsAtBase = Boolean(
+      probed &&
+      probed.baseDur > 0 &&
+      probed.baseDur <= it.slotDur - 0.02 &&
+      !it.seg.userShifted &&
+      !it.seg.userTrimmed &&
+      Number(it.seg.audioOffset || 0) === 0
+    );
+    if (comfortablyFitsAtBase) {
+      results.set(it.idx, {
+        id: it.seg.id ?? it.seg.segmentId ?? it.idx + 1,
+        index: it.idx,
+        slotStart: it.slotStart,
+        slotEnd: it.slotEnd,
+        start: it.slotStart,
+        speed: cap,
+        fileSpeed: probed.fileSpeed,
+        reasons: [],
+        requiresShortening: false,
+      });
+    } else {
+      needCapItems.push(it);
+    }
+  }
+  if (!needCapItems.length) return results;
+
+  const segments = needCapItems.map(it => ({
     ...it.seg, startSec: it.slotStart, endSec: it.slotEnd, audioStartSec: it.slotStart,
     audioPath: it.resolvedAudio, speed: cap, audioFileSpeed: probedMap.get(it.idx)?.fileSpeed,
   }));
   const { rows } = await renderSlotAudio(segments, null, { signal });
-  return new Map(rows.map(row => {
-    const item = workItems[row.index];
+  for (const row of rows) {
+    const item = needCapItems[row.index];
     row.requiresShortening = row.reasons.includes("past_slot") ||
       probedMap.get(item.idx)?.baseDur > cap * item.slotDur + 1e-9;
-    return [item.idx, row];
-  }));
+    results.set(item.idx, row);
+  }
+  return results;
 }
 
 async function verifyAutoFitPlacement(result, capMeasurements, cap, resolveAudio, targetSet, signal) {
   // The estimated speed can miss by several milliseconds after FFmpeg's tempo filter.
   // Try the measured cap locally before asking for a rewrite or marking a slot for review.
+  // The segment model stores three decimals. Verify the rate that survives reload.
+  for (const seg of result.segments) {
+    if (seg?._wasAutoFitted && Number.isFinite(seg.speed)) {
+      seg.speed = seg.appliedSpeed = Math.min(cap, Math.ceil(seg.speed * 1000 - 1e-9) / 1000);
+    }
+  }
   const inputs = result.segments.map(seg => ({ ...seg, audioPath: resolveAudio(seg) }));
   let { rows } = await renderSlotAudio(inputs, null, { signal });
   // FFmpeg atempo works in sample windows. Correct only a measured residual, then

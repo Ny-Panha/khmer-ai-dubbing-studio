@@ -475,4 +475,14 @@ export async function saveSeriesOcrRegionApi({ seriesId, ocrRegion }) {
   return await parseResponseJson(res, 'Failed to save OCR Zone');
 }
 
+export async function saveSeriesTranslationProviderApi({ seriesId, translationProvider }) {
+  if (!seriesId) return { success: false, error: 'seriesId is required' };
+  const res = await fetch(`/api/series/${encodeURIComponent(seriesId)}/translation-provider`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ translationProvider }),
+  });
+  return await parseResponseJson(res, 'Failed to save translation provider');
+}
+
 

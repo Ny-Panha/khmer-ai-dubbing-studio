@@ -31,10 +31,12 @@ const AUTOFIT_PERSIST_FIELDS = [
   "baseAudioDurationSec", "rawAudioDurationSec", "naturalAudioDuration",
   "audioFileSpeed", "audioFileDurationSec",
   "finalAudioDuration", "rawAudioDur", "originalAudioDuration", "audioUrl",
-  "audioTrimmed", "userTrimmed", "audioOverrun", "autoFitStatus", "slotPlacementBlocked", "autoFitReviewReasons", "autoFitReTtsAttempts", "overflowSec",
+  "audioTrimmed", "userTrimmed", "audioOverrun", "autoFitStatus", "slotPlacementBlocked", "autoFitReviewReasons", "autoFitReTtsAttempts", "autoFitTightTrimmed", "overflowSec",
   "trackRow", "trackId", "userShifted", "syncWarning", "safetyMarginSec", "overlapRisk", "overlapPreventionStatus",
   "speed", "appliedSpeed", "userCustomSpeed", "speedPending", "audioOutdated", "ttsStatus",
 ];
+
+const AUTOFIT_TIGHT_TRIM_AUDIO_FIELDS = ["audioPath", "audioFile", "audioFileName", "audioUrl"];
 
 const AUTOFIT_SHORTENED_FIELDS = [
   "khmer", "khmerText", "khmerTranslatedText", "textKh", "textHash", "autoShortenedFrom", "autoFitSpokenText", "voiceAudioVariants", "deliveryVariants",
@@ -75,6 +77,12 @@ function mergeFittedSegmentIntoStored(segment, fitted) {
       if (fitted[field] === undefined) continue;
       if ((field === "audioPath" || field === "audioFile" || field === "audioFileName") && !fitted[field]) continue;
       next[field] = fitted[field];
+    }
+    delete next.rawAudioPath;
+    delete next.rawAudioFile;
+  } else if (fitted.autoFitTightTrimmed && fitted.audioPath && fitted.audioPath !== segment.audioPath) {
+    for (const field of AUTOFIT_TIGHT_TRIM_AUDIO_FIELDS) {
+      if (fitted[field]) next[field] = fitted[field];
     }
     delete next.rawAudioPath;
     delete next.rawAudioFile;
@@ -278,6 +286,30 @@ function inspectMasterAudioCache(fullAudioPath, syncSegs, { logErrors = false } 
   return { masterSig, signaturePath, canReuseMaster };
 }
 
+function atomicReplaceAudioFileSync(srcPath, destPath) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (err && (err.code === "EPERM" || err.code === "EBUSY" || err.code === "EACCES")) {
+        try {
+          fs.copyFileSync(srcPath, destPath);
+          fs.rmSync(srcPath, { force: true });
+          return;
+        } catch (copyErr) {
+          lastErr = copyErr;
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 async function resyncAutoFitMasterNarration(
   seriesId,
   episodeId,
@@ -317,7 +349,7 @@ async function resyncAutoFitMasterNarration(
         if (abortState?.aborted || latestEp.scriptData?.updatedAt !== expectedRevision) {
           throw new Error("The Auto-Fit selection changed before the master was published.");
         }
-        fs.renameSync(stagedPath, fullAudioPath);
+        atomicReplaceAudioFileSync(stagedPath, fullAudioPath);
         if (masterSig) {
           try { fs.writeFileSync(signaturePath, masterSig, "utf8"); } catch (_) { /* optional cache */ }
         }

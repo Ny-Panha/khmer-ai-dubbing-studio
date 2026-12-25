@@ -364,7 +364,11 @@ test('runRepairBrokenSegmentsJob (Text Repair Only): repairs ONLY 5 broken segme
     assert.ok(loggedStages.includes('repair_save'), 'expected repair_save log');
 
     const diskSeries = JSON.parse(fs.readFileSync(path.join(seriesDir, 'series.json'), 'utf8'));
-    const savedSegs = diskSeries.episodes[0].scriptData.segments;
+    const epDataPath = path.join(seriesDir, 'episodes', episodeId, 'episode-data.json');
+    const diskEpData = fs.existsSync(epDataPath)
+      ? JSON.parse(fs.readFileSync(epDataPath, 'utf8'))
+      : diskSeries.episodes[0];
+    const savedSegs = diskEpData?.scriptData?.segments || diskSeries.episodes[0]?.scriptData?.segments;
 
     // Segment count, IDs, timecodes, speakers, manual translation strictly preserved (zero deletions)
     assert.equal(savedSegs.length, 8);

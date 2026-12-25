@@ -65,11 +65,13 @@ function BatchScriptSetupPanel({
       const directionSummary = activeChipLabels.length > 0
         ? activeChipLabels.join(', ')
         : (String(customDirection || '').trim() ? 'Custom Direction' : 'Default Direction');
-      const providerLabel = translationProvider === 'openai'
-        ? `🤖 GPT (${healthAiStatus?.openaiModel || 'gpt-4o-mini'})`
-        : (translationProvider === 'gemini'
-          ? '✨ Gemini'
-          : (healthAiStatus?.openaiConfigured ? `⚡ Auto (GPT: ${healthAiStatus?.openaiModel || 'gpt-4o-mini'})` : '⚡ Auto'));
+      const providerLabel = translationProvider === 'muse4ai'
+        ? `Muse4AI @${healthAiStatus?.muse4aiEmployee || 'translator'}`
+        : (translationProvider === 'openai'
+          ? `🤖 GPT (${healthAiStatus?.openaiModel || 'gpt-4o-mini'})`
+          : (translationProvider === 'gemini'
+            ? '✨ Gemini'
+            : (healthAiStatus?.openaiConfigured ? `⚡ Auto (GPT: ${healthAiStatus?.openaiModel || 'gpt-4o-mini'})` : '⚡ Auto')));
       const summaryLine = `${pipelineMode === 'ocr_only' ? '📄 Subtitle ចិន (.SRT Only · មិនបកប្រែ)' : (pipelineMode === 'fast_ocr' ? '⚡ Script Fast (OCR + ASR timing)' : '🎯 Script Full (OCR+ASR+Spk+Acoustic)')} • ${providerLabel} • ${dubbingMode === 'dialogue' ? 'Mode A: សន្ទនាតួអង្គ' : 'Mode B: សម្រាយរឿង'} • ${selectedGenreObj.label} • ${directionSummary}`;
       const modeAccent = pipelineMode === 'ocr_only' ? '#34D399' : (pipelineMode === 'fast_ocr' ? '#FACC15' : '#C084FC');
       return (
@@ -210,6 +212,79 @@ function BatchScriptSetupPanel({
               <span>.SRT</span>
             </button>
           </div>
+          {typeof setTranslationProvider === 'function' && (
+            <div
+              data-testid="quick-provider-switcher"
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                padding: '0 10px 10px',
+                borderBottom: isScriptSetupExpanded ? '1px solid rgba(255, 255, 255, 0.06)' : 'none',
+              }}
+            >
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                <button
+                  type="button"
+                  data-testid="quick-provider-gemini"
+                  onClick={() => setTranslationProvider('gemini')}
+                  title="បកប្រែដោយ Gemini AI (default)"
+                  style={{
+                    minHeight: 28,
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    fontSize: '0.70rem',
+                    fontWeight: translationProvider === 'gemini' ? 800 : 600,
+                    background: translationProvider === 'gemini' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255, 255, 255, 0.04)',
+                    color: translationProvider === 'gemini' ? '#7DD3FC' : '#94A3B8',
+                    border: translationProvider === 'gemini' ? '1.5px solid rgba(56, 189, 248, 0.7)' : '1px solid rgba(255, 255, 255, 0.09)',
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  ✨ Gemini (default)
+                </button>
+                <button
+                  type="button"
+                  data-testid="quick-provider-muse4ai"
+                  onClick={() => setTranslationProvider('muse4ai')}
+                  title="បកប្រែដោយ Muse4AI @translator (local 127.0.0.1:47821 · auto fallback → Gemini · ប្រើ quota Muse)"
+                  style={{
+                    minHeight: 28,
+                    padding: '4px 8px',
+                    borderRadius: 6,
+                    fontSize: '0.70rem',
+                    fontWeight: translationProvider === 'muse4ai' ? 800 : 600,
+                    background: translationProvider === 'muse4ai' ? 'rgba(16, 185, 129, 0.22)' : 'rgba(255, 255, 255, 0.04)',
+                    color: translationProvider === 'muse4ai' ? '#6EE7B7' : '#94A3B8',
+                    border: translationProvider === 'muse4ai' ? '1.5px solid rgba(52, 211, 153, 0.75)' : '1px solid rgba(255, 255, 255, 0.09)',
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Muse4AI @{healthAiStatus?.muse4aiEmployee || 'translator'}
+                </button>
+              </div>
+              {translationProvider === 'muse4ai' && (
+                <div
+                  data-testid="muse4ai-quota-note"
+                  style={{
+                    fontSize: '0.64rem',
+                    color: !healthAiStatus?.muse4aiReachable || !healthAiStatus?.muse4aiConfigured ? '#FCD34D' : '#6EE7B7',
+                    lineHeight: 1.3,
+                  }}
+                >
+                  {!healthAiStatus?.muse4aiReachable
+                    ? (healthAiStatus?.muse4aiGeminiFallback === false
+                      ? '⚠️ Muse4AI app បិទ (127.0.0.1:47821) · Muse-only (Gemini OFF)'
+                      : '⚠️ Muse4AI app បិទ (127.0.0.1:47821) → auto fallback Gemini · ប្រើ quota Muse')
+                    : (!healthAiStatus?.muse4aiConfigured
+                      ? '⚠️ ដាក់ MUSE4AI_API_KEY (scope: generate) ក្នុង backend/.env · ប្រើ quota Muse'
+                      : `✅ Muse4AI @${healthAiStatus?.muse4aiEmployee || 'translator'} Ready (${healthAiStatus?.muse4aiKeysCount || 1} key${(healthAiStatus?.muse4aiKeysCount || 1) > 1 ? 's' : ''}) · ${healthAiStatus?.muse4aiGeminiFallback === false ? 'Muse-only (Gemini OFF)' : 'Fallback → Gemini auto'} · ប្រើ quota Muse`)}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       );
     })()}
@@ -496,11 +571,13 @@ function BatchScriptSetupPanel({
                 <span>AI បកប្រែ (Translate):</span>
               </span>
               {[
-                { id: 'auto', label: '⚡ Auto (GPT / Gemini)', title: 'ប្រើ OpenAI GPT ស្វ័យប្រវត្តិបើមាន OPENAI_API_KEY ក្នុង backend/.env' },
+                { id: 'gemini', label: '✨ Gemini (default)', title: 'បកប្រែដោយ Gemini AI (default)' },
+                { id: 'muse4ai', label: `Muse4AI @${healthAiStatus?.muse4aiEmployee || 'translator'}`, title: 'បកប្រែដោយ Muse4AI @translator (local 127.0.0.1:47821 · auto fallback → Gemini · ប្រើ quota Muse)' },
                 { id: 'openai', label: `🤖 OpenAI GPT (${healthAiStatus?.openaiModel || 'gpt-4o-mini'})`, title: 'បកប្រែដោយ OpenAI GPT API (OPENAI_API_KEY)' },
-                { id: 'gemini', label: '✨ Gemini AI', title: 'បកប្រែដោយ Gemini API' },
+                { id: 'auto', label: '⚡ Auto (GPT / Gemini)', title: 'ប្រើ OpenAI GPT ស្វ័យប្រវត្តិបើមាន OPENAI_API_KEY ក្នុង backend/.env' },
               ].map((opt) => {
                 const active = translationProvider === opt.id;
+                const isGreen = opt.id === 'openai' || opt.id === 'muse4ai';
                 return (
                   <button
                     key={opt.id}
@@ -514,11 +591,11 @@ function BatchScriptSetupPanel({
                       fontSize: '0.71rem',
                       fontWeight: active ? 800 : 600,
                       background: active
-                        ? (opt.id === 'openai' ? 'rgba(16, 185, 129, 0.18)' : 'rgba(56, 189, 248, 0.16)')
+                        ? (isGreen ? 'rgba(16, 185, 129, 0.18)' : 'rgba(56, 189, 248, 0.16)')
                         : 'rgba(255, 255, 255, 0.03)',
-                      color: active ? (opt.id === 'openai' ? '#34D399' : '#38BDF8') : '#CBD5E1',
+                      color: active ? (isGreen ? '#34D399' : '#38BDF8') : '#CBD5E1',
                       border: active
-                        ? `1px solid ${opt.id === 'openai' ? 'rgba(52, 211, 153, 0.5)' : 'rgba(56, 189, 248, 0.5)'}`
+                        ? `1px solid ${isGreen ? 'rgba(52, 211, 153, 0.5)' : 'rgba(56, 189, 248, 0.5)'}`
                         : '1px solid transparent',
                       cursor: 'pointer',
                       display: 'inline-flex',
@@ -535,17 +612,26 @@ function BatchScriptSetupPanel({
             <span style={{
               fontSize: '0.68rem',
               fontWeight: 700,
-              color: (translationProvider === 'openai' && !healthAiStatus?.openaiConfigured)
+              color: (translationProvider === 'openai' && !healthAiStatus?.openaiConfigured) ||
+                (translationProvider === 'muse4ai' && (!healthAiStatus?.muse4aiConfigured || !healthAiStatus?.muse4aiReachable))
                 ? '#FBBF24'
-                : ((translationProvider !== 'gemini' && healthAiStatus?.openaiConfigured) ? '#34D399' : '#38BDF8'),
+                : ((translationProvider === 'muse4ai' || (translationProvider !== 'gemini' && healthAiStatus?.openaiConfigured)) ? '#34D399' : '#38BDF8'),
             }}>
-              {translationProvider === 'openai'
-                ? (healthAiStatus?.openaiConfigured
-                  ? `✅ OpenAI Ready (${healthAiStatus.openaiModel || 'gpt-4o-mini'})`
-                  : '⚠️ ដាក់ OPENAI_API_KEY ក្នុង backend/.env ដើម្បីប្រើ GPT')
-                : (translationProvider === 'auto' && healthAiStatus?.openaiConfigured
-                  ? `✅ OpenAI Ready (${healthAiStatus.openaiModel || 'gpt-4o-mini'})`
-                  : `✨ Gemini AI (${healthAiStatus?.activeKeysCount ?? 0} Keys)`)}
+              {translationProvider === 'muse4ai'
+                ? (!healthAiStatus?.muse4aiReachable
+                  ? (healthAiStatus?.muse4aiGeminiFallback === false
+                    ? '⚠️ Muse4AI បិទ · Muse-only (Gemini OFF)'
+                    : '⚠️ Muse4AI បិទ → Fallback Gemini · ប្រើ quota Muse')
+                  : (!healthAiStatus?.muse4aiConfigured
+                    ? '⚠️ ដាក់ MUSE4AI_API_KEY ក្នុង backend/.env · ប្រើ quota Muse'
+                    : `✅ Muse4AI @${healthAiStatus?.muse4aiEmployee || 'translator'} Ready · ${healthAiStatus?.muse4aiGeminiFallback === false ? 'Muse-only (Gemini OFF)' : 'Fallback → Gemini auto'} · ប្រើ quota Muse`))
+                : (translationProvider === 'openai'
+                  ? (healthAiStatus?.openaiConfigured
+                    ? `✅ OpenAI Ready (${healthAiStatus.openaiModel || 'gpt-4o-mini'})`
+                    : '⚠️ ដាក់ OPENAI_API_KEY ក្នុង backend/.env ដើម្បីប្រើ GPT')
+                  : (translationProvider === 'auto' && healthAiStatus?.openaiConfigured
+                    ? `✅ OpenAI Ready (${healthAiStatus.openaiModel || 'gpt-4o-mini'})`
+                    : `✨ Gemini AI (${healthAiStatus?.activeKeysCount ?? 0} Keys)`))}
             </span>
           </div>
         )}

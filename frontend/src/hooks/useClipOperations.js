@@ -12,7 +12,6 @@ import {
   splitClip as splitClipOp,
   splitSegment as splitSegmentOp,
   autoAlign as autoAlignOp,
-  DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC,
   releaseSegmentFromManual as releaseSegmentFromManualOp,
   insertVideoAd as insertVideoAdOp,
   isGapClip,
@@ -55,14 +54,29 @@ function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
   const packedNumbers = Array.isArray(report?.packedFromOtherLanes) ? report.packedFromOtherLanes : [];
 
   const parts = [];
+  const review = report.untouchedClipNumbers || [];
+  const timingReview = report.timingReviewClipNumbers || [];
+  if (timingReview.length) {
+    parts.push(`ពិនិត្យ lip-sync ${formatClipNumberSummary(timingReview, 5)} លើស 0.10s`);
+  }
+  if (review.length) {
+    parts.push(`រក្សា timing ដើម ${review.length} ឃ្លា។ ពិនិត្យ ${formatClipNumberSummary(review, 5)}`);
+  }
   if (alignedCount > 0) {
     parts.push(`Aligned ${alignedCount} clip${alignedCount === 1 ? '' : 's'} onto VOICE 1`);
+  } else if (review.length) {
+    parts.push('ឃ្លាផ្សេងទៀតត្រូវនឹង timing រួចហើយ');
   } else if (segmentsChanged) {
     parts.push('Aligned timeline onto VOICE 1');
   } else if (totalCount > 0) {
     parts.push(`All ${totalCount} clip${totalCount === 1 ? '' : 's'} already aligned on VOICE 1`);
   } else {
     parts.push('All clips already aligned on VOICE 1');
+  }
+
+  if (report.snappedPairs) parts.push(`${report.snappedPairs} gaps at ${report.gapSec.toFixed(2)}s`);
+  if (report.refittedClipNumbers?.length) {
+    parts.push(`Auto-Fit speed (${formatClipNumberSummary(report.refittedClipNumbers)})`);
   }
 
   if (packedFromOtherLanesCount > 0) {
@@ -77,7 +91,7 @@ function buildAutoAlignToastMessage(report = {}, segmentsChanged = false) {
     parts.push(`${snappedOverhangCount} overhang snapped${snappedList ? ` (${snappedList})` : ''}`);
   }
 
-  return `✅ Auto-Align: ${parts.join(' • ')}`;
+  return `${review.length || timingReview.length ? '⚠️' : '✅'} Auto-Align: ${parts.join(' • ')}`;
 }
 
 /**
@@ -519,7 +533,7 @@ export function useClipOperations({
     }
   };
 
-  // Auto-Align Voice Segments anchored to canonical source timing (Zero Cumulative Drift)
+  // Preserve dialogue timing and correct only nearby or overlapping voice edges.
   const handleAutoAlignNoOverlap = useCallback(async () => {
     const currentSegments = scriptData?.segments;
     if (!Array.isArray(currentSegments) || currentSegments.length === 0) {
@@ -538,17 +552,10 @@ export function useClipOperations({
       segments: currentSegments,
     };
 
-    const opResult = autoAlignOp(currentState, {
-      totalDuration: totalDur,
-      options: {
-        minGapSec: DEFAULT_AUTO_ALIGN_BREATHING_GAP_SEC,
-        maxShiftSec: 0.35,
-        maxPlaybackSpeed: 1.45,
-      },
-    });
+    const opResult = autoAlignOp(currentState, { totalDuration: totalDur });
 
     if (!opResult.applied) {
-      showInAppToast(opResult.reason || '⚠️ Auto-Align មិនអាចអនុវត្តបានទេ');
+      showInAppToast(opResult.reason || '⚠️ Auto-Align មិនអាចអនុវត្តបានទេ', 5500);
       return;
     }
 
@@ -593,7 +600,8 @@ export function useClipOperations({
     const segmentsChanged = JSON.stringify(segmentTimelineSignature(currentSegments)) !== JSON.stringify(segmentTimelineSignature(alignedSegments));
     const report = opResult.report || {};
     const summaryMsg = buildAutoAlignToastMessage(report, segmentsChanged);
-    const toastDuration = report?.packedFromOtherLanesCount > 0 ? 4500 : 3200;
+    const toastDuration = report.untouchedCount || report.timingReviewClipNumbers?.length
+      ? 6500 : (report.packedFromOtherLanesCount > 0 ? 4500 : 3200);
 
     // Auto-Align can normalize optional metadata even when the timeline already
     // matches. Avoid autosaving that normalization, but ALWAYS show a visible summary toast.

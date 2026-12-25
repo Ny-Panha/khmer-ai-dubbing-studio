@@ -290,6 +290,10 @@ test('parseGenderCsvContent parses RFC-4180 CSV with quoted timestamps, gender, 
     maleCount: 1,
     mixedCount: 0,
     lowConfidenceCount: 1,
+    keepOriginalCount: 0,
+    keepOriginalAutoMarkedCount: 0,
+    mixedCueCount: 0,
+    pronounHintCount: 0,
   });
 
   assert.equal(parsed.cues[0].gender, 'female');

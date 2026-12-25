@@ -563,7 +563,7 @@ async function simulateFastOcr() {
       deduplicateFastOcrCues: (cues) => cues,
     }],
     [pipelineRequire.resolve('./stages/stage4_analyzeDialogueAudio'), { analyzeDialogueAudio: async () => ({
-      audioSegments: [{ startSec: 1.15, endSec: 1.88, spokenChineseText: '你好多余' }],
+      audioSegments: [{ startSec: 1.15, endSec: 1.88, spokenChineseText: '你好' }],
     }) }],
     [pipelineRequire.resolve('./stages/stage5_reconcileTimelineEvidence'), {
       reconcileTimelineEvidence: async () => ({ reconciledSegments: [], reconciliationMeta: {} }),

@@ -83,9 +83,9 @@ test('2. validateKhmerTranslationQuality allows English Brand/Tech terms and Spa
 
 test('3. Stage 7 passes English Brand/Tech and Spaced Pinyin character names with zero reviewNeeded or warnings', async () => {
   const input = [
-    { sourceCueId: 'c1', startSec: 0, endSec: 2.5, originalChineseText: '你加一下我的微信', khmerText: 'បន្ថែម WeChat ខ្ញុំផង។', speaker: 'Lin Feng', speakerGender: 'MALE' },
+    { sourceCueId: 'c1', startSec: 0, endSec: 2.5, originalChineseText: '你加一下我的微信', khmerText: 'ឯងបន្ថែម WeChat ខ្ញុំផង។', speaker: 'Lin Feng', speakerGender: 'MALE' },
     { sourceCueId: 'c2', startSec: 2.6, endSec: 5.0, originalChineseText: '林总在TikTok开直播了', khmerText: 'លោកប្រធាន Lin កំពុង Live លើ TikTok។', speaker: 'Su Mei', speakerGender: 'FEMALE' },
-    { sourceCueId: 'c3', startSec: 5.1, endSec: 7.5, originalChineseText: '章菁菁在楼下等你', khmerText: 'Zhang Jingjing កំពុងចាំអ្នកនៅជាន់ក្រោម។', speaker: 'Su Mei', speakerGender: 'FEMALE' },
+    { sourceCueId: 'c3', startSec: 5.1, endSec: 7.9, originalChineseText: '章菁菁在楼下等你', khmerText: 'Zhang Jingjing កំពុងចាំអ្នកនៅជាន់ក្រោម។', speaker: 'Su Mei', speakerGender: 'FEMALE' },
   ];
   const { validatedSegments, validationReport } = await translateAndValidateKhmer({ scriptSegments: input });
   assert.equal(validationReport.missingTranslationCount, 0);
@@ -123,7 +123,7 @@ test('5. Stage 6 injects locked Spaced Pinyin Series Glossary (from seriesSpeake
             summary: 'test',
             detectedGenre: 'modern',
             segments: [
-              { index: 1, segmentId: 1, sourceCueId: 'b1', speaker: 'Lin Feng', gender: 'male', khmerText: 'បន្ថែម WeChat ខ្ញុំផង។' },
+              { index: 1, segmentId: 1, sourceCueId: 'b1', speaker: 'Lin Feng', gender: 'male', khmerText: 'ឯងបន្ថែម WeChat ខ្ញុំផង។' },
               { index: 2, segmentId: 2, sourceCueId: 'b2', speaker: 'Su Mei', gender: 'female', khmerText: 'លោកប្រធាន Lin មកដល់ហើយ។' },
             ],
           }),
@@ -156,7 +156,7 @@ test('5. Stage 6 injects locked Spaced Pinyin Series Glossary (from seriesSpeake
   assert.match(capturedPrompt, /林峰 -> "Lin Feng"/);
   assert.match(capturedPrompt, /苏梅 -> "Su Mei"/);
   assert.match(capturedPrompt, /WeChat/);
-  assert.equal(result.scriptSegments[0].khmerText, 'បន្ថែម WeChat ខ្ញុំផង។');
+  assert.equal(result.scriptSegments[0].khmerText, 'ឯងបន្ថែម WeChat ខ្ញុំផង។');
   assert.equal(result.scriptSegments[1].khmerText, 'លោកប្រធាន Lin មកដល់ហើយ។');
   assert.equal(result.translationReport.untranslatedCount, 0);
 
@@ -374,7 +374,7 @@ test('8. Global luxury car brands & multi-word brand phrases (Rolls-Royce, Land 
   }
 });
 
-test('9. Repair pre-seeds forbiddenLatinWords on Pass 1 and escalates to strict pure-Khmer rescue on repeated Latin/no-Khmer leaks (add, Usagi, Tom, Jerry, Spike)', async () => {
+test('9. Repair routes Latin-leak fixes through shared Stage 6 dialoguePrompt + 1-pass repair and resolves all 4 cues', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dragondub-strict-khmer-repair-'));
   const projectsDir = path.join(tmpRoot, 'projects');
   fs.mkdirSync(projectsDir, { recursive: true });
@@ -397,31 +397,31 @@ test('9. Repair pre-seeds forbiddenLatinWords on Pass 1 and escalates to strict 
                 {
                   id: 1,
                   startSec: 0,
-                  endSec: 2,
+                  endSec: 2.5,
                   chineseText: '对 之前一直没加',
                   khmerText: 'មែន មុននេះអត់ទាន់ add ទេ',
                   ttsStatus: 'pending',
                 },
                 {
                   id: 2,
-                  startSec: 2,
-                  endSec: 4,
+                  startSec: 2.5,
+                  endSec: 5.0,
                   chineseText: '我想要乌萨奇',
                   khmerText: 'ខ្ញុំចង់បាន Usagi',
                   ttsStatus: 'pending',
                 },
                 {
                   id: 3,
-                  startSec: 4,
-                  endSec: 5.5,
+                  startSec: 5.0,
+                  endSec: 6.5,
                   chineseText: '乌萨奇',
                   khmerText: 'Usagi?',
                   ttsStatus: 'pending',
                 },
                 {
                   id: 4,
-                  startSec: 5.5,
-                  endSec: 7.5,
+                  startSec: 6.5,
+                  endSec: 9.0,
                   chineseText: '斯帕克应该在一楼',
                   khmerText: 'Spike គួរនៅជាន់ទី 1',
                   ttsStatus: 'pending',
@@ -437,50 +437,33 @@ test('9. Repair pre-seeds forbiddenLatinWords on Pass 1 and escalates to strict 
     const calls = [];
     const mockAiClient = {
       models: {
-        generateContent: async ({ contents, config }) => {
+        generateContent: async ({ contents }) => {
           const promptText = Array.isArray(contents) ? contents.join('\n') : String(contents || '');
-          const sysText = String(config?.systemInstruction || '');
-          calls.push({ promptText, sysText });
+          calls.push(promptText);
 
-          // Pass 1 (Batch): fixes #1 immediately using pre-seeded forbiddenLatinWords, still fails #2/#3/#4
-          if (calls.length === 1) {
+          // Pass 1 (Shared batch): fixes #1 immediately, leaks Latin on #2/#3/#4 to trigger shared 1-pass repair
+          if (!promptText.includes('RETRY REPAIR:')) {
             return {
-              text: JSON.stringify([
-                { id: 1, khmerText: 'មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។' },
-                { id: 2, khmerText: 'ខ្ញុំចង់បាន U sa gi' },
-                { id: 3, khmerText: 'Usagi?' },
-                { id: 4, khmerText: 'Spark គួរនៅជាន់ទី 1' },
-              ]),
+              text: JSON.stringify({
+                segments: [
+                  { index: 1, khmerText: 'មែនហើយ មុននេះអត់ទាន់បានបន្ថែមគ្នាទេ។' },
+                  { index: 2, khmerText: 'ខ្ញុំចង់បាន U sa gi' },
+                  { index: 3, khmerText: 'Usagi?' },
+                  { index: 4, khmerText: 'Spark គួរនៅជាន់ទី 1' },
+                ],
+              }),
             };
           }
-          // Pass 2 (Retry Batch): still leaks on #2/#3/#4 to force single-line rescue
-          if (calls.length === 2) {
-            return {
-              text: JSON.stringify([
-                { id: 2, khmerText: 'ខ្ញុំចង់បាន U sa gi' },
-                { id: 3, khmerText: 'Usagi?' },
-                { id: 4, khmerText: 'Spark គួរនៅជាន់ទី 1' },
-              ]),
-            };
-          }
-          // Single-line rescue: fail attempt 0 to trigger attempt 1 STRICT PURE KHMER mode!
-          if (promptText.includes('STRICT PURE KHMER REPAIR')) {
-            if (promptText.includes('sourceChineseToTranslate: "我想要乌萨奇"')) {
-              return { text: JSON.stringify({ id: 2, khmerText: 'ខ្ញុំចង់បានអ៊ូសាហ្គី។' }) };
-            }
-            if (promptText.includes('sourceChineseToTranslate: "乌萨奇"')) {
-              return { text: JSON.stringify({ id: 3, khmerText: 'អ៊ូសាហ្គី?' }) };
-            }
-            return { text: JSON.stringify({ id: 4, khmerText: 'ស្ប៉ៃក៍គួរនៅជាន់ទីមួយ។' }) };
-          }
-          // Single-line attempt 0 intentionally leaks again to verify strict pure-Khmer escalation
-          if (promptText.includes('sourceChineseToTranslate: "我想要乌萨奇"')) {
-            return { text: JSON.stringify({ id: 2, khmerText: 'ខ្ញុំចង់បាន Usagi' }) };
-          }
-          if (promptText.includes('sourceChineseToTranslate: "乌萨奇"')) {
-            return { text: JSON.stringify({ id: 3, khmerText: 'Usagi?' }) };
-          }
-          return { text: JSON.stringify({ id: 4, khmerText: 'Spike គួរនៅជាន់ទី 1' }) };
+          // Pass 2 (Shared 1-pass repair): receives FOREIGN_LATIN_LEAK rejection feedback & repairs #2/#3/#4 cleanly
+          return {
+            text: JSON.stringify({
+              segments: [
+                { index: 2, khmerText: 'ខ្ញុំចង់បានអ៊ូសាហ្គី។' },
+                { index: 3, khmerText: 'អ៊ូសាហ្គី?' },
+                { index: 4, khmerText: 'ស្ប៉ៃក៍គួរនៅជាន់ទីមួយ។' },
+              ],
+            }),
+          };
         },
       },
     };
@@ -503,20 +486,10 @@ test('9. Repair pre-seeds forbiddenLatinWords on Pass 1 and escalates to strict 
     assert.equal(result.status, 'completed');
     assert.equal(result.textFixed, 4);
     assert.equal(result.remainingCount, 0);
-
-    // Pass 1 must ALREADY include pre-seeded forbiddenLatinWords & previousRejectedText
-    assert.match(calls[0].promptText, /forbiddenLatinWords/);
-    assert.match(calls[0].promptText, /"add"/);
-    assert.match(calls[0].promptText, /"Usagi"/);
-    assert.match(calls[0].promptText, /CRITICAL REPAIR OVERRIDE/);
-
-    // Final single-line rescue must switch to STRICT PURE KHMER prompt + clean system instruction (no conflicting Pinyin rule!)
-    const strictCalls = calls.filter((c) => c.promptText.includes('STRICT PURE KHMER REPAIR'));
-    assert.equal(strictCalls.length, 3, 'Expected strict pure-Khmer escalation on all 3 stubborn lines (#2, #3, #4)');
-    for (const sc of strictCalls) {
-      assert.match(sc.sysText, /ZERO English\/Latin\/Pinyin\/Romaji letters/);
-      assert.doesNotMatch(sc.sysText, /Spaced Hanyu Pinyin/);
-    }
+    assert.equal(calls.length, 2, 'Expected Pass 1 batch + exactly 1 shared repair pass');
+    assert.match(calls[0], /Use skill khmer_dubbing_translation\./);
+    assert.match(calls[1], /RETRY REPAIR:/);
+    assert.match(calls[1], /FOREIGN_LATIN_LEAK|NO_KHMER_LETTERS_FOR_DIALOGUE/);
 
     const refreshed = getSeriesMetadata(seriesId, { projectsDir, forceDisk: true });
     const segs = refreshed.episodes[0].scriptData.segments;

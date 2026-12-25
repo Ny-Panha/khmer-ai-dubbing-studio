@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Loader2, AlertTriangle, Pin, Key } from 'lucide-react';
 import { computeQuotaWarningBanner } from './geminiRouteBatchHelpers';
 
@@ -173,7 +173,17 @@ export default function BatchQuickSelectRow({
   onOpenQuotaModal,
   handleOpenQuotaConsole,
 }) {
-  const warning = computeQuotaWarningBanner(keysHealth, quotaNowMs);
+  const [localNowMs, setLocalNowMs] = useState(() => Date.now());
+  const needsTick = quotaNowMs == null && Boolean(
+    Array.isArray(keysHealth?.keys) &&
+    keysHealth.keys.some((k) => Number(k?.cooldownRemainingSec || k?.retryAfterSec || 0) > 0)
+  );
+  useEffect(() => {
+    if (!needsTick) return undefined;
+    const timer = setInterval(() => setLocalNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [needsTick]);
+  const warning = computeQuotaWarningBanner(keysHealth, quotaNowMs ?? localNowMs);
   const lockedTitle = 'កំពុងដំណើរការ មិនអាចផ្លាស់ប្តូរការជ្រើសរើសបានទេ';
   const isAllSelected = episodeFilterMode === 'all' && selectedEpIds.size === episodes.length && episodes.length > 0;
   const isIncompleteActive = episodeFilterMode === 'incomplete' && incompleteEpisodes.length > 0;

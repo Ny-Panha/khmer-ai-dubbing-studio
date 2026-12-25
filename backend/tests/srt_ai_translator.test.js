@@ -1839,7 +1839,7 @@ test('retranslateBatchDialogues (batch Step 1) tries gemini-3.5-flash first and 
   const prevPref = geminiQuotaTracker.settings.preferredModel;
   geminiQuotaTracker.prioritizeAvailableModels = (candidates) => candidates;
   geminiQuotaTracker.settings.preferredModel = 'auto';
-  const cue = () => [{ id: 1, originalChineseText: '你和小川那么好', startSec: 0, endSec: 2 }];
+  const cue = () => [{ id: 1, originalChineseText: '你和小川那么好', startSec: 0, endSec: 2.5 }];
   const okText = JSON.stringify([{ id: 1, khmerText: 'អ្នកជាមួយ Xiao Chuan ល្អនឹងគ្នាណាស់' }]);
   try {
     const healthyModels = [];

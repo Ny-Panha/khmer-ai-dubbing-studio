@@ -12,10 +12,10 @@ const {
 
 test('Stage 6 sends ONLY pending/untranslated cues in a partially cached batch (never re-translates valid cues)', async () => {
   const reconciledSegments = [
-    { sourceCueId: 'c1', startSec: 0, endSec: 2, duration: 2, originalChineseText: '另外每人300字检讨', khmerTranslatedText: 'ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។', speaker: 'មន្ត្រី', voiceGender: 'male' },
-    { sourceCueId: 'c2', startSec: 2, endSec: 4, duration: 2, originalChineseText: '全市公开通报', khmerTranslatedText: '', speaker: 'មន្ត្រី', voiceGender: 'male' },
-    { sourceCueId: 'c3', startSec: 4, endSec: 6, duration: 2, originalChineseText: '我们是进化者', khmerTranslatedText: 'យើងជាអ្នកវិវឌ្ឍន៍។', speaker: 'វិវត្តជន', voiceGender: 'male' },
-    { sourceCueId: 'c4', startSec: 6, endSec: 8, duration: 2, originalChineseText: '預估47分鐘', khmerTranslatedText: '៤៧', speaker: 'ប្រព័ន្ធ', voiceGender: 'female' },
+    { sourceCueId: 'c1', startSec: 0, endSec: 3, duration: 3, originalChineseText: '另外每人300字检讨', khmerTranslatedText: 'ម្នាក់ៗសរសេរសារភាពកំហុស ៣០០ អក្សរទៀត។', speaker: 'មន្ត្រី', voiceGender: 'male' },
+    { sourceCueId: 'c2', startSec: 3, endSec: 5, duration: 2, originalChineseText: '全市公开通报', khmerTranslatedText: '', speaker: 'មន្ត្រី', voiceGender: 'male' },
+    { sourceCueId: 'c3', startSec: 5, endSec: 7, duration: 2, originalChineseText: '我们是进化者', khmerTranslatedText: 'យើងជាអ្នកវិវឌ្ឍន៍។', speaker: 'វិវត្តជន', voiceGender: 'male' },
+    { sourceCueId: 'c4', startSec: 7, endSec: 9, duration: 2, originalChineseText: '預估47分鐘', khmerTranslatedText: '៤៧', speaker: 'ប្រព័ន្ធ', voiceGender: 'female' },
   ];
 
   const sentPayloads = [];

@@ -430,7 +430,7 @@ test('4. Stage 6 aborts hung model requests on deadline, records 504 telemetry, 
       models: {
         generateContent: async ({ contents, config }) => {
           const prompt = String(contents?.[0] || '');
-          if (prompt.includes('RECOVER MISSING') || prompt.includes('RECOVER SINGLE')) {
+          if (prompt.includes('RETRY REPAIR:') || prompt.includes('RECOVER MISSING') || prompt.includes('RECOVER SINGLE')) {
             recoveryCallCount += 1;
             return await new Promise((_, reject) => {
               config?.abortSignal?.addEventListener('abort', () => {

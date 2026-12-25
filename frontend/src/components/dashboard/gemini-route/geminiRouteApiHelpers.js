@@ -230,6 +230,7 @@ export async function postDemucsSeparateRequest({ videoRef, targetSeriesId, epis
         separationPreset,
         cleanBgmMode,
         force: Boolean(force),
+        ...(force ? { forceDemucs: true } : {}),
       }),
     });
     if (cancellationRef.current) return { sepResult: null, postErrorMsg: null, cancelled: true };

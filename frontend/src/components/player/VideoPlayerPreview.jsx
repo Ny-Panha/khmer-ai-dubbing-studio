@@ -8,6 +8,7 @@ import { resolveDefaultAspectRatio, inferRenderedAspectRatio, sanitizeAspectRati
 import { subscribeDraftPreview } from '../../utils/sliderDraftPreview';
 import { isVideoClipMutedAtTime } from '../../utils/audioSyncUtils';
 import { isPureNonSpeechSegment } from '../../utils/speechIntervals';
+import { isSegmentSkipTts } from '../../utils/canonicalSchemas';
 import { usePlayerAudioSync } from './usePlayerAudioSync';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import {
@@ -855,7 +856,14 @@ function VideoPlayerPreview({
     let count = 0;
     for (let i = 0; i < scriptData.segments.length; i++) {
       const s = scriptData.segments[i];
-      if (s && !s.muted && !s.isMuted && !s.isVoiceSwitching && (s.audioOutdated === true || s.ttsStatus === 'outdated')) {
+      if (
+        s &&
+        !s.muted &&
+        !s.isMuted &&
+        !isSegmentSkipTts(s) &&
+        !s.isVoiceSwitching &&
+        (s.audioOutdated === true || s.ttsStatus === 'outdated')
+      ) {
         count += 1;
       }
     }
@@ -1909,7 +1917,9 @@ function VideoPlayerPreview({
                   }}
                 >
                   {outdatedSegmentCount > 0
-                    ? `⚠️ Script ថ្មី (${outdatedSegmentCount} ឃ្លា) — សំឡេងចាស់ត្រូវបានបិទ (សូមរត់ Step 2 Voice AI)`
+                    ? (hasSegmentAudios
+                        ? `⚠️ ឃ្លា ${outdatedSegmentCount} ត្រូវការបង្កើតសំឡេងថ្មី — ឃ្លាផ្សេងទៀតចាក់ធម្មតា`
+                        : `⚠️ Script ថ្មី (${outdatedSegmentCount} ឃ្លា) — សំឡេងចាស់ត្រូវបានបិទ (សូមរត់ Step 2 Voice AI)`)
                     : '⚠️ Script ថ្មី — សំឡេងចាស់ត្រូវបានបិទ (សូមរត់ Step 2 Voice AI)'}
                 </div>
               )}

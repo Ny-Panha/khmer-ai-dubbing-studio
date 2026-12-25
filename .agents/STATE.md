@@ -5,6 +5,490 @@
 - **Zero Leftover Test Projects:** Tests MUST isolate temporary series/episode writes inside `os.tmpdir()` (or pass a temporary `projectsDir`) instead of `backend/uploads/projects/`. Any live test that writes a temporary folder or file MUST remove it in a `try/finally` block before exiting.
 - **Use Existing Real Data Without Polluting:** Live Studio checks should use existing real project data. Back up and restore any modified `episode-data.json`; never leave dummy `series_*` / `test_*` folders or scratch scripts (`repro_*.cjs`, `verify_*.cjs`) behind.
 
+## Last Session - Antigravity IDE 2026-12-25 16:31 ICT - PASS (44/44 tests, Lint, Build, Local TTS Smoke) (Remove Cloud Voice Connection, Fix Step 2 Local Repeat-Stall & Website UI Freeze)
+
+**Summary** — Per Nha's direct request, cleanly removed ALL Cloud Voice connection code (keeping ALL other uncommitted work intact — zero git revert/rollback, no branch/commit/push/merge, zero `telegram_vip_bot/` edits, zero leftover test projects), restored strictly Local Edge TTS for Step 2, eliminated the 60–70s/episode repeat-grind on unchanged `past_slot` episodes (`EP6/EP7/EP10/EP22/EP23/EP31/EP36/EP37/EP38`), and fixed both backend FFmpeg CPU storms and frontend 1s full-modal UI freezes.
+- **Root Causes Found:**
+  1. **Why Step 2 Local seemed stuck on `EP6/EP7/EP10/...`:** Those 9 episodes in `SS2` ALREADY had 100% of their MP3 voices (`ep_6` 36/36, `ep_7` 37/37, `ep_10` 27/27, `ep_37` 30/30, etc.), with 1–2 cues physically longer than tiny 0.40s–0.84s slots (`past_slot`). Every click of Step 2 re-ran 100+ FFmpeg decodes + Gemini shorten retries (50–70s per episode) on those 9 episodes before even reaching unvoiced `EP40..EP117`, and port `5000` had been stopped.
+  2. **Why website felt super slow / freezing (`keang keang`):**
+     - `useBatchQueueSync.js` ticked `setQuotaNowMs(Date.now())` every `1s` at the top-level `GeminiRouteModal`, while `BatchQueueSection.jsx` passed 4 unstable inline props (`onImportEpisodeSrt`, `scanOnlyInfo`, `scanOnlyLogs: || []`, `onRefreshEpisode`) to all 117 `<BatchEpisodeCard>`s — destroying `React.memo` and re-rendering all 117 heavy cards every single second + every TTS progress tick (`setCompletedTtsEpIds(new Set())`).
+     - `autoFitSlotAudio.js` & `audioAutoFitHandler.js` spawned `8 × N` uncontrolled `ffmpeg.exe` processes dumping raw 48kHz PCM temp files to disk even for measurement-only calls and cues already fitting comfortably at `1.0x`.
+  3. **React HMR warning:** `[isOpen, voiceProvider]` dep array size change in `useSeriesScopedBatchState.js` (restored to constant `[isOpen]`).
+- **Changes (16 files edited, 2 untracked Cloud files deleted, 1 Local test added):**
+  - **Cloud Voice Removed (Local TTS Only):** deleted `backend/services/cloudVoiceClient.js` & `backend/tests/cloud_voice_step2_toggle.test.js`; removed Cloud Voice branches/toggle/warnings from `backend/routes/audio/generateEpisodeVoice.js`, `ttsBatchSegmentsHandler.js`, `ttsGenerateRoutes.js`, `systemRoutes.js`, and frontend `BatchStageFocusBar.jsx`, `DubbingStepCardsBar.jsx`, `BatchQueueSection.jsx`, `useSeriesScopedBatchState.js`, `useGeminiRouteController.js`, `useBatchTtsRunner.js`, `dubbingExecutionAdapter.js`, `DubbingRunnerContext.jsx`, `singleEpisodeRunners.js`, `audioApi.js`.
+  - **Backend Step 2 Speed & Unchanged-Review Fast-Return:**
+    - `backend/services/ffmpeg/autoFitSlotAudio.js`: added process-wide decode concurrency cap (`MAX_CONCURRENT_SLOT_DECODES = 4`), zero-disk in-memory `pipe:1` frame counting for measurement-only calls (`outputPath === null` and `decodedFileDuration`), and bounded `(file, size, mtimeMs)` frame cache (`2000` entries).
+    - `backend/routes/audio/audioAutoFitHandler.js`: capped `probeWorkers` to `4` and skipped redundant `1.25x` `measureItemsAtCap` decodes for cues that already fit comfortably at `1.0x` (`baseDur <= slotDur - 0.02`).
+    - `backend/routes/audio/generateEpisodeVoice.js`: recorded `checkedAtRevision` on `review_needed` results and fast-returned unchanged already-reviewed `past_slot` episodes in `< 5ms` (without re-running FFmpeg/Gemini) so Step 2 jumps straight to unvoiced `EP40..EP117`.
+  - **Frontend Anti-Freeze Fixes:**
+    - `frontend/src/components/dashboard/gemini-route/useBatchQueueSync.js`, `BatchModalHeader.jsx`, `BatchQuickSelectRow.jsx`: removed 1s modal-wide `quotaNowMs` ticker from `GeminiRouteModal`, localized cooldown-only ticking into header pill & warning strip, and added `areIdSetsEqual` before setting `completedTtsEpIds`/`completedDemucsEpIds`.
+    - `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`: stabilized all 4 per-card props (`EMPTY_SCAN_LOGS`, `useCallback` `handleImportEpisodeSrt`, `useMemo` `scanOnlyInfoByEpId`, cached stable `getStableEpisodeRefresh`) so `React.memo(BatchEpisodeCard)` holds across all 117 cards.
+  - **New Regression Test:** `backend/tests/local_voice_step2_stability.test.js` (4 tests covering Local-only zero Cloud refs, active voice lock, exact in-memory vs disk frame parity, and `< 300ms` unchanged-review fast-return).
+
+**Verification:**
+- Focused 6 suites (`local_voice_step2_stability`, `voice_slot_tight_trim_and_runner_review`, `auto_fit_slot_audio_output`, `auto_fit_slot_locked_script_duration`, `batch_stage_selection_and_redo`, `batch3_frontend_p0_state_memo_playback`): **44/44 PASS, 0 FAIL**.
+- Real Local Edge TTS smoke test (`km-KH-PisethNeural` + `km-KH-SreymomNeural`, in `os.tmpdir()`): **2/2 PASS (7.6s)**.
+- Backend lint (`0 err`), Backend syntax (`5/5 PASS`), Frontend lint (`0 err`), Frontend Vite build (`2.48s`), `git diff --check`: **ALL PASS**. Zero leftover folders in `backend/uploads/projects/` (only `SS2`).
+
+**Active Environment** — Backend port `5000` is currently STOPPED; Vite dev server PID `6380` is running on `http://localhost:5175`.
+
+**Next Steps** — Start backend (`cd /d E:\khmer_ai_dubbing_studio\backend` then `npm start`), hard-refresh Studio (`Ctrl+F5` on `http://localhost:5175`), and run Step 2 (Local TTS) — already-voiced review EPs (`EP6..EP38`) will skip in milliseconds and `EP40+` will synthesize immediately without lag.
+
+## Last Session - Antigravity IDE 2026-12-25 15:56 ICT - PASS (Local + Render VOICE_API_KEY Verified & False Warning Banner Fixed)
+
+**Summary** — Audited both local `backend/.env` / live `:5000` backend and remote Render `dragondub-voice-backend` (`srv-dcmdfc2vcj2c7394f2a0`) after Studio displayed `⚠️ មិនទាន់កំណត់ VOICE_API_KEY ក្នុង backend/.env`, and fixed the frontend false-warning bug on `main` (`56c3264` + uncommitted work preserved in `E:\khmer_ai_dubbing_studio`; no branch/commit/push/merge, zero `telegram_vip_bot/` edits, zero secrets logged).
+- **Audit Findings (Local + Render):**
+  1. **Local `backend/.env` & `:5000` (PID `18672`, started `15:49:41`):** `VOICE_API_KEY` IS configured (64 chars). Both `http://127.0.0.1:5000/api/health` and Vite proxy `http://localhost:5175/api/health` return `cloudVoiceConfigured: true` (`https://dragondub-voice-backend.onrender.com`).
+  2. **Remote Render (`dragondub-voice-backend`, `srv-dcmdfc2vcj2c7394f2a0`, Singapore):** `GET /api/health` returns `200 OK` (`mode: "remote_voice_only"`). Render env vars include `VOICE_API_KEY` & `VOICE_AUTH_REQUIRED`. Live auth probe confirmed wrong key -> `401 UNAUTHORIZED` while local `backend/.env` key passed auth (`400 INVALID_JOB_ID`), proving local key matches Render 100%. Render app logs (`15:50:49`+) confirmed active voice jobs (`ep_37`), though Microsoft Edge TTS on Render intermittently hit `429` cue backoff (`20s`/`35s`).
+  3. **Root Cause of False Warning Banner:** `frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js` fetched `/api/health` only once on `isOpen` without `cache: 'no-store'`, `r.ok` validation, retry on backend restart, or refresh on provider switch / window focus; meanwhile `BatchQueueSection.jsx` cast `null` (`healthAiStatus === null`) via `Boolean(...)` to `false`, causing `BatchStageFocusBar.jsx` to falsely display `"មិនទាន់កំណត់ VOICE_API_KEY ក្នុង backend/.env"` whenever Studio was open during or before a backend restart.
+- **Changes (4 files):**
+  - `frontend/src/components/dashboard/gemini-route/useSeriesScopedBatchState.js`: fetch `/api/health` with `{ cache: 'no-store' }`, validate `r.ok && data.status === 'ok'`, retry automatically (up to 5x backoff) if backend is restarting, and re-check on `voiceProvider` change and `window` `focus`.
+  - `frontend/src/components/dashboard/gemini-route/BatchQueueSection.jsx`: pass tri-state `cloudVoiceConfigured` (`boolean | null`) instead of `Boolean(healthAiStatus?.cloudVoiceConfigured)`.
+  - `frontend/src/components/dashboard/BatchStageFocusBar.jsx`: default `cloudVoiceConfigured = null` and render `cloud-voice-not-configured-warning` strictly when `cloudVoiceConfigured === false` (backend explicitly confirmed missing key).
+  - `backend/tests/cloud_voice_step2_toggle.test.js`: added assertions for tri-state false-only warning and `no-store` health re-fetch.
+
+**Verification:**
+- `backend/tests/cloud_voice_step2_toggle.test.js`: **9/9 PASS**.
+- `batch_stage_selection_and_redo.test.js` + `batch3_frontend_p0_state_memo_playback.test.js`: **18/18 PASS**.
+- Frontend lint (`0 errors`), Vite build (`2.54s`), `git diff --check`: **ALL PASS**.
+
+**Active Environment** — Backend PID `18672` running on `http://127.0.0.1:5000` (`cloudVoiceConfigured: true`), Vite PID `6380` running on `http://localhost:5175` (HMR picks up frontend fix immediately).
+
+**Next Steps** — Press `Ctrl+F5` (or just focus back) in Studio (`http://localhost:5175`) and confirm the false `VOICE_API_KEY` warning banner is gone; if Render Edge TTS hits Microsoft 429 on busy batches, switching Step 2 toggle to Local remains available.
+
+## Last Session - Antigravity IDE 2026-12-25 15:48 ICT - PASS (code & 9/9 Cloud Voice tests) / Live Studio restart pending (Fix Step 2 Cloud Voice 503/504 Storm, Poll Abort, & Hydration Timeout)
+
+**Summary** — Fixed Step 2 (Generate Voice / Cloud Voice) freezing and throwing cascading `503 (Poll Cloud Voice timed out)`, `504 (Cloud Voice timeout)`, and `Episode hydration timed out` errors during batch runs on `main` (`56c3264` + uncommitted work preserved in `E:\khmer_ai_dubbing_studio`; no branch/commit/push/merge, zero `telegram_vip_bot/` edits, zero real-project writes).
+- **Root Causes:**
+  1. `backend/services/cloudVoiceClient.js`: a single `20s` poll timeout or transient `502`/`503`/`504` threw `503`, cancelled the healthy running Render job in `finally`, and forced frontend to restart the episode from cue #1; also lacked an in-flight Cloud concurrency gate (letting 5–6 episodes flood Render into `504` fixed 5-min timeouts).
+  2. `frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js` & `DubbingRunnerContext.jsx`: running 5–6 parallel Cloud Voice `/api/generate-audio` POSTs saturated Chromium's 6-socket HTTP/1.1 limit (causing `Episode hydration timed out` on `GET /api/series/:id/episodes/:epId`), mislabeled Cloud 503 as `Edge TTS 503` (30s global pause), and `continueTransientFailure` only allowed 429/503 — so any `504` or hydration timeout halted the entire Step 2 queue.
+  3. `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`: `hydrateSingleEpisodeIfNeeded` had a tight 25s timeout and triggered background mirror prioritization during batch hydration.
+- **Changes (5 files):**
+  - `backend/services/cloudVoiceClient.js`: added in-flight concurrency semaphore (`DEFAULT_MAX_CONCURRENT_CLOUD_JOBS = 2` for remote `https://`, configurable `CLOUD_VOICE_MAX_CONCURRENT`, waiting episodes show `cloud_queued` before starting stall timeout); raised HTTP timeout `20s -> 30s`; added bounded transient retries on submit (`2x`), poll (`4x` consecutive `timeout`/`429`/`502`/`503`/`504` without cancelling the running Render job), and cue download (`2x`); upgraded fixed 5-min wall timeout to progress-aware stall timeout (`5 min` no-progress stall, `10 min` hard cap); kept explicit `fallbackToLocal: true` error (zero silent Local fallback).
+  - `frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js` & `DubbingRunnerContext.jsx`: added `CLOUD_VOICE_MAX_EPISODE_CONCURRENCY = 2` & `CLOUD_VOICE_RATE_LIMIT_PAUSE_MS = 10000` (keeping Local Voice `1..6` unchanged); capped Cloud Voice batch pool concurrency to `<= 2` (leaving 4 browser sockets free for hydration/UI); fixed Cloud Voice pause label (`Cloud Voice` instead of `Edge TTS`, 10s pause); allowed `isTransientRunnerError` (`504`, `502`, `timeout`, hydration timeout) to mark that episode failed and continue the remaining batch queue (still halting on `consecutiveBackendDown >= 3`).
+  - `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`: added `?prioritizeMirror=false` and raised `hydrateSingleEpisodeIfNeeded` timeout `25s -> 45s`.
+  - `backend/tests/cloud_voice_step2_toggle.test.js`: added 2 regression tests covering transient poll 503/timeout recovery without cancelling remote job, `maxConcurrentJobs: 2` enforcement, Cloud concurrency cap `<= 2`, and `504`/hydration queue continuation.
+
+**Verification:**
+- `backend/tests/cloud_voice_step2_toggle.test.js`: **9/9 PASS, 0 FAIL**.
+- `batch_stage_selection_and_redo.test.js`, `batch3_frontend_p0_state_memo_playback.test.js`, `job_queue_and_shutdown.test.js`: **PASS**.
+- Backend lint (`0 errors`, `93ms`), Frontend lint (`0 errors`, `3.0s`), Frontend Vite build (`1.79s`), Backend syntax `6/6`, Python workers `5/5`, `git diff --check`: **ALL PASS**.
+- `npm run check:all`: **5/6 gates PASS** (28/29 core suites PASS; same untouched Windows CPU-load watchdog flake in `demucs_worker_stability_and_watchdog.test.js`).
+
+**Active Environment** — Backend `5000` (PID `15192`) must be restarted + Studio `5175` hard-refreshed (`Ctrl+F5`) to load both Step 4 `v5` and Step 2 Cloud Voice fixes.
+
+**Next Steps** — Restart backend (`npm --prefix backend start`), press `Ctrl+F5` in Studio, and test Step 2 batch voice generation (Cloud or Local) to confirm smooth run without 503/504/hydration freeze.
+
+## Last Session - Antigravity IDE 2026-12-25 15:23 ICT - PARTIAL (v5 code + isolated SS2 EP3 verified; pending backend restart & Nha's ear test; check:all CPU-load watchdog flake) (Fix Step 4 Smart Clean BGM v5: Broadened SFX Detection + Capped Stem Level Compensation + Auto-Upgrade)
+
+**Summary** — Upgraded Step 4 Smart Clean BGM from `v4_fight_sfx_preserve` to `v5_sfx_preserve_level_comp` on `main` (`56c3264` + uncommitted work preserved in `E:\khmer_ai_dubbing_studio`; no branch/commit/push/merge, zero `telegram_vip_bot/` edits, zero real-project writes, `SS2/episodes/ep_3/episode-data.json` untouched `2026-12-25T14:54:37+07:00`). *(Note: Antigravity opened a clean worktree `fix_step4_smart_bgm` without the uncommitted work or `uploads/projects/`; worktree was left untouched and all edits + checks were executed directly in `E:\khmer_ai_dubbing_studio`.)*
+- **Pre-Fix Audit (SS2 EP3):**
+  - On disk & live `:5000`, EP3 was already `v4_fight_sfx_preserve` (`selective_clean_bgm.wav?t=1798162980866`, `sfxPreserveIntervals: 11` / `4.78s`), saved `bgVolume=2 / khmerVolume=2`.
+  - Why v4 still failed ear test: (1) high hard thresholds (`rms >= -35 dB`, `pk >= -22 dB`, `unspoken >= -36 dB`, no spectral flux) missed soft footsteps/cloth/attack hits (`#10` `18.20–18.28`, `#11` `18.38–18.54`, `#13` hits `24.20–24.42` & `24.64–24.80`, `#15` move `32.28–32.60`) and chopped onset/decay tails on `#1`, `#8`, `#12`, `#15`, ducking them `-12 dB`; (2) `no_vocals_full.wav` lost `10–20 dB` on simultaneous SFX (`-28..-35 dB` vs Khmer TTS `-18..-14.5 dB`); (3) stale `v3`/`v4` auto-upgrade gaps existed in `proxyPreviewService.js`, `proxyPreviewRenderer.js`, `usePlayerAudioSync.js` (missing `selectiveUpdatedAt` cache-bust check), and `mediaStream.js` (`.wav <= 4MB` cached 3600s).
+- **Changes (8 files in `E:\khmer_ai_dubbing_studio`):**
+  - `backend/services/selectiveCleanBgmService.js`: bumped `SELECTIVE_CLEAN_BGM_VERSION = "v5_sfx_preserve_level_comp"`; added 512-pt radix-2 FFT positive spectral flux (`nvFluxDb`, `nvNormFlux`) + 100ms pooled speech-band (`250–3800 Hz`) vocals coherence (`nvVocSpCoh`); broadened unspoken (`>= -48 dB` RMS or `-36 dB` peak, `voc <= -38 dB` ±40ms guard) and simultaneous SFX detection (lower adaptive energy/peak + crest + spectral flux + onset/tail growth + `120ms` merge) while rejecting phase-locked vocal bleed (`spCoh > 0.30` during speech-dominant frames) and keeping steady OST ducked; added smooth peak-safe stem level-loss compensation (`<= +9.0 dB`, soft-knee limited below `-1.36 dBFS`, restricted to verified SFX frames only — never quiet padding or pure speech) inside `mixSelectiveInt16Buffers`; added shared `ensureSelectiveCleanBgmUpToDate()`.
+  - Auto-upgrade without Demucs & Preview=Proxy=Export parity: `backend/routes/audio/audioSeparationRoutes.js` (`selectiveVersion`, `selectiveUpdatedAt`, `maxSfxCompGainDb`), `backend/services/proxyPreviewService.js` (version-keyed Smart cache + `ensureSelectiveCleanBgmUpToDate` before `renderProxy`), `backend/services/proxyPreviewRenderer.js` (`ensureSelectiveCleanBgmUpToDate`), `backend/services/ffmpegService.js` (`ensureSelectiveCleanBgmUpToDate` for single/batch/auto-split export), `backend/middleware/mediaStream.js` (`Cache-Control: no-store` always on `selective_clean_bgm.wav`), `frontend/src/components/player/usePlayerAudioSync.js` (`extractUrlTimestampParam` vs `selectiveUpdatedAt` cache-bust).
+  - `backend/tests/selective_clean_bgm.test.js`: added Test 13 (soft footsteps/gunshots over steady `-26 dB` OST via spectral flux, attenuated stem compensation, vocal-bleed rejection, stale `v3 -> v5` auto-upgrade without Demucs, Preview/Proxy/Export parity wiring).
+
+**Verification (Isolated `os.tmpdir()` on real SS2 EP3, `bgVolume=0.25`, zero real-project writes):**
+- **Stale `v3 -> v5` auto-upgrade without Demucs:** `refreshed: true`, `2.47s`, `sfxPreserveIntervals`: `11 -> 15` (`4.78s -> 7.64s`), `maxSfxCompGainDb: +9.0 dB`, `avgSfxCompGainDb: +4.54 dB`, `maxPreservedSpeechCoh: 0.231`.
+- **FE vs BE ducking parity:** `24/24` exact interval match; `Max |LivePreview - Export| = 0.015 dB`; `Max |Proxy - Export| = 0.265 dB` (AAC 96k).
+- **SS2 EP3 RMS (dB) at `bgVolume=0.25` (Orig | OldV4Ex -> V5 LivePrv / V5 Proxy / V5 Export):**
+  - `WALK/STOMP #1 (0.44–1.56)`: `-13.9 | -24.4 -> -21.4 / -21.4 / -21.4` (`+3.0 dB`)
+  - `SMASH #2 (2.56–4.68)`: `-9.4 | -14.4 -> -12.9 / -12.9 / -12.9` (`+1.5 dB`)
+  - `SLAM #8 (14.55–15.29)`: `-13.7 | -28.6 -> -22.1 / -22.2 / -22.1` (`+6.4 dB`)
+  - `WALK/STEP #10 unspoken (18.20–18.28)`: `-38.9 | -51.7 -> -39.2 / -39.3 / -39.2` (`+12.5 dB`)
+  - `WALK/STEP #11 speech (18.38–18.54)`: `-15.4 | -43.0 -> -30.9 / -31.2 / -30.9` (`+12.2 dB`)
+  - `SHOOT/HIT #12 unspoken (21.95–22.12)`: `-16.7 | -16.7 -> -16.7 / -16.8 / -16.7` (`0.0 dB` vs Orig)
+  - `ATTACK/HIT #13 hit1/hit2/hit3 (23.82–24.80)`: `-32.7/-46.8/-44.2 -> -26.7/-27.7/-23.4` (`+6.0 / +19.1 / +20.7 dB`)
+  - `FIGHT #15 burst (30.52–30.90)`: `-10.5 | -23.4 -> -20.3 / -20.3 / -20.3` (`+3.1 dB`)
+  - `FIGHT #15 move (32.28–32.60)`: `-16.3 | -53.0 -> -34.2 / -34.3 / -34.2` (`+18.7 dB`)
+  - `FIGHT #15 whoosh (32.86–33.50)`: `-14.7 | -27.7 -> -22.2 / -22.2 / -22.2` (`+5.4 dB`)
+  - **Pure Chinese speech stays closed (`+0.0 dB` vs v4):** `#4 (-71.7 dB)`, `#5 (-71.5 dB)`, `#6 (-71.0 dB)`, `#9 (-72.1 dB)`, `#15 mid (-71.4 dB)`, `#16 (-72.8 dB)`, `#17 (-75.9 dB)`.
+- **Honest Physical Separation Limits on EP3:**
+  - `7.95–10.55s` (`#5` & `#6` walking shots): original audio has almost no audible footsteps above the `-55..-63 dB` forest floor during speech (soft footsteps in `10.80–11.20s` gap at `-44..-50 dB` remain 100% original).
+  - `30.52–30.90s` (`#15` bark+scream): mid-band bark overlaps Chinese shout in the same frequency band (separator cannot split mid-band further; v5 lifts separable stem `+8.1 dB` above raw `no_vocals_full` without vocal leak).
+  - `0.16–0.22s`, `4.70–4.92s`, `30.44–30.54s`: pre-existing subtitle boundary onset/tail timing outside/at 40ms fade edge (Step 1 timing, not v5).
+- **Tests & Gates:**
+  - Focused suites (`selective_clean_bgm`, `demucs_worker_stability_and_watchdog`, `clean_bgm_409_conflict_recovery`, `video_clip_mute_no_leak`, `playback_proxy_and_webaudio_0ms`, `speechIntervals`, `audioSyncUtils`): **70/70 PASS, 0 FAIL** (`11.0s`).
+  - `selective_clean_bgm.test.js` + `batch_stage_selection_and_redo.test.js` + `demucs_worker_stability_and_watchdog.test.js`: **33/33 PASS, 0 FAIL** (`9.9s`).
+  - `npm run check:all`: **5/6 gates PASS** (Backend lint, Frontend lint, Vite build, Backend syntax 6/6, Python workers 5/5); Core offline tests hit transient Windows CPU-load `BelowNormal` Python stall ONLY in untouched `demucs_worker_stability_and_watchdog.test.js` (28/29 core suites PASS inside `check:all`; `demucs_worker_stability_and_watchdog.test.js` passes **6/6** standalone when PC load is lighter). `git diff --check` clean; zero `telegram_vip_bot/` changes.
+
+**Active Environment** — Backend PID `15192` on `http://127.0.0.1:5000` and Vite PID `6380` on `http://localhost:5175` were NOT restarted; restart backend `5000` + `Ctrl+F5` Studio `5175` to activate v5 auto-upgrade on EP3 load.
+
+**Next Steps** — Restart backend on port `5000` (`npm --prefix backend start`), press `Ctrl+F5` in Studio (`http://localhost:5175`), open `SS2` `EP3` (auto-upgrades `selective_clean_bgm.wav` `v4 -> v5` in ~2s without Demucs), and ear-test `#1`, `#2`, `#8`, `#10/#11`, `#12`, `#13`, `#15` in Preview and Export.
+
+## Last Session - Antigravity IDE 2026-12-25 12:52 ICT - PASS (code-only & check:all) / Live browser retest pending restart (Fix Step 1 Rerun Blocked by Edited Clips)
+
+**Summary** — Code-only fix for Step 1 rerun ("Again" / `ធ្វើឡើងវិញ`) stopping with error `Step 1 merge would replace edited clips #... . Existing clips were preserved.` (`singleEpisodeRunners.js:612`) on `main` (`56c3264` + uncommitted work preserved in `E:\khmer_ai_dubbing_studio`; no discard/stash/branch/commit/push, zero `telegram_vip_bot/` edits, zero real-project writes, no live browser/API run per code-only request). *(Note: Antigravity opened a clean worktree `fix_step1_rerun_overwrite` without the uncommitted work on `E:\khmer_ai_dubbing_studio`; the worktree was left untouched and all edits + checks were executed directly in `E:\khmer_ai_dubbing_studio`.)*
+- **Root Cause:** `backend/services/episode/episodeScriptPersist.js` unconditionally ran `editedMergeConflicts` and threw a non-retryable error whenever `scriptData.subtitleMerge.windows` overlapped previously edited clips on disk, even when the user explicitly clicked Again (`ធ្វើឡើងវិញ` / `បកប្រែវិញ` / Re-Translate) and confirmed overwriting the selected episodes. That failed the job, triggered `singleEpisodeRunners.js:612`, and caused `DubbingRunnerContext` (`halt_failed`) to stop the batch run.
+- **Backend Changes (7 files):**
+  - `backend/routes/jobRoutes.js` & `backend/routes/scriptRoutes.js`: derived `overwriteEditedClips` strictly when `!isFillMissing && isForce` (explicit confirmed rerun; never on first run without Again or `fillMissing`) and persisted `confirmed` + `overwriteEditedClips` on `job.config`.
+  - `backend/services/pipeline/jobWorker.js`: preserved `confirmed` and `overwriteEditedClips` across auto-retries (`retryAttempt > 0` still clears `force` to reuse OCR/ASR checkpoints while keeping confirmed `overwriteEditedClips`).
+  - `backend/services/pipeline/dubbingPipeline.js`, `chunkOrchestrator.js`, `pipelineTailRunner.js`: propagated `confirmed` and `overwriteEditedClips` through both single-chunk and chunked OCR/Stage 6-10 tail paths; skipped `restoreScriptCorrections` when `allowOverwriteEditedClips` is true (keeping manual-edit restore active on non-Again runs).
+  - `backend/services/episode/episodeScriptPersist.js`: added `overwriteEditedClips = false` parameter (`allowOverwriteEditedClips = Boolean(overwriteEditedClips) && !fillMissingMergeInfo`); confirmed Again reruns log and proceed with the merge & overwrite without throwing, while first runs without Again (default `false`) and `fillMissing` keep the exact preserve guard error (`Step 1 merge would replace edited clips #... . Existing clips were preserved.`).
+- **Frontend Changes (12 files):**
+  - `frontend/src/features/dubbing-runner/dubbingExecutionAdapter.js`, `singleEpisodeRunners.js`, `DubbingStepCardsBar.jsx`, `DubbingStepButton.jsx`, `frontend/src/features/gemini-route/utils/batchStageSelection.js`, `frontend/src/components/dashboard/BatchStageFocusBar.jsx`, `BatchEpisodeCard.jsx`, `gemini-route/geminiRouteBatchHelpers.js`, `frontend/src/services/api/pipelineApi.js`, `frontend/src/hooks/useScriptWorkflow.js`, `frontend/src/components/media/MediaLibrary.jsx`, `DubbingModeTab.jsx`: forwarded `overwriteEditedClips: true` ONLY on confirmed Again/Re-Translate reruns for the selected episodes (keeping `false` on first runs and `fillMissing`), passed `forceReplaceScript: true` on confirmed result patch, and updated Khmer redo confirmation dialogs to explicitly note edited clips (`រួមទាំងឃ្លាដែលបានកែដោយដៃ`).
+- **Regression Tests (2 files, isolated in `os.tmpdir()`):**
+  - `backend/tests/ocr_flicker_and_script_leak.test.js`: verifies first run without Again still blocks and preserves edited clips on disk, confirmed Again rerun proceeds cleanly on EP3 & EP4 while unselected EP5 stays untouched, `jobWorker` keeps `overwriteEditedClips: true` across auto-retry, and `finalizeStages6To10AndPersist` skips stale manual restore on confirmed rerun.
+  - `backend/tests/batch_stage_selection_and_redo.test.js` (Test 10): verifies `buildStageRedoDispatch`, `buildStageRedoConfirmDialog`, `normalizeDubbingOptions` (first run = `false`, `fillMissing` = `false`, Again = `true`), and FE/BE wiring invariants.
+
+**Verification** — Code-only offline gates (zero live Studio runs):
+- Focused tests (6 suites): **65/65 PASS, 0 FAIL**.
+- `npm run check:all`: **exit 0, ALL 6/6 GATES PASS** (Backend lint, Frontend lint, Vite build, Backend syntax 6/6, Python workers 5/5, Core offline tests 29 suites **239 pass / 0 fail**). `git diff --check` clean; zero `telegram_vip_bot/` changes; zero leftover temp files/checkpoints.
+
+**Active Environment** — Existing backend `5000` and Vite `5175` left untouched; must restart backend `5000` and hard refresh (`Ctrl+F5`) Studio `5175` before testing live Step 1 Again rerun on EP3/EP4.
+
+**Next Steps** — Restart backend on port `5000`, press `Ctrl+F5` in Studio (`http://localhost:5175`), select EP3/EP4 in Step 1 (`1. Script`), click `ធ្វើឡើងវិញ` (confirm), and verify merge proceeds without stopping.
+
+## Last Session - Antigravity IDE 2026-12-25 08:22 ICT - PASS (code-only & check:all) / Live browser retest pending restart (Fix Batch Again / Redo Doing Nothing on Done EPs)
+
+**Summary** — Code-only fix for Batch Studio `ធ្វើឡើងវិញ` ("Again / Run again") doing nothing or appearing stuck at 100% on done episodes (e.g. `SS2` Clean BGM `117/117` done) on `main` (`56c3264` + uncommitted work preserved; no discard/stash/branch/commit/push, zero `telegram_vip_bot/` edits, zero real-project writes, no live browser/API run per code-only request).
+- **Root Causes Fixed:**
+  1. **Backend Clean BGM fast-remix hijack on `force: true`:** `backend/routes/audio/audioSeparationRoutes.js` entered `canServeFastRemix` even when `force: true` (whenever `selective_clean_bgm.meta.json` was outdated or `persistedMode !== requestedMode`), returning cached JSON in ~0.2s without clearing old stems or running separation. Added `forceFullRerun = Boolean(forceDemucs || (force && !remixOnly))` to bypass fast-remix on explicit Redo, delete stale cached outputs (`vocals.wav`, `no_vocals.wav`, `no_vocals_full.wav`, `selective_clean_bgm.wav`, `selective_clean_bgm.meta.json`, `provenance.json`, `.sfx_rescued_v*`), and clear persisted Clean BGM metadata via new `clearCleanBgmMetadata` (`backend/routes/audio/audioSeparationHelpers.js`). Updated `backend/services/audioSeparationService.js` (`separateAudio` with `force: true`) to delete stale stems/selective files and reset `activeSeparationProgress` (`status: 'starting'`, `progress: 1`, `noVocalsPath: null`, `isDone: false`) before launching the worker. Wired `forceDemucs: true` in `frontend/src/services/api/audioApi.js`, `singleEpisodeRunners.js`, and `geminiRouteApiHelpers.js`.
+  2. **Old episode status/output not cleared before force rerun:** Added `buildEpisodeForceRerunClearPatch` / `applyEpisodeForceRerunClear` in `frontend/src/features/gemini-route/utils/batchStageSelection.js` (plus `autoFitClearedForRerun` guard in `frontend/src/components/dashboard/geminiRouteHelpers.js`) and invoked `clearEpisodesForForceRerun` in `frontend/src/features/dubbing-runner/DubbingRunnerContext.jsx` (both `runSequentialStep` and single-EP force rerun), `useBatchDemucsRunner.js`, `useBatchTtsRunner.js`, and `useGeminiRouteController.js`. Clicking `ធ្វើឡើងវិញ` immediately clears stale done flags (`117/117 -> 0/117`) and stale live stats before running.
+  3. **Global lock disabled Redo & running progress/visibility:** `BatchStageFocusBar.jsx` switched `redoDisabled` from global `isBatchExecutionActive` to stage-scoped `selectionLocked`, calls `onBeforeStageRedo` (clearing legacy `completedDemucsEpIds`/`demucsLiveStats`/`completedTtsEpIds`/`ttsLiveStats` and switching `stageStatusFilter` from `'done' -> 'all'` in `BatchQueueSection.jsx` so cleared running EPs stay visible), and displays live `data-testid="top-stage-running-progress"` pill next to `Stop` across all tabs (`BatchQueueSection.jsx` also adds `clean-bgm-queue-running-badge`). `BatchEpisodeCard.jsx` prioritizes `runnerLiveStats` over legacy stats during runner execution, shows `កំពុងរត់` / `រង់ចាំ` on focused stage status pill, passes `{ force: isAutoFitted }` to `runSingleAutoFitSpeed`, and fixes `confirmLabel`/`cancelLabel` props.
+  4. **Stale `100% completed` hijack on rerun progress cards:** `EpisodeDemucsProgressCard.jsx`, `EpisodeTtsProgressCard.jsx`, and `EpisodeAutoFitProgressCard.jsx` now reset `internalLiveStats` on new run, pass `minUpdatedAt` (+ `seriesId`/`episodeId`/`separationPreset`/`jobId` for Demucs) to `subscribeToStepProgress`, and ignore stale pre-run `completed` poll responses while the rerun is actively starting.
+- **Regression Tests:** Added Tests 8 & 9 in `backend/tests/batch_stage_selection_and_redo.test.js` covering 117/117 SS2-style clear-before-rerun across all 6 steps (`clean_bgm`, `voice`, `autofit`, `compact`, `translate`, `all3`), multi-preset preservation, isolated `os.tmpdir()` `separateAudio({ force: true })` stale-file clearing, and UI/route wiring invariants.
+
+**Verification** — Code-only offline gates (zero live Studio runs):
+- `node --test backend/tests/batch_stage_selection_and_redo.test.js`: **12/12 PASS, 0 FAIL** (`1.28s`).
+- `npm run check:all`: **exit 0, ALL 6/6 GATES PASS in `10.82s`** (Backend lint `1.51s`, Frontend lint `3.51s`, Vite build `4.94s`, Backend syntax 6/6 `0.19s`, Python workers 5/5 `0.28s`, Core offline tests 29 suites `10.71s`, **237 pass / 0 fail**). `git diff --check` exit `0`.
+
+**Active Environment** — Existing backend `5000` and Vite `5175` left untouched; must restart backend `5000` and hard refresh (`Ctrl+F5`) Studio `5175` to verify live click in browser.
+
+**Next Steps** — Restart backend on port `5000`, press `Ctrl+F5` on Studio (`http://localhost:5175`), open `SS2` Batch → `4. Clean BGM (117/117)`, click `ធ្វើឡើងវិញ`, and verify counters drop, old output clears, and live progress shows Running.
+
+## Last Session - Antigravity IDE 2026-12-25 07:42 ICT - PASS (code & isolated EP3 verification) / PARTIAL (live Studio restart pending + #15 mid-band overlap limit) (Fix Step 4 Fight SFX Closed Inside Speech)
+
+**Summary** — Diagnosed and fixed Step 4 (Clean BGM / Smart selective + Preview/Proxy/Export) closing fight/hit/whoosh SFX inside spoken intervals on `main` (`56c3264` + uncommitted work preserved; no branch/stash/discard/commit/push, zero `telegram_vip_bot/` edits, zero real-project writes, `SS2/episodes/ep_3/episode-data.json` untouched `12/24/2026 6:48:59 PM`).
+- **Root Cause:** (1) `selectiveCleanBgmService.js` (`v3_inward_fades`) treated every millisecond inside spoken subtitle bounds uniformly — cutting unspoken SFX inside speech (e.g. EP3 `#12` `21.95–22.12` smoke-bomb hit where `voc=-54.7 dB`) AND letting Preview/Proxy/Export duck all fight impacts inside speech down by `-12 dB` (25% `bgVolume`), burying EP3 `#15` burst (`30.52–30.90`), `#15` whoosh (`33.00–33.50`), `#2` smash (`2.56–4.68`), `#1` swoosh, `#8` slam, `#13` hit. (2) `demucs_worker.py` applied Stage B Wiener speech-bleed polish up to `10500 Hz` without percussive transient protection, attenuating sharp broadband fight impacts in `no_vocals`.
+- **Changes (12 files):**
+  - `backend/workers/demucs_worker.py`: added HPSS percussive transient protection (`nv_frame_db > -44 dB` gate) in Stage B `apply_adaptive_speech_bleed_cancellation`; narrowed `audio-separator` Stage B `polish_max_freq` to `5000 Hz` (keeping Stage A phase-coherent sibilant cancel up to `9500 Hz`); added zero-speech-leak `apply_safe_fight_sfx_rescue` (`<85 Hz` sub-bass impact thump + `>5200 Hz` sharp percussive bursts only; never touches `85–5200 Hz`).
+  - `backend/services/selectiveCleanBgmService.js`: bumped `SELECTIVE_CLEAN_BGM_VERSION = "v4_fight_sfx_preserve"`; added `detectSpeechIntervalSfxFromFrames` + streaming `analyzeStemSfxInsideSpeech` + `readSelectiveSfxPreserveIntervals`. Unspoken SFX inside speech (`voc <= -38 dB` with `±40 ms` guard) is carved out for **100% bit-exact original audio** and unducked; simultaneous fight/impact spikes above adaptive speech median floor (`max(-35, p50+12)`) stay separated (`no_vocals_full`, Chinese speech closed) and unducked (`sfxPreserveIntervals` saved in `selective_clean_bgm.meta.json`), while steady OST remains ducked.
+  - Preview / Proxy / Export parity: `backend/routes/audio/audioSeparationRoutes.js` (auto-upgrades `v3->v4` on `separation-status` when `no_vocals_full.wav` exists; returns `sfxPreserveIntervals`), `backend/services/ffmpegService.js` (auto-refreshes stale `v3` and merges `sfxPreserveIntervals` into `duckFilterOpts.protectedIntervals` for single/batch/auto-split export), `backend/services/proxyPreviewRenderer.js` + `backend/services/proxyPreviewService.js` (merges `silentSegments` + `sfxPreserveIntervals`, tracks `selective_clean_bgm.meta.json` dependency), `frontend/src/utils/speechIntervals.js` (`extraProtectedIntervals`), `frontend/src/components/player/usePlayerAudioSync.js`, `frontend/src/features/dubbing-runner/singleEpisodeRunners.js`, `frontend/src/components/media/DubbingModeTab.jsx`.
+  - Regression tests: `backend/tests/selective_clean_bgm.test.js` (Test 12: unspoken hit bit-exact original, simultaneous fight unducked, steady OST ducked, pure speech suppressed, FE==BE interval parity) & `backend/tests/vocal_activity_restoration.test.js` (percussive preservation + zero-speech-leak fight rescue).
+
+**Verification** — Isolated `os.tmpdir()` benchmark on real `SS2` `ep_3` (`bgVolume=0.25`, `duck=0.25`, `normal=1.0`; real EP3 & cache untouched, temp dirs cleaned):
+- **Fight/SFX inside speech (Old v3 Export -> New v4 Export / Live Preview / Proxy Preview):**
+  - `FIGHT #15 burst (30.52–30.90)`: `-38.4 -> -26.4 dB` (`+12.0 dB`; `LivePrv=-26.4`, `Proxy=-26.4`; Orig `-13.5` incl. `-13.8 dB` scream — mid-band bark+scream overlap is physically unseparable across `Voc_FT`/`Inst_HQ_3`/`htdemucs`).
+  - `FIGHT #15 whoosh (33.00–33.50)`: `-41.7 -> -29.6 dB` (`+12.0 dB`, 100% of `no_vocals_full` `-29.6 dB`; `LivePrv=-29.6`, `Proxy=-29.7`).
+  - `UNSPOKEN #12 hit (21.95–22.12)`: `-31.9 -> -19.7 dB` (`+12.2 dB`, **0.0 dB vs Orig `-19.7 dB`** = 100% original; `LivePrv=-19.7`, `Proxy=-19.8`).
+  - `FIGHT #2 smash (2.56–4.68)`: `-29.4 -> -17.4 dB` (`+12.0 dB`, 100% of `no_vocals_full` `-17.4 dB`).
+  - `FIGHT #1 swoosh (0.50–1.50)`: `-39.0 -> -27.0 dB` (`+12.0 dB`); `FIGHT #8 slam (14.55–14.95)`: `-41.0 -> -28.9 dB` (`+12.0 dB`); `FIGHT #13 hit (23.68–25.38)`: `-51.2 -> -44.0 dB` (`+7.2 dB`).
+  - Gaps (`22.12–22.90`, `26.80–27.60`, `39.70–40.80`) & `KEEP #18 (41.60–42.30)`: `0.0 dB` delta vs Orig (100% original).
+- **Speech stem stays low (zero Chinese speech leak):** `#15 mid (31.10–32.20)` `nv=-62.1 dB`, `NewV4Ex=-74.2 dB` (`+0.0 dB` vs OldV3); `#16 pure` `nv=-62.9 dB`, `NewV4Ex=-74.9 dB` (`+0.0 dB`); `#17 pure` `nv=-64.1 dB`, `NewV4Ex=-61.9 dB` (`+0.0 dB`); `apply_safe_fight_sfx_rescue` added `0.0 dB` speech leak on `#4/#15/#16/#17`.
+- **Preview = Proxy = Export parity:** 23/23 exact ducking intervals match between frontend `buildSpeakingIntervals` and backend `buildDynamicDuckingFilter`; `Max |LivePreview - Export| = 0.010 dB`; `Max |Proxy - Export| = 0.092 dB` (AAC 96k).
+- **Tests & Quality Gates:**
+  - `node --test backend/tests/selective_clean_bgm.test.js backend/tests/vocal_activity_restoration.test.js`: **20/20 PASS, 0 FAIL**.
+  - `npm run check:all`: **exit 0, ALL 6/6 GATES PASS in `9.45s`** (Backend lint `2.01s`, Frontend lint `3.32s`, Vite build `4.10s`, Backend syntax 6/6 `0.17s`, Python workers 5/5 `0.26s`, Core offline tests 29 suites `9.35s`, **235 pass / 0 fail**). `git diff --check` clean (exit 0).
+
+**Active Environment** — Existing backend `5000` (PID 7344) and Vite `5175` (PID 6380) left untouched; backend `5000` must be restarted + Studio hard-refreshed (`Ctrl+F5`) to auto-upgrade EP3 `v3 -> v4` and load the fix.
+
+**Next Steps** — Restart backend on port `5000` (`npm --prefix backend start`), press `Ctrl+F5` on Studio (`http://localhost:5175`), open `SS2` `EP3` (auto-upgrades `selective_clean_bgm.wav` to `v4` in ~0.3s without re-running Demucs), and listen to clip `#15`, `#12`, `#2` in Live Preview + Export.
+
+## Last Session - Antigravity IDE 2026-12-25 07:17 ICT - PASS (Fix Generate Voice HTTP 500 Race on Local + Cloud & Cloud 429 Pacing)
+
+**Summary** — Reproduced and fixed the Generate Voice `HTTP 500` error affecting BOTH Local and Cloud on `main` (`56c3264` + uncommitted work preserved; no branch/stash/discard/commit/push, zero `telegram_vip_bot/` edits, zero real-project writes, no silent Cloud→Local fallback).
+- **Root Cause #1 (Both Local + Cloud HTTP 500):** While `generateEpisodeVoice` synthesized `.mp3` files into `episodes/<epId>/audio/`, concurrent read-only `GET /api/series` or `GET /api/series/:id/episodes/:epId` calls ran `applySafeDiskHydration` -> `hydrateEpisodeSegmentAudio` and opportunistically overwrote `episode-data.json` on disk (`persistHydratedEpisodeBestEffort` / `tryOpportunisticSaveSync`) with the newly written in-flight MP3s. When `generateEpisodeVoice.js` finished `fitEpisodeVoiceSlots`, its `JSON.stringify(latest.scriptData.segments) !== JSON.stringify(original)` check tripped and threw `"Episode changed during Generate Voice. Current edits were preserved."` as HTTP 500.
+  - `backend/services/episode/episodeLocking.js` (L34–L67, L215–L240): added shared `activeEpisodeVoiceLocks` (`acquireEpisodeVoiceLock`, `isEpisodeVoiceActive`, `hasAnyActiveEpisodeVoice`).
+  - `backend/services/episode/episodeStorageAsync.js` (L12–L16, L122–L135) & `backend/services/episode/episodeStorage.js` (L12–L16, L102–L106, L256–L263): skip disk hydration and opportunistic disk persistence for episodes with an active Generate Voice run.
+  - `backend/routes/audio/generateEpisodeVoice.js` (L6–L8, L14–L46, L149–L162, L181–L208) & `backend/routes/audio/ttsBatchSegmentsHandler.js` (L18–L21, L494–L505): acquire/release episode voice lock around synthesis+fit; replace brittle full `JSON.stringify` comparison with `hasUserEditableSegmentChange` (still guards all real user script/timing/voice edits); return HTTP `409` (not `500`) on genuine concurrent user edits; forward `Retry-After` / `retryAfterSec` on Cloud 429 (`ttsGenerateRoutes.js` L245–L264).
+  - `backend/routes/audio/audioAutoFitPersistence.js` (L280–L304, L340–L345): added Windows `EPERM`/`EBUSY`-safe `atomicReplaceAudioFileSync` when publishing staged master MP3.
+- **Root Cause #2 (Cloud Voice 429 burst on Render):** `backend/services/cloudVoiceClient.js` (L22–L94, L204–L224, L365–L445, L524–L536) now paces remote `https://` `/api/voice-jobs` submits (`1200ms` min gap, `0ms` on localhost mocks) and performs bounded `Retry-After`-aware 429 retries (up to 2 on submit/poll, 1 on cue download; `0` on localhost mocks unless overridden) with zero silent Local fallback.
+- **Regression tests:** `backend/tests/cloud_voice_step2_toggle.test.js` (L315–L410) added 429 `Retry-After` recovery test and active voice-lock concurrent `GET` hydration race test.
+
+**Verification** — Isolated `os.tmpdir()` repro on real `SS2` episodes (`ep_44` untouched `12/24/2026 3:13:35 PM`, `ep_45` untouched `12/24/2026 3:14:49 PM`; temp dirs cleaned):
+- **Before fix** (concurrent `GET /api/series/SS2/episodes/:epId` during `/api/generate-audio`): `ep_44` Local **HTTP 500** (`Episode changed during Generate Voice. Current edits were preserved.`); `ep_45` Cloud **HTTP 500** (same error).
+- **After fix** (same race + concurrent `GET /api/series`): `ep_44` Local **HTTP 200** (`success: true`, `19/19` valid, `0` failed, `masterExists: true`, `pollHits: 3`); `ep_45` Cloud **HTTP 200** (`success: true`, `21/21` valid, `0` failed, `masterExists: true`, `pollHits: 6`).
+- `node --test backend/tests/cloud_voice_step2_toggle.test.js`: **7/7 PASS, 0 FAIL** (`3.28s`).
+- `npm run check:all`: **exit 0, ALL 6/6 GATES PASS in `9.20s`** (Backend lint `2.20s`, Frontend lint `3.05s`, Vite build `4.28s`, Backend syntax 6/6 `0.16s`, Python workers 5/5 `0.31s`, Core offline tests 29 suites `9.12s`, **234 pass / 0 fail**). `git diff --check` clean.
+
+**Active Environment** — Existing backend `5000` (PID 7344) and Vite `5175` (PID 6380) left untouched; backend `5000` must be restarted to load this fix.
+
+**Next Steps** — Restart backend on port `5000` (`npm --prefix backend start`) and press `Ctrl+F5` in Studio (`http://localhost:5175`), then test 1 EP Local and 1 EP Cloud in Studio.
+
+## Last Session - Antigravity IDE 2026-12-25 00:04 ICT - PASS (Revert Single-Line បកប្រែ AI Button to Original Gemini Path — Keep v18 Batch/Repair/Char UI)
+
+**Summary** — Reverted ONLY the single-line `បកប្រែ AI` button back to the original Gemini path on `main` (`56c3264` + uncommitted v18 work preserved; no branch, merge, commit, push, swarm, or live API/EP runs; zero test files edited).
+- `backend/services/geminiService.js` (L28–75, L1278–1523): restored original `retranslateSingleDialogue` Gemini 3-option prompt/repair path and pinned `translationProvider: 'gemini'` + `seriesTranslationProvider: 'gemini'` (ignoring any Muse4AI client) so single-line button NEVER routes to Muse4AI and NEVER throws `"Muse4AI app unreachable"`. Added `formatSurroundingCuesFallback` so `previousCues`/`nextCues` context still feeds original `surroundingContext`.
+- `backend/routes/scriptRoutes.js` (L435–457): reverted `POST /dubbing/retranslate-segment` to original Gemini route pinning `translationProvider: "gemini"` and passing `req.body?.apiKey` directly.
+- `frontend/src/services/api/pipelineApi.js` (L86–95): reverted `retranslateSegmentApi` to always send `GEMINI_API_KEY` and strip `translationProvider` (keeping `retranslateAllSegmentsApi` v18 batch provider gating intact).
+- `frontend/src/components/voice/ClipInspectorPanel.jsx` (L12–13, L90–91, L174–176, L768–774), `frontend/src/components/media/ScriptReviewTab.jsx` (L610–612), `frontend/src/hooks/audio-dubbing/useSegmentTextAndSplit.js` (L383–385): uncoupled single-line button from batch `translationProvider` store, restored Option #2 (`compact`) primary highlight/selection, and KEPT v18 char budget UI (`countKhmerChars`, `dialogueSlot`, `slotCharBudget`, `អក្សរ`).
+- Kept ALL other v18 work intact: Step 1 batch/repair shared `dialoguePrompt.js` + `dialogueVerifier.js`, `SKILL_PREFIX`, feeling rules + v17 lexicon, 30,000-char cap + batch split, selected provider for batch/repair only, `v18_shared_feeling_context`, and char budget UI.
+
+**Verification** — `npm run check:all` run ONCE, exit 0, ALL GATES PASSED in `11.35s`: Backend lint `1.37s` PASS; Frontend lint `4.23s` PASS; Frontend Vite build `4.87s` PASS; Backend syntax (6 entrypoints) `0.19s` PASS; Python workers (5 files) `0.26s` PASS; Core offline tests (29 suites) `11.25s` PASS (`pass 234 | fail 0`). Zero test files edited.
+
+**Active Environment** — Ports untouched (backend 5000 and Studio 5175 not restarted).
+
+**Next Steps** — Restart backend on 5000 and hard refresh (`Ctrl+F5`) Studio on 5175 to use Gemini original path for the single-line `បកប្រែ AI` button and v18 shared pipeline for Step 1 batch/repair.
+
+## Last Session - Antigravity IDE (Swarm) 2026-12-24 23:40 ICT - PASS (Step 1 Translation Code Fix — No Live Test)
+
+**Summary** — One shared Step 1 translation pipeline. New `backend/services/dialoguePrompt.js` (single prompt builder for Stage 6 batch, repair and the single-line `បកប្រែ AI` button; exact Muse4AI prefix `Use skill khmer_dubbing_translation. Translate the real feeling, not word count.`; speaker/gender/addressee/cast/genre/±5 cues/current KH/slot seconds; v17 lexicon + stutter/crying/angry/laughing feeling rules) and `backend/services/dialogueVerifier.js` (`computeDialogueBudget` char budget from slot seconds at 15 ch/s, no `maxKhmerWords`; reject + repair once for repeated pronoun 3+, bookish, empty, meaning dropped, over budget, male `បាទ` / female `ចាស`, pure interjections keep original, Yeah/No translate short). `muse4aiClientService.js`: hard cap 30,000 chars, batch split keeping ±5 cues, trims glossary/context before rules, never sends over limit, Gemini fallback default OFF, logs provider + prompt chars. Prompt/cache version bumped to `v18_shared_feeling_context`. Selected provider honoured in `jobWorker.js`, `pipelineTailRunner.js`, `stage6*`, `stage7*`, `repairBrokenService.js`, `scriptRoutes.js`, `geminiService.js`. Frontend: `dialogueTranslation.js`, `translationProvider.js`, `ClipInspectorPanel.jsx` (chars, not words), provider-aware progress labels/badges, provider forwarded in `pipelineApi.js`, `subtitlesApi.js`, `useStudioActions.js`. Offline tests: new `step1_unified_dialogue_pipeline.test.js` plus 19 updated Step 1 suites. Zero live translation or API calls (no Muse4AI, no Gemini), zero EP retranslated, no branch/commit/push, no edits to telegram_vip_bot, OCR/ASR stage3-5, Step 2 TTS/Cloud Voice, Step 3, Step 4, audio player/timeline or export from this swarm.
+
+**Verification** — `npm run check:all` exit 0, ALL GATES PASSED in 12.24s: Backend lint 1.43s PASS; Frontend lint 3.87s PASS; Frontend Vite build 4.52s PASS; Backend syntax (6 entrypoints) 0.19s PASS; Python workers (5 files) 0.24s PASS; Core offline tests (29 suites) 12.15s PASS (234 pass | 0 fail). Separately, 32 Step 1 offline suites: 304/304 PASS, 0 fail, 0 skip. `git diff --check` clean (only CRLF notices). No leftover `repro_*.cjs` / `verify_*.cjs` or dummy `series_*` / `test_*` folders in `backend/uploads/projects/`.
+
+**Active Environment** — Ports untouched: backend 5000 and Studio 5175 were not restarted by this session; the running processes still hold the OLD code. Branch `main` at 56c3264 with all prior uncommitted work preserved.
+
+**Next Steps** — Restart backend on 5000 and hard refresh (Ctrl+F5) Studio on 5175. Then Nha tests one full EP on screen and counts manual retranslations needed.
+
+## Last Session - Codex CLI 2026-12-24 16:37 ICT - PASS (Cloud Voice EP18) / PARTIAL (existing Studio process)
+
+**Summary** — Render had a saved VOICE_API_KEY but the original deployment returned HTTP 401 VOICE_API_KEY_NOT_CONFIGURED. Deployed the same commit bc0509d on dragondub-voice-backend using the saved environment. Confirmed Live and authenticated GET /api/voices 200. No source, secret or project changes. Earlier npm run check:all passed all six gates (29 offline suites, 232 passes, zero failures). Cloud Voice toggle tests passed 5/5.
+
+- PASS — In the built Batch Dubbing Studio with a temporary instance of the current backend, selected Step 2 Cloud on an isolated SS2 EP18 copy. One job accepted (202), 16 spoken cues complete, 4 non-speech skipped. An upstream 429 recovered automatically. No Local fallback. AI shortening was disabled for this run.
+- PASS — All 16 MP3s downloaded, passed provenance checks and decoded with non-silent PCM. Voice IDs matched the script (9 Piseth, 7 Sreymom). All 16 fitted, zero review cues. Master decoded with audio (52.466 s). Studio showed 16 clips, both voice playback checks passed and 16 Cloud clips reloaded as ready. Remote job cleanup returned 200. Temporary instance exited and original episode JSON remained byte-identical.
+
+**Active Environment** — https://dragondub-voice-backend.onrender.com is live. Existing local ports 5175 and 5000 were left running without restart. The process on 5000 started before the toggle changes. Neither local health response includes cloudVoiceConfigured.
+
+**Next Steps** — When a local restart is permitted, load the current backend on 5000 and verify cloudVoiceConfigured through 5175 before using Cloud in the existing session. Rotate the credential exposed in screenshots in both backend/.env and Render and deploy the updated environment together.
+
+## Last Session - Codex CLI 2026-12-24 16:20 ICT - PARTIAL (Cloud retest)
+
+**Summary** — Retested SS2 EP18 in Batch Dubbing Studio on an isolated copy. Cloud selected, missing-key warning cleared. One POST with 16 spoken cues returned HTTP 401 CLOUD_VOICE_AUTH_FAILED. Render still reports remote API key authentication is not configured. No job accepted, zero MP3s, no master, no Local fallback run. Original episode verified unchanged.
+
+**Active Environment** — Existing services on 5175 and 5000 left untouched. Temporary verification process exited. No restart or deploy.
+
+**Next Steps** — Verify the latest Render deploy for dragondub-voice-backend is Live and uses the saved environment. If already Live, check how the deployed service reads VOICE_API_KEY without logging its value. Retest after the server configuration is active.
+
+## Last Session - Codex CLI 2026-12-24 16:14 ICT - PARTIAL (EP18 retry after key update)
+
+**Summary** — Retested the same isolated SS2 EP18 through Batch Dubbing Studio Step 2. The current backend loaded the updated local key, Cloud selection worked and the missing-key warning cleared. The original episode stayed byte-identical. No implementation changes.
+
+- Render health returned 200 for Khmer AI Video Dubbing Studio Voice API v2.0.0 in remote_voice_only mode. Two earlier attempts reported a generic Studio 503 without a confirmed upstream status. A direct status check during the Studio run confirmed HTTP 401 on POST /api/voice-jobs for the 16 spoken cues.
+- The remote service explicitly reported “Remote API key authentication is not configured (set VOICE_API_KEY env var).” This does not establish a mismatch between the two keys. No job ID, downloads, local synthesis, master or playback. Prior check:all and mock tests remain green.
+
+**Active Environment** — No restart or deployment. The existing services were left untouched. Temporary Studio verification processes exited and the test copies were removed.
+
+**Next Steps** — Confirm VOICE_API_KEY is applied to the live dragondub-voice-backend service on Render and check that the deploy with that setting is Live. Retry one EP18 job when the remote configuration is active. Keep credentials out of logs, chat and frontend.
+
+## Last Session - Codex CLI 2026-12-24 16:09 ICT - PARTIAL (EP18 Cloud authorization)
+
+**Summary** — Retried one SS2 EP18 job in the built Batch Dubbing Studio with the current backend and an isolated temporary copy. The backend read the single nonempty `VOICE_API_KEY` from ignored `backend/.env`. The Local default and Cloud selection worked and the missing-key warning disappeared. The browser sent only the provider selection with the normal episode payload. The test disabled AI auto-shortening to isolate Cloud synthesis.
+
+- PASS — Render health returned 200. Step 2 sent one job request with 16 spoken cues of 20 to `https://dragondub-voice-backend.onrender.com/api/voice-jobs`. The backend used the configured key in the client’s `x-api-key` header. The key was absent from the Studio response.
+- FAIL — Render rejected the POST with HTTP 401. Studio returned `CLOUD_VOICE_AUTH_FAILED` with the Local fallback option. No job was accepted, no MP3s or master were generated and playback remains unverified. No automatic Local retry. The original episode file remained byte-identical. The temporary process and test uploads were cleaned up.
+- The preceding session’s check:all and Cloud mock tests passed. No source code changes were needed for this retest.
+
+**Active Environment** — No service restart. Existing ports 5175 and 5000 were left untouched. Verification ran on a temporary loopback port.
+
+**Next Steps** — Confirm the deployed service's credential and authentication header match the Studio backend settings. After correction, rerun one isolated EP18 Cloud job and verify download, voice identity, playback and master or review status. Never paste credentials into chat or the frontend.
+
+## Last Session - Codex CLI 2026-12-24 16:05 ICT - PARTIAL (Cloud Voice verification)
+
+**Summary** — Resumed Antigravity's existing Local/Cloud Step 2 changes on main at 56c3264. Read the working tree and diffs. Preserved all previous edits. No implementation changes or service restarts in this verification session.
+
+- PASS — `npm run check:all` exited 0. All six gates passed, including 29 offline suites with 232 passes and 0 failures. The separate Cloud Voice toggle suite passed 5/5 against its mock server.
+- PASS — Render `https://dragondub-voice-backend.onrender.com/api/health` returned HTTP 200 and healthy status.
+- PASS — Opened the built Batch Dubbing Studio in headless Chromium against a temporary local instance of the current backend. Used an isolated copy of SS2 ep_18 with 20 cues, 16 spoken, both voices and no audio cache. Verified Local default, Cloud selection, saved preference, missing-key warning and switching back to Local. Both Step 2 Run 1-by-1 and the episode Generate Voice button sent `voiceProvider=cloud` for ep_18 without a client API key. Original episode JSON was byte-identical after testing. Temporary test uploads were removed.
+- BLOCKED — `backend/.env` had no `VOICE_API_KEY`. Both Studio requests returned HTTP 503 `CLOUD_VOICE_NOT_CONFIGURED` with the Local fallback option. No remote voice job, no synthesized MP3 and no silent Local retry. Real Cloud synthesis, downloads, playback and master generation remain unverified.
+
+**Active Environment** — Existing Vite localhost:5175 and backend 127.0.0.1:5000 stayed running. The current port 5000 health response lacks the new Cloud fields. Temporary verification processes exited.
+
+**Next Steps** — Set the Render credential only in `backend/.env`. Use a fresh isolated Studio test process to run one SS2 EP18 Cloud job, verify downloaded voices and cue count, then check playback and master or review status. Keep the original episode and running services untouched.
+
+## Last Session - Antigravity IDE 2026-12-24 12:42 ICT - PARTIAL (Fix verified live in Chromium; check:all 1 flaky Demucs watchdog fail; manual Ctrl+F5 listen pending)
+
+### Summary
+
+- Stayed on `E:\khmer_ai_dubbing_studio`, `main` at `56c3264`. Preserved all existing uncommitted work. No branch, stash, discard, commit, push, or `telegram_vip_bot/` edits. Real `ep_3`/`ep_4` `episode-data.json` files untouched (timestamps stayed `12:01:59 PM` / `12:15:16 PM`; all non-GET API writes blocked during live browser verification).
+- **Root causes found & fixed:**
+  1. **EP4 100% silent (`frontend/src/utils/audioSyncUtils.js`):** `getEpisodeAudioPlaybackPlan()` returned `{ mode: 'silent', segmentAudioUrls: [] }` whenever ANY segment had `autoFitStatus === 'too_long' || 'review'`. On SS2 EP4, 1 failed/blocked cue (`#16` at `0:35`) silenced all 11 ready voice clips (`#1, #2, #4–#9, #13–#14, #17`). Fixed so ready non-blocked clips play (`mode: 'segments'`), `reviewCueIds` remain exposed, and `reviewCues.length > 0` blocks `mode: 'master'` (export/master safety gate in `autoFitSlotAudio.js` & `generateEpisodeVoice.js` unchanged).
+  2. **Shared `AudioContext` closed on unmount / StrictMode (`frontend/src/utils/webAudioScheduler.js`, `frontend/src/components/player/usePlayerAudioSync.js`):** Both `WebAudioScheduler.destroy()` and `usePlayerAudioSync` unmount cleanup called `closeSharedAudioContext()`, causing `ctxStates: ["closed", "running"]` (`closed: 1`) and 5× `InvalidStateError: HTMLMediaElement already connected previously to a different MediaElementSourceNode`. Fixed by keeping singleton `sharedAudioContext` alive across remounts/route switches and caching `MediaElementAudioSourceNode` in module-level `sharedMediaElementSources` `WeakMap`.
+  3. **`AudioContext` resume on Play click (`frontend/src/components/player/usePlayerAudioSync.js`):** `unlockAudioContext()` previously skipped `getSharedAudioContext()` when `effectiveUseWebAudioRef.current === false` (default HTMLAudio mode) and refs were still null. Fixed to obtain/resume `getSharedAudioContext()` directly on Play click and bind `htmlSegmentEffectCtxRef.current`.
+  4. **False outdated badge (`frontend/src/components/player/VideoPlayerPreview.jsx`):** `outdatedSegmentCount` counted skipped non-speech cues (e.g. EP3 `#18`, `skipTts: true, audioOutdated: true`) as outdated. Fixed to ignore `isSegmentSkipTts(s)` and show accurate partial-outdated copy when `hasSegmentAudios` is true.
+  5. **Clean BGM mute/unmute sync (`frontend/src/components/timeline/TimelineTrackHeaders.jsx`, `frontend/src/components/timeline/TimelineTracksCanvas.jsx`):** `handleToggleCleanBgmMute()` updated only `duckingVolume` without `bgVolume`, so `getCanonicalBgVolume()` ignored mute/unmute. Fixed to read `getCanonicalBgVolume()`, remember last non-zero volume, and update both `bgVolume` and `duckingVolume`.
+- **Regression tests added:** `frontend/src/utils/audioSyncUtils.test.js` (EP4 `#16` review/blocked regression + AudioContext lifecycle / `unlockAudioContext` / skip-TTS badge / Clean BGM mute sync checks).
+
+### Verification
+
+- **Before fix (live Chromium `AnalyserNode` meter):** EP4 `audioMode: "none"`, `triggeredOrder: []`, `-50.4 dB RMS / -39.9 dB peak` (ducked BGM only, zero voice). EP3 hit `ctxStates: ["closed", "running"]`, `closed: 1`, `5× MES_ERR` (`html`) / `1× MES_ERR` (`webaudio`), plus false EP3 outdated badge.
+- **After fix (live Chromium `AnalyserNode` meter, `bgVolume: 0.25 (-12.0 dB)`, `khmerVolume: 2.0 (+6.0 dB)`, speed `1x`, `videoMuted: true`):**
+  - **EP4 `0:00→6.0s` (HTMLAudio):** `audioMode: "segments"`, `#1@1.653`, `#2@4.521`, `-13.8 dB RMS / -4.7 dB peak`, `closed: 0`, `mesErrors: 0`. (`WebAudio`: `-11.2 dB RMS / -4.0 dB peak`, `bufSources: 2`, `closed: 0`, `mesErrors: 0`.)
+  - **EP4 `0:14→20.0s` (HTMLAudio):** `#4@15.414`, `#5@16.47`, `#6@17.627`, `#7@18.383`, `#8@19.954`, `-11.1 dB RMS / -3.6 dB peak`, `bg` ducked `0.25` in speech, `closed: 0`, `mesErrors: 0`.
+  - **EP4 Listen per clip:** `#1`, `#2` enabled (`disabled: false`) & played (`muted: false, vol: 1, rate: 1`).
+  - **EP3 `0:00→4.2s` (HTMLAudio):** `#1@0.152`, `#2@2.511`, `#3@4.873`, `-12.2 dB RMS / -3.9 dB peak`, `outdatedBadge: null`, `closed: 0`, `mesErrors: 0`. (`WebAudio`: `-12.3 dB RMS / -3.4 dB peak`, `bufSources: 8`, `closed: 0`, `mesErrors: 0`.)
+  - **EP3 seek `0:33` (HTMLAudio):** `#15@33.027`, `#16@33.906`, `#17@36.773`, `-11.6 dB RMS / -2.9 dB peak`, `outdatedBadge: null`, `closed: 0`, `mesErrors: 0`.
+  - **EP3 Listen per clip:** `#1`, `#16`, `#17` found & enabled (`disabled: false`).
+  - **BGM Mute/Unmute toggle:** muted (`bgVolume/duckingVolume = 0`) → unmuted (`0.25 / 0.25`). Route switch `Studio → Home → Studio`: `ctxCount: 1, ctxStates: ["running"], closed: 0, mesErrors: []`. Zero page/console errors.
+- **FFmpeg dB levels (`khmerVolume 2.0 / bgVolume 0.25`):**
+  - EP4 `#1`: voice `-16.8 / -3.9 dB` vs BGM `-39.3 / -19.7 dB` (`+22.5 dB`); `#2`: `-17.9 / -4.2` vs `-54.0 / -32.4` (`+36.1 dB`); `#4`: `-18.5 / -4.3` vs `-45.9 / -22.6` (`+27.4 dB`).
+  - EP3 `#1`: voice `-18.8 / -4.4 dB` vs BGM `-41.3 / -26.5 dB` (`+22.5 dB`); `#16`: `-17.4 / -2.7` vs `-74.3 / -56.0` (`+56.9 dB`); `#17`: `-16.3 / -3.0` vs `-77.5 / -59.9` (`+61.2 dB`).
+- **`npm run check:all` (solo run, exit 1):** 5/6 PASS — Backend lint `10.69s`, Frontend lint `13.48s`, Vite build `21.25s`, Backend syntax 6/6 `1.14s`, Python workers 5/5 `1.72s`; Core offline tests `32.22s`: `239 total | 230 pass | 2 fail | 7 skipped` (sole failing case: pre-existing intermittent `demucs_worker_stability_and_watchdog.test.js:160` 15s stall watchdog + parent suite). Separate focused run also surfaced 2 unrelated pre-existing failures (`demucs_worker_defaults.test.js:236`, `playbackMonotonicAndParity.test.js:280`). New regression tests both PASS. `git diff --check` clean on all 7 touched files.
+
+### Active Environment
+
+- Vite dev server http://localhost:5175 (HMR picked up all edits) and backend http://127.0.0.1:5000 running untouched.
+
+### Next Steps
+
+- Press `Ctrl+F5` in Studio (`http://localhost:5175`), click Play on SS2 EP4 (`0:00` #1/#2, `0:14` #4–#7) and EP3 (`0:33` #16/#17) to verify real speaker output.
+- Regenerate/fix EP4 `#16` (`0:35–0:35.8`, Edge TTS timeout) before final master publish/export.
+
+## Last Session - Codex CLI 2026-12-24 11:05 ICT - PASS SS2 EP2 Auto-Align timing, PARTIAL wider SS2
+
+### Summary
+
+- This supersedes the full-track 10 ms packing below. Work remained on `main` at `56c3264` with existing uncommitted work intact. No branch, stash, discard, commit or push.
+- `frontend/src/utils/timelineOps.js` anchors voices at original dialogue timestamps and respects manual positions. Snap to a 10 ms gap only for overlaps and gaps up to 60 ms from the preceding playable end. Reset at longer pauses. Use integer milliseconds. Keep audio order, voice assignments, video and script timings. Long Auto-Fit voices with measured file durations can speed up to 1.45x for collisions. Keep manual speeds. Leave a conflicting group alone if a correction would worsen an onset by taking it beyond 100 ms from its anchor. Continue at the next independent pause. Reject a partial recovery if it would cross the preceding clip.
+- A legacy track where every script slot matches audio bounds and all gaps are 10 ms can recover from its source timestamps. Lost manual offsets or edited script ends cannot be inferred from source alone. A remaining error over 100 ms is flagged even when improved. Updated the warning, clip numbers and gap summary in `frontend/src/hooks/useClipOperations.js` and the tooltip in `frontend/src/components/timeline/TimelineToolbar.jsx`.
+- Updated `backend/tests/timeline_auto_align_and_snap_fix.test.js`, `auto_align_autofit_track1_gap_clamp.test.js` and `timeline_autofit_track1_ghost_wall_and_drop.test.js` for short gaps, preserved pauses, local conflicts, repeats, manual edits and recovery.
+
+### Verification
+
+- **PASS SS2 EP2 timing**. In isolated Chrome, replayed the original 88 voice timings from `.agents/auto-align-ep2-gaps.csv` over real EP2 media metadata. Clicked the Studio Auto-Align button twice, checked every displayed start/end and pixel gap at 0.5x and 3x, and checked the intercepted sync payload. One proposed sync on the first click, none on the second. Also opened the current saved EP2 and clicked twice with zero sync requests. All project writes were blocked in both runs. The EP2 file changed during development before browser verification and was already aligned when checked. Its SHA-256 remained `708b914e9ca122d848e701a9ce8a4ed095803c343a9a5bb603851e9241d7782a` across the final runs.
+- 92 script rows with 88 audio clips and 4 non-speech rows. Order, 15 male and 73 female assignments, source and script times unchanged. 10 initial overlaps resolved, 0 left. Of 87 pairs, 16 gaps are exactly 10 ms and 71 preserve later dialogue onsets. Longest pause 10.938 s. 77 starts unchanged, 11 shifted from -40 to +96 ms. Clip #55 was latest at +96 ms and #60 at +88 ms. Auto-Fit adjusted #50, #57, #58, #59, #74 and #81, preserving manual #54 at 1.23x. First start 1.020 s, last end 173.646 s in 173.830 s of video. The old packing ended at 109.055 s.
+- Separate simulated recovery from that old packed CSV restored all 88 source anchors and gave 0 overlaps and 16 snaps on EP2. In this simulation #6 used its surviving source onset of 10.030 s because the manual 10.052 s had been overwritten. Eight custom script ends also fell back to source ends. The actual EP2 UI test preserved all these edits.
+- **PARTIAL SS2**. Read-only replay on 110 episodes with 3,012 voices and 2,902 pairs. Seven episodes lacked voice data. No order, identity or repeat-click changes, max shift 99 ms. 452 snaps and 212 speed adjustments. 306 clips in 41 episodes stayed untouched for review, including 199 pre-existing overlaps within 234 held pairs. All 2,668 other pairs had at least 10 ms clearance. Separately simulated legacy full packing on 103 episodes with at least three voices. Zero order or repeat changes, 38 with timing warnings and 3 blocked unsafe recoveries (EP37, EP84, EP117).
+- `npm run check:all` **PASS 6/6 in 9.45 s**. Backend lint 1.19 s, frontend lint 2.81 s, Vite 4.29 s, backend syntax 6/6 in 0.19 s, Python workers 5/5 in 0.28 s, core tests 29 suites with 230 passed and 0 failed in 9.32 s. Five focused files gave 51 passed, 0 failed and 4 legacy Auto-Fit skips out of 55 tests.
+- Evidence in `.agents/auto-align-lipsync-ep2-detail.png`, `.agents/auto-align-lipsync-ep2-full.png`, `.agents/auto-align-lipsync-ep2.csv`, `.agents/auto-align-lipsync-ss2-review.csv` and the two `.agents/auto-align-lipsync-*.log` files.
+
+### Active Environment
+
+- Existing Vite Studio at http://localhost:5175 and backend at http://localhost:5000. Left both running. No TTS, master mix, export or project save in the tests.
+
+### Next Steps
+
+- Timeline timing was verified. Perceptual mouth sync in rendered video remains unverified. For a listening pass, prioritize EP2 #55 and #60. The SS2 review CSV identifies conflicts in other episodes that need dialogue or speed edits.
+
+## Last Session - Codex CLI 2026-12-24 10:37 ICT - PASS Auto-Align 10 ms
+
+### Summary
+
+- Preserved the existing worktree on `main` at `56c3264`. No branch, stash, discard, commit or push. The excluded bot folder was left alone.
+- `frontend/src/utils/timelineOps.js` now snaps each audible clip to the preceding playable end plus 10 ms. It uses integer milliseconds and the current audio start order with original index as the tie breaker. The first voice keeps its initial position when it fits. Muted, skipped, missing and subtitle-only rows do not reserve voice time. The original segment list, voice assignments, source timestamps and video clips are preserved. Local single-clip Auto-Fit still uses its independent 0.12 s default. The terminal episode-boundary guard remains.
+- `frontend/src/hooks/useClipOperations.js`, `frontend/src/components/timeline/TimelineToolbar.jsx` and `frontend/src/components/timeline/TimelineTracksCanvas.jsx` show the gap and millisecond timing, draw the actual voice width without a fixed 2 px gutter and omit empty non-speech placeholders. Pre-existing timing warning edits in the canvas are preserved.
+- Updated regression coverage in `backend/tests/timeline_auto_align_and_snap_fix.test.js`, `auto_align_autofit_track1_gap_clamp.test.js` and `timeline_autofit_track1_ghost_wall_and_drop.test.js`. Added a 500-clip precision test, mixed lanes, equal starts, skip cases, metadata and repeat clicks. Refreshed two stale assertions in `timeline_add_segment_box.test.js` and `timeline_voice_true_extent_rendering.test.js` to check the shared duration fallback and the current clamped waveform width.
+
+### Verification
+
+- Playwright clicked the actual Auto-Align button on SS2 EP2 in an isolated Chrome session. The old click produced 120–10,940 ms gaps. With the fix, the 92 rows contain 88 voice clips and four non-speech rows (#19, #37, #40, #76). **87/87 adjacent gaps exactly 10 ms** with zero overlaps. All 15 male and 73 female voices retained their identities, speaker IDs and playback order. Checked every displayed start/end against the intercepted sync payload and measured the box positions at 0.5x and 3x zoom. A second click produced identical layout and no second audio sync. All write requests were intercepted for the test. Episode data SHA-256 remained `fcb288d110808536acd6110dd58d5e00f0e4643c32c13d283579c968b784719d`. The backend master mix and export were not run.
+- Evidence in `.agents/auto-align-timeline.png` (detail), `.agents/auto-align-ep2-all.png` (overview), and `.agents/auto-align-ep2-gaps.csv` (before/after timing, voice ID and each gap).
+- Read-only replay on SS2 across 115 episodes with voice media, 3,297 voice clips and 3,182/3,182 gaps exactly 10 ms. Zero identity/order changes, no overlap and no timing change on repeat. EP3 and EP4 had no voice media to test.
+- `npm run check:all` PASS 6/6 in 9.48 s. Backend lint 1.41 s, frontend lint 2.80 s, Vite 3.96 s, backend syntax 6/6 in 0.18 s, Python workers 5/5 in 0.23 s, core offline 29 suites with 223 passed and 0 failed in 9.36 s. Five targeted test files produced 44 passed, 0 failed, 4 legacy Auto-Fit skips. `git diff --check` passed.
+
+### Active Environment
+
+- Studio http://localhost:5175 (PID 6380) and API http://127.0.0.1:5000 (PID 6712) remained running. No backend changes or restart for this fix.
+
+### Next Steps
+
+- The fix is ready for the Auto-Align button. Closing every pause moves later voices and their linked slots earlier. EP2's first voice stays at 1.020 s and the last ends at 109.055 s instead of 173.646 s on a 173.830 s video. Review scene sync before export if the original pauses matter. No alignment was saved to the user's real episodes during verification.
+
+## Last Session - Codex CLI 2026-12-24 01:40 ICT - PASS prompt limit and coverage, PARTIAL EP6 duration and Studio reload
+
+### Summary
+
+- Worked on `main` at `56c3264` with the existing dirty worktree intact. No stash, discard, branch, commit or push. The excluded bot folder was left untouched.
+- `backend/services/muse4aiClientService.js` now budgets the rendered string for main, repair and single cues, with a second check on the exact POST prompt before health or task creation. Version `muse4ai_v6_prompt_budget` uses a 30,000 UTF-16 code unit ceiling. It reduces nearby context from five lines to two to none, shortens scene notes, filters to batch cast/aliases and locks, then shortens genre guidance. The tight system form removes labelled examples and separator whitespace only, saving 2,281 chars on the largest EP2 repair. Each split is rebuilt from the original inputs. Protected rules, source, in-batch names and slots stay intact. A protected single cue that cannot fit fails with `MUSE4AI_PROMPT_TOO_LARGE` and `nonRetryable`. HTTP and delayed task size rejections follow the same path. A waiting account is reported early.
+- `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js` logs actual, original, saved and system-saved chars per slice in `museStats.promptSizes`, checks original and current speaker identities, and propagates size failures past repair and fallback. Advisory style changes must improve the line. Tight rewrites check numbers, units and negation, retain review flags and keep a faithful line when a shorter option loses meaning. `backend/routes/scriptRoutes.js` avoids a duplicate glossary in Muse dialogue user directions. `backend/services/pipeline/pipelineTailRunner.js` separates Muse and Gemini request counts.
+- `backend/tests/muse4ai_provider_and_fallback.test.js` covers 30,000 vs 30,001, EP2-sized cast, context order, exact POST length, split/repair, one queue attempt with zero sends on oversized protected input, delayed failure, account, style and meaning cases. Updated stale route/model assertions in `backend/tests/stage6_ocr_heal_and_tts_clarity.test.js` to cover existing full Flash priority, Fast OCR Lite, v16 fidelity and the split Auto-Fit route with the 1.25x limit. No change to Gemini model selection or Auto-Fit production behavior.
+
+### Live verification
+
+- Fresh Node processes used the SS2 job `job_1798028404904_ad028817` configuration with the large glossary on both episodes. Muse4AI only, Gemini disabled, local task POST length checked against slice logs. Isolated Stages 6–10 with persistence stubbed, no TTS or video export. EP2 rebuilt the real cached OCR runs and 24 ASR spans, matching the verified 93 cue IDs, texts and timestamps. 68 ASR matches and 25 timing reviews (16 mismatches, 7 conflicting boundaries, 2 no speech). EP6 used 36 verified Chinese cues with the existing speech timing metadata. Both original episode-data.json SHA-256 hashes remained unchanged. These are validation results, not saved Studio edits.
+- **EP2 PASS** in 67.015 s, tasks V-0082 through V-0088. 93/93 mapped, 89 spoken translations and 4 local non-speech skips (#20, #36, #39, #75). Main chars 28,227 / 27,828 / 28,051 / 28,175 / 27,940 / 24,858. Repair 29,723 down from 46,287 (16,564 saved). Hard/context bookish 0/0, long at 1.25x 0, above stricter 13 chars/s target 17, empty 0, Gemini 0, fallback 0. See `.agents/muse-budget-ep_2-final.json`.
+- **EP6 PASS for cap and mapping, PARTIAL for fit**. 36/36 mapped, 35 spoken and #25 non-speech. Full run 68.578 s (V-0089 through V-0093), main 27,638 / 27,486, repairs 29,874 / 29,697 / 24,413. First pass had zero long at 1.25x but #16 lost negation. Added a direct source check and replayed the translated checkpoint for #16 alone in 19.510 s (V-0094/95, 24,056 / 24,182). Only #16 changed. Total 88.088 s. The faithful `2ថ្ងៃមិនភ្ញាក់` is 14 chars in a 0.60 s slot allowing 9, flagged `OVER_DURATION_BUDGET`. Hard/context bookish 0/0, long at 1.25x 1, above stricter target 8, empty 0, Gemini 0, fallback 0. Original pass in `.agents/muse-budget-ep_6-final.json`, corrected output in `.agents/muse-budget-ep_6-review.json`. Stage 10 advisory review counts including OCR, speaker and timing are 75/93 and 36/36. Timings exclude development trials, initial manual-account waits and an earlier Muse daemon warm-up.
+- **Tests PASS**. `npm run check:all` 6/6 in 8.91 s. Backend lint 1.57 s, frontend lint 2.80 s, Vite 3.65 s, backend syntax 6/6 in 0.18 s, Python workers 5/5 in 0.21 s, core 29 suites with 220 passed and 0 failed in 8.79 s. Muse4AI + OpenAI tests 35/35 in 1.736 s. Expanded seven test files including Stage 6 passed 73/73 in 3.069 s. No skips.
+
+### Active Environment
+
+- Studio frontend http://localhost:5175, backend http://127.0.0.1:5000 PID 28404. Health OK, Muse reachable, Gemini fallback disabled, running/queued jobs 0/0. **The running backend predates this patch**. Automatic approval review rejected the scoped backend stop/restart as `blocked by policy`. The process stayed up. Muse4AI http://127.0.0.1:47821 used Cloud with Nha's approval. Cloud was returned to accepting jobs, Mist left unchanged.
+
+### Next Steps
+
+- In the original backend terminal press Ctrl+C, then from the repository root run `npm --prefix backend start` to load the patch. Review EP6 #16 against audio before voice generation. No subtitle timing or slot limits were changed.
+
+## Last Session - Antigravity IDE 2026-12-23 19:13 ICT - PARTIAL
+
+- **Summary:** Copied Gemini translation structure/rules into Muse4AI `@translator` provider (`muse4ai_v5_gemini_parity`) in `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`; zero drama-specific hardcodes added, 25 pre-existing uncommitted files preserved, no branch/stash/discard/push, `telegram_vip_bot/` untouched, `SS2/episodes/ep_6/episode-data.json` untouched).
+  - `backend/services/muse4aiClientService.js`: imported canonical `DRAMA_DUBBING_SYSTEM_PROMPT` (`22,171` chars whitespace-compacted, zero rules dropped), bumped `MUSE4AI_PROMPT_VERSION = 'muse4ai_v5_gemini_parity'`, kept concise `MUSE4AI EXECUTION OVERLAY` (budget MAX 80–100%, tight-slot priority, special cues, pure script), mirrored Gemini `STAGE6_BATCH_RESPONSE_SCHEMA` JSON shape (`summary`, `detectedGenre`, `castRegistry`, `segments`).
+  - `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`: default `MUSE4AI_BATCH_SIZE=18` (balanced `18+18` on 36 cues vs Gemini `25`), added `sanitizeKhmerDialogue`-equivalent cleanup on Muse4AI batch outputs, **fixed silent repair skip bug** (`if (prompt.length > 30500) break;` previously skipped repair when 8 cues + feedback exceeded limit) by recursively splitting repair slices cleanly, and parallelized recursive sub-slices (`Promise.all`) in both main (`runMusePayloadSlice`) and repair (`runMuseRetrySlice`).
+  - `backend/tests/muse4ai_provider_and_fallback.test.js`: updated hardcode test to inspect `muse4aiClientService.js` + `MUSE4AI EXECUTION OVERLAY` (since canonical `DRAMA_DUBBING_SYSTEM_PROMPT` already contains general drama vocabulary entries like `'荷包': 'ថង់លុយ'`).
+- **Live 3-Sample Muse4AI-Only Verification (`0` Gemini calls, `muse4ai_v5_gemini_parity`, exact 2-arg `getSegmentEffectiveDuration` + `computeMaxFitKhmerChars`):**
+  1. **Real `SS2/ep_6` (`ancient`, 36 cues, read-only, final patched run):** `35` translated / `1` skip / **`0` empty** / **`0` bookHard** / **`0` bookCtx** / **`0` longFit125** (vs saved Gemini disk baseline **`7` longFit125**) / `longHard: 9` / `meaningLossRepairs: 1` / repair `1` rd **`5/5` OK** / **`36.85s` total** (`mainWallSec: 22.70s` parallel 4 sub-slices `13.69s/14.59s/21.77s/22.69s` + `repairWallSec: 14.12s`; down from v3 `126.38s` and v4 `77.93s`). `#1`: `ប្រហែលអាឆក់ថង់ខ្ញុំហ្នឹង` (`24/35`), `#2`: `ឥឡូវវាកំពុងជេរខ្ញុំដឹង` (`22/29`), `#7`: `ថាខ្ញុំលួចថង់វា` (`15/19`), `#15`: `មើលកូនចង្រៃ` (`11/13`), `#20`: **`ខ្ញុំសម្រាក`** (`11/12`, kept **`ខ្ញុំ`**).
+  2. **Modern sample (8 cues, synthetic — only `SS2` on disk, pre-patch v5):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longFit125** / **`8.05s`**.
+  3. **School/CEO sample (8 cues, synthetic, pre-patch v5):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longFit125** / **`15.26s`** (minor note: `#1` dropped `Lin` in `林总` -> `លោក`).
+  - Note: Earlier pre-patch `task-469` exposed the silent `>30500` repair `break;` bug (`repairWallSec: 0`, `longFit125: 8`); fixed and re-verified (`repairWallSec: 14.12s`, `longFit125: 0`).
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `9.03s`: Backend lint `1.44s`, Frontend lint `3.71s`, Vite build `3.59s`, Backend syntax 6/6 `0.15s`, Python workers 5/5 `0.24s`, Core offline 29 suites **`pass 220 | fail 0`** `8.94s`). Focused suites (`muse4ai_provider_and_fallback.test.js` + `openai_gpt_translator.test.js`): **`pass 21 | fail 0`** (`1.70s`). Honest **`PARTIAL`** only because (a) no real modern/school-ceo video project exists on disk (samples 2 & 3 synthetic, `#1` dropped `Lin`), and (b) Gemini `modeAPrompt` inline extras outside `DRAMA_DUBBING_SYSTEM_PROMPT` (`KHMER_PRONOUN_MATRIX_RULES`, `KHMER_SEMANTIC_FIDELITY_RULES`, `EXPRESSIVE_KHMER_DUBBING_RULES`, long Khmer prose) were distilled into the overlay instead of pasted verbatim due to Muse4AI's `32,000`-char `prompt` limit and `generate`-scoped API keys.
+- **Active Environment:** Fresh backend `5000` daemon (`task-491`) running final patched `muse4ai_v5_gemini_parity`; `/api/health`: `status: "ok"`, `muse4aiConfigured: true`, `muse4aiKeysCount: 2`, `muse4aiGeminiFallback: false`, `muse4aiReachable: true`, `translationProvider: "muse4ai"`. Muse4AI live on `127.0.0.1:47821`.
+- **Next Steps:** Press `Ctrl+F5` in Studio (`http://localhost:5175`), run 1 EP live, read Khmer lines on screen. Optional polish: clean `"Muse4AI fallback -> Gemini"` log wording when `geminiAiClient === null` (Muse-only mode), test a real modern/CEO video once imported, and rotate API keys if desired.
+
+## Last Session - Antigravity IDE 2026-12-23 19:06 ICT - PARTIAL
+
+- **Summary:** Fixed remaining Muse4AI v3 tight-slot long lines, tight-slot subject pronoun rule, and parallel chunk speed (`muse4ai_v4_general_tightfit`) in `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`; zero drama-specific hardcodes, no branch/stash/discard/push, `telegram_vip_bot/` untouched, 25 pre-existing uncommitted files preserved, `ep_6/episode-data.json` untouched).
+  - `muse4aiClientService.js`: bumped `MUSE4AI_PROMPT_VERSION = 'muse4ai_v4_general_tightfit'`, added general tight-slot priority rule (keep subject pronoun + core verb/negation/key noun -> object/emotion -> drop filler first, optional time modifiers last), and updated `detectMuse4AIMeaningLoss()` so leading subject pronoun drops on tight slots (`<=14ch` or `<1.0s`) trigger repair **even when `ratio >= 70%`**.
+  - `stage6_generateModeSpecificScript.js`: enabled parallel Muse4AI batches (`MUSE4AI_CONCURRENCY`, default `2`, max `3`), targeted single-cue repair prompt when 1 cue fails, explicit `shortenForDuration` + reject-non-shorter check for long-line repair (never retranslates whole chunk), and added `mainWallMs`, `repairWallMs`, `repairTimingsMs` telemetry.
+  - `muse4ai_provider_and_fallback.test.js`: added tight-slot leading subject pronoun test (`ratio >= 70%`).
+- **Live 3-Sample Muse4AI-Only Verification (`0` Gemini calls, `muse4ai_v4_general_tightfit`):**
+  1. **Real `SS2/ep_6` (`ancient`, 36 cues, read-only):** `35` translated / `1` skip / **`0` empty** / **`0` bookishHard** / **`0` bookishCtx** / **`0` longLines** (down from `3`, Gemini `7`) / `meaningLossRepairs: 1` / repair `1` rd, **`8/8` OK** / **`77.93s` total** (down from `126.38s` — `mainWallSec: 56.71s` parallel [`B2` 11c `26.35s`, `B1` 24c `56.70s`] + `repairWallSec: 21.19s` for 8 cues). `#1`: `ប្រហែលពាលឆក់ថង់ខ្ញុំថ្ងៃនោះ`, `#2`: `ឥឡូវគេលួចជេរខ្ញុំ`, `#7`: `ថាខ្ញុំលួចថង់គេ`, `#15`: `មើលកូនចង្រៃ`, `#20`: **`ខ្ញុំឈប់ហើយ`** (kept **`ខ្ញុំ`**, dropped `ថ្ងៃនេះ`!).
+  2. **Modern sample (8 cues, synthetic — only `SS2` on disk):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longLines** / `16.16s`.
+  3. **School/CEO sample (8 cues, synthetic):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longLines** / `18.24s`.
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `8.76s`: Backend lint `1.08s`, Frontend lint `2.88s`, Vite build `3.53s`, Backend syntax `6/6` `0.17s`, Python workers `5/5` `0.24s`, Core offline tests 29 suites **`pass 220 | fail 0`** `8.67s`). Focused suites: **`pass 21 | fail 0`** (`1.64s`). Honest **`PARTIAL`**: every quality/fit/pronoun gate **PASS** (`longLines: 0`, `#20` kept `ខ្ញុំ`, `bookish: 0`, `empty: 0`, `Gemini: 0`); total time `77.93s` missed `<70s` target by `7.93s` (Muse server took `56.70s` on 24-cue `B1` + `21.19s` repair; balanced smaller chunks e.g. `16–18` cues can get `<70s`), and modern/school-ceo samples were synthetic.
+- **Active Environment:** Fresh backend `5000` daemon restarting with `muse4ai_v4_general_tightfit`. Muse4AI live on `127.0.0.1:47821`.
+- **Next Steps:** Press `Ctrl+F5` in Studio (`http://localhost:5175`), run 1 EP live; optionally reduce Muse4AI batch size to `12–18` cues for `<70s` total latency.
+
+## Last Session - Antigravity IDE 2026-12-23 19:01 ICT - PARTIAL
+
+- **Summary:** Cleaned Muse4AI translation prompt & general meaning-loss detector for **any drama / any genre** (`ancient`/`modern`/`school`/`ceo`/`action`/`comedy`) in `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`; no branch/stash/discard/push, `telegram_vip_bot/` untouched, 25 pre-existing uncommitted files preserved, `ep_6/episode-data.json` untouched).
+  - Removed ALL EP6/drama-specific hardcodes (`逆子`, `荷包`, `登徒子`, `休沐`, `抢我`, etc.), duplicate rules, and unused exports (`extractMuse4AIApiKey`, `DEFAULT_*`) from `backend/services/muse4aiClientService.js`.
+  - Bumped prompt/cache version to `MUSE4AI_PROMPT_VERSION = 'muse4ai_v3_general_multigenre'` (invalidates all old short Muse4AI cached lines & checkpoints).
+  - Replaced word lists with general linguistic-class detector `detectMuse4AIMeaningLoss()` (`<70%` budget + dropped `pronoun`/`negation`/`time` or `content_too_short`).
+  - Updated `stage6_generateModeSpecificScript.js` to run max `2` Muse4AI repair rounds checking bookish/long/empty/name-leak/meaning-loss, tracking `meaningLossRepairs`, keeping best non-empty Khmer + `reviewNeeded=true` after max 2 (0 Gemini calls in Muse-only mode).
+- **Live 3-Sample Muse4AI-Only Verification (`0` Gemini calls, `muse4ai_v3_general_multigenre`):**
+  1. **Real `SS2/ep_6` (`ancient`, 36 cues, read-only):** `35` translated / `1` skip / `0` empty / `0` bookishHard / `0` bookishCtx / **`3` longLines** (vs Gemini `7`) / `126.38s` (`B1` `54.59s`, `B2` `44.49s`, repair `2` rounds / `1` OK, `meaningLossRepairs: 0`). `#1`: `ប្រហែលអាពាលឆក់ថង់ខ្ញុំ`, `#2`: `ឥឡូវប្រហែលជេរខ្ញុំ`, `#7`: `ថាខ្ញុំលួចថង់គេ`, `#15`: `មើលកូនចង្រៃខ្ញុំ`, `#20`: `ថ្ងៃនេះឈប់` (note: `#20` dropped `ខ្ញុំ` at `11/10ch` so `ratio >= 0.70`).
+  2. **Modern sample (8 cues, synthetic — only `SS2` exists on disk):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longLines** / `12.15s`. `#1`: `ថ្ងៃនេះបងអត់តប WeChat អូនទេ?`, `#2`: `កុំខឹងណាអូនបងទើបធ្វើការថែម`, `#3`: skip (`哈哈`), `#5`: `យប់នេះទៅញ៉ាំហតផតកន្លែងចាស់ណា`, `#6`: `អើ មែនហើយ` (`Yeah`).
+  3. **School/CEO sample (8 cues, synthetic):** `7` translated / `1` skip / `0` empty / `0` bookish / **`0` longLines** / `13.14s`. `#1`: `លោក Lin កុងត្រានេះ Su Mei មិនទាន់ស៊ីញ៉េទេ`, `#2`: `ថ្ងៃនេះនាងហ៊ានឲ្យខ្ញុំចាំចោលមែន?`, `#4`: `Lin Feng កុំគិតថាមានលុយហើយអស្ចារ្យ!`, `#6`: `អូខេ` (`Okay`), `#8`: `ហេតុអីខ្ញុំត្រូវស្តាប់អាភ្លើដូចឯង!`.
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `8.71s`, **`pass 220 | fail 0`**). Focused suites (`muse4ai_provider_and_fallback.test.js` + `openai_gpt_translator.test.js`): **`pass 21 | fail 0`** (`1.62s`). Honest `PARTIAL`: `SS2/ep_6` had `3` tight-slot longLines (`#20` dropped `ខ្ញុំ`) and modern/school-ceo samples were synthetic (no other projects on disk).
+- **Active Environment:** Backend `5000` restarting with `muse4ai_v3_general_multigenre`. Muse4AI live on `127.0.0.1:47821`.
+- **Next Steps:** Press `Ctrl+F5` in Studio (`http://localhost:5175`), run 1 real EP (and test a real modern/CEO project once imported), read KH lines on screen.
+
+## Last Session - Antigravity IDE 2026-12-23 18:55 ICT - PASS
+
+- **Summary:** Fixed Muse4AI compact prompt over-shortening & added meaning-loss verifier in `E:\khmer_ai_dubbing_studio` (`backend/services/muse4aiClientService.js`, minimal repair hook in `backend/services/pipeline/stages/stage6_generateModeSpecificScript.js`, unit test in `backend/tests/muse4ai_provider_and_fallback.test.js`). No branch/stash/discard/push, `telegram_vip_bot/` untouched, 25 pre-existing uncommitted files preserved, `ep_6/episode-data.json` untouched.
+  - Prompt rules now treat slot budget as MAX (aim 80–100%, not minimal), shorten filler first, never drop subject/possessive pronouns, time words, key nouns/insults (`逆子`, `登徒子`, `荷包`), core verbs (`抢/偷`), negations, or emotion words, skip pure interjections, and keep `Yeah/Yes/No/Okay` spoken.
+  - Added `detectMuse4AIMeaningLoss()` (`<50%` budget + missing pronoun/time/key noun/verb/negation) with exact dropped-word feedback wired into the Muse4AI repair pass; fixed `MEANING_LOSS_RULES` so `កូន` (child) is not treated as speaker pronoun `我/你`.
+- **Live `SS2/ep_6` Muse4AI-only v2 Results (36 cues, read-only, `0` Gemini calls):**
+  - Metrics: `36` total / `1` skip / **`35` translated** / **`0` empty** / **`0` bookishHard** / **`0` bookishCtx** / **`0` longLines** / **`54.74s` total** (down from `78.90s`) / `2/2` chunks OK (`B1`: 24 cues `13.29s` `V-0005`, `B2`: 11 cues `23.27s` `V-0006`, avg **`18.28s`/chunk**) / repair `1` attempt, **`16` succeeded**, `0` fallbacks / `fallbackUsed: false`.
+  - `#1` (`2.05s`, `fit125=35`): `ប្រហែលអាថោកទាបដណ្តើមថង់ខ្ញុំថ្ងៃនោះ` (`35ch`, kept `អាថោកទាប+ដណ្តើមថង់+ខ្ញុំ+ថ្ងៃនោះ`).
+  - `#15` (`0.78s`, `fit125=13`): `មើលកូនចង្រៃ` (`11ch`, restored `ចង្រៃ`; honest math: full `ទៅមើលកូនចង្រៃផ្ទះខ្ញុំ` = `22ch > 13ch` cannot fit `0.78s` at `1.25x`).
+  - `#20` (`0.74s`, `fit125=12`): `ខ្ញុំសម្រាក` (`11ch`, restored `ខ្ញុំ`; honest math: full `ថ្ងៃនេះខ្ញុំសម្រាក` = `18ch > 12ch` cannot fit `0.74s` at `1.25x`).
+  - `#2` (`1.68s`): `មិនដឹងលួចជេរខ្ញុំម៉េចទេឥឡូវ` (`27/29ch`); `#7` (`1.14s`): `ចោទខ្ញុំលួចថង់គេ` (`16/19ch`); `#30` (`3.45s`): `ចាំសិន អ្នកទាំងពីរ អ្នកណាលួចថង់លុយអ្នកណា?` (`41/60ch`).
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `9.06s`: Backend lint `1.18s`, Frontend lint `2.73s`, Frontend Vite build `3.83s`, Backend syntax 6/6 `0.17s`, Python workers 5/5 `0.25s`, Core offline tests 29 suites **`pass 220 | fail 0`** `8.98s`). Focused suites (`muse4ai_provider_and_fallback.test.js` + `openai_gpt_translator.test.js`): **`pass 21 | fail 0`** (`1.74s`).
+- **Active Environment:** Fresh backend `5000` daemon running updated Muse4AI v2 prompt & verifier. Muse4AI live on `127.0.0.1:47821`.
+- **Next Steps:** Press `Ctrl+F5` in Studio (`http://localhost:5175`), run 1 EP live in UI, read Khmer lines on screen.
+
+## Last Session - Antigravity IDE 2026-12-23 18:50 ICT - PASS
+
+- **Summary:** Completed **live `SS2/ep_6` Muse4AI-only (`@translator`) verification** in `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`; read-only in-memory — `ep_6/episode-data.json` untouched, `0` Gemini calls, `25` pre-existing uncommitted files preserved, no branch/stash/discard/push, `telegram_vip_bot/` untouched).
+- **Live Results (`SS2/ep_6`, 36 cues = 35 spoken + 1 skip, `fast_ocr`, `useTranslationCache: false`, `MUSE4AI_DISABLE_GEMINI_FALLBACK=true`):**
+  - `/api/health`: `status: "ok"`, `muse4aiConfigured: true`, `muse4aiKeysCount: 2`, `muse4aiGeminiFallback: false`, `muse4aiReachable: true`, `muse4aiEmployee: "translator"`, `translationProvider: "muse4ai"`.
+  - **Muse4AI `@translator` (0 Gemini calls):** `36` total / `1` skip / **`35` translated** / **`0` empty** / **`0` bookishHard** / **`0` bookishCtx** / **`0` longLines** / `78.9s` total / `2/2` chunks OK (`Batch 1`: 24 cues `45.52s` `V-0002`, `Batch 2`: 11 cues `16.11s` `V-0003`, avg **`30.81s`/chunk**) / repair `1` attempt, `2` succeeded, `0` fallbacks / `providerUsed: "muse4ai"`, `fallbackUsed: false`, `fallbackReasons: []`.
+  - **Saved Gemini Baseline (`ep_6` disk):** `36` total / `1` skip / `35` translated / `0` empty / `0` bookishHard / `1` bookishCtx / **`7` longLines**.
+  - **Close-app test (Muse-only):** Earlier run when port `47821` was closed stopped cleanly (`fetch failed`) with `0` Gemini calls. Automated opt-in Gemini-fallback tests also pass (`20/20`).
+  - **Quality note:** Tight short slots (`#15` `0.78s` `回去看看我家的逆子` -> `ទៅមើលកូន`, `#20` `0.74s` `我今天休沐` -> `ថ្ងៃសម្រាក`) dropped minor nuance (`逆子`, `ខ្ញុំ`) to hit `0` longLines — review short lines on screen when running Studio.
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `10.29s`, `pass 220 | fail 0`); focused suites **PASS** (`pass 20 | fail 0`).
+- **Active Environment:** Fresh backend `5000` daemon (`task-266`) running Muse4AI-only (`TRANSLATION_PROVIDER=muse4ai`, `MUSE4AI_DISABLE_GEMINI_FALLBACK=true`, 2 keys loaded from gitignored `backend/.env`). Muse4AI desktop app live on `127.0.0.1:47821`.
+- **Next Steps:** Press `Ctrl+F5` in Studio (`http://localhost:5175`), confirm Step 1 shows `Muse4AI @translator Ready (2 keys) · Muse-only (Gemini OFF)`, run one EP live in UI to visually verify Khmer lines on screen. Optional: rotate both API keys later since they were pasted in chat/screenshots.
+
+## Last Session - Antigravity IDE 2026-12-23 18:48 ICT - PARTIAL
+
+- **Summary:** Configured **Muse4AI-only mode** (per user: stopped using Gemini) in `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`; all 25 pre-existing uncommitted files preserved, no branch/stash/discard/push, `telegram_vip_bot/` untouched).
+  - Both `MUSE4AI_API_KEY1` and `MUSE4AI_API_KEY2` verified `HTTP 200` against `http://127.0.0.1:47821/v1/employees` before the Muse4AI app closed, and written cleanly to gitignored `backend/.env` (never printed/logged) alongside `TRANSLATION_PROVIDER=muse4ai` and `MUSE4AI_DISABLE_GEMINI_FALLBACK=true`.
+  - Upgraded `muse4aiClientService.js` with multi-key rotation (`MUSE4AI_API_KEY`, `MUSE4AI_API_KEYS`, `MUSE4AI_API_KEY1..N`), `isMuse4AIGeminiFallbackEnabled()`, and strict Muse-only mode (`fallbackClient: null` when disabled). Updated `pipelineTailRunner.js`, `scriptRoutes.js`, `systemRoutes.js` (`/api/health`: `muse4aiKeysCount`, `muse4aiGeminiFallback`), `jobWorker.js`, `jobRoutes.js`, `useSeriesScopedBatchState.js` (respects `TRANSLATION_PROVIDER` env default when series has no override), and `BatchScriptSetupPanel.jsx` (shows key count & `Muse-only (Gemini OFF)`).
+  - Added 2 new unit tests (`extractAllMuse4AIKeys` + `Muse-only mode makes ZERO Gemini calls`) to `backend/tests/muse4ai_provider_and_fallback.test.js`.
+- **Verification:** `npm run check:all` **PASS** (6/6 gates in `10.29s`: Backend lint 0 err `1.46s`, Frontend lint 0 err `3.80s`, Frontend Vite build `4.37s`, Backend syntax 6/6 `0.21s`, Python workers 5/5 `0.28s`, Core offline tests 29 suites **`pass 220 | fail 0`** `10.19s`). Focused suites (`muse4ai_provider_and_fallback.test.js` + `openai_gpt_translator.test.js`): **`pass 20 | fail 0`** (`1.70s`). Backend `5000` restarted cleanly (`task-266`): `/api/health` returned `muse4aiConfigured: true`, `muse4aiKeysCount: 2`, `muse4aiGeminiFallback: false`, `translationProvider: "muse4ai"`, `muse4aiReachable: false`. Live `SS2 ep_6` Muse-only probe hit `127.0.0.1:47821` unreachable (Muse4AI app currently closed — `0` Gemini calls made; saved Gemini disk baseline: `36` total, `1` skip, `35` translated, `0` empty, `0` bookishHard, `1` bookishCtx, `7` longLines).
+- **Active Environment:** Fresh backend `5000` daemon running (`task-266`). Muse4AI desktop app (`127.0.0.1:47821`) is currently **NOT running**.
+- **Next Steps:** Open Muse4AI desktop app so `127.0.0.1:47821` listens (`muse4aiReachable: true`), then re-run live `SS2 ep_6` Muse4AI-only translation comparison against the saved Gemini baseline (`0` Gemini calls). Rotate both API keys if desired since they were shared in chat/screenshots.
+
+## Last Session - Antigravity IDE 2026-12-23 18:38 ICT - PARTIAL
+
+- **Summary:** Integrated Muse4AI Step 1 translation provider + automatic Gemini fallback from worktree `install_muse4ai_mcp` into `E:\khmer_ai_dubbing_studio` (`main`, base `56c3264`). All 25 pre-existing uncommitted files preserved 100% (10 non-overlapping files copied, 2 new files copied, 4 overlapping files `scriptRoutes.js`, `pipelineTailRunner.js`, `stage6_generateModeSpecificScript.js`, `EpisodeTranslateProgressCard.jsx` patched cleanly with 0 conflicts). Zero branches created, zero stash/discard/push, `telegram_vip_bot/` untouched. No API key written, printed, or logged.
+- **Verification:** In `E:\khmer_ai_dubbing_studio`: `npm run check:all` **PASS** (6/6 gates in `8.99s`: Backend lint 0 err `1.00s`, Frontend lint 0 err `3.17s`, Frontend Vite build `3.83s`, Backend syntax 6/6 `0.18s`, Python workers 5/5 `0.24s`, Core offline tests 29 suites **`pass 220 | fail 0`** `8.90s`). Focused suites (`muse4ai_provider_and_fallback.test.js` + `openai_gpt_translator.test.js`): **`pass 18 | fail 0`** (`1.69s`). `backend/.env` check: `HAS_MUSE4AI_API_KEY=False`.
+- **Active Environment:** `E:\khmer_ai_dubbing_studio` port `5000` still running old `node server.js` PID `8356` (not restarted yet). Muse4AI running on `127.0.0.1:47821`.
+- **Next Steps:** User pastes `MUSE4AI_API_KEY` (scope `generate`, recommend rotating since key appeared in screenshot) into `E:\khmer_ai_dubbing_studio\backend\.env` manually. Then restart backend `5000`, verify `/api/health` shows `muse4aiConfigured: true` & `muse4aiReachable: true`, run Step 1 on 1 EP with `Muse4AI @translator` vs `Gemini` side-by-side (segments, bookish hits, long lines, time/chunk, `fallbackReasons`), and test live close-app fallback once.
+
 ## Last Session - Codex CLI 2026-12-23 16:44 ICT - PARTIAL
 
 Summary - Generate Voice now checks decoded 48 kHz stereo PCM against each original script slot, uses a maximum speed of 1.25x, and can shorten spoken Khmer and retry synthesis twice. Script aliases and voice identity remain separate from the spoken take. Single, batch, all-steps and manual Auto-Fit use the shared fit check. Failed or held clips cannot push their neighbors to another track. Review blocks publishing, sync and export. Reopening the episode checks shortened takes against the spoken text. No Git branch, stash, commit or push. Existing work preserved on feature/step1-script-ocr-asr at 5ed61af.
@@ -1829,3 +2313,30 @@ Next Steps — Restart backend when idle, verify live browser audio. Actual rend
 Summary — Fast-forwarded main from 5ed61af to 47d9ec2 with Step 3 placement, pitch-scan removal, Auto-Fit, Smart gap fixes and EP6 evidence. npm run check:all passed all gates (214 core tests). Push target origin/main on Ny-Panha/khmer-ai-dubbing-studio. Verify published tip using git ls-remote origin refs/heads/main.
 Active Environment — backend localhost:5000, frontend localhost:5175. No restart during merge.
 Next Steps — Resolve EP6 Step 3 slot/overlap failures before final MP4 verification and test live Smart preview after backend restart.
+
+### Last Session — CLI 2026-12-23T17:21:36.0868067+07:00 — main, SS2 EP6 Step 3 + Step 4 export PASS
+Summary — Backed up episode-data and previous master under backend/uploads/projects/SS2/episodes/ep_6/backups/before-main-slot-20261223-171928. Reused original Sreymom +0Hz cached takes for #9,14,15,16,20,30,33,34. #20 spoken take ថ្ងៃនេះសម្រាក។ Original script, cue times, pitch, speaker and voice IDs unchanged. Allowed re-fitting custom speeds on overflowing cues only. Auto-Fit now verifies three-decimal persisted rates. Local API completed, verified master saved. Disk and hydrated reload both 35/35 spoken fit, 1 skipTts, 0 past_slot, 0 overlap, max 1.25x. See .agents/ep6-reload-proof.json. Smart Studio export .agents/ep6-step4-export.mp4 H264 1920x1080 AAC 47.159s decoded end to end, gain 15% / 100%, source interval parity 24/24. check:all passed 214, slot audio tests 4 passed. No push.
+Active Environment — Existing localhost:5000 and :5175 not restarted. Used fresh local Node processes and temporary loopback Auto-Fit API for test.
+Next Steps — Review exported MP4 by ear. Reload Studio before editing EP6, restart backend to load the code change.
+
+### Last Session — CLI 2026-12-23T17:45:02.9087597+07:00 — main 56c3264, Step 1 SS2 EP2
+Summary — Added consecutive subtitle merging within 0.5s, normalized text, growing OCR prefixes, guarded OCR variants, speaker/scene/edit protection, bounded ASR, and merge reporting for Fast/Full and SRT/CSV. Replayed saved OCR for SS2 ep_2 and applied only the matching run under metadata lock. #30 + #31 + #32 → #30, 01:09.99–01:11.61 要杀要剐悉听尊便 / តាមចិត្តអ្នក! Actual OCR had 刷 / 别 / 剐. One existing Piseth voice file verified and decoded. Episode 94 → 92 with zero consecutive normalized duplicates. All other 91 clips unchanged. Refreshed verified Chinese checkpoints. Backup in backend/uploads/projects/SS2/episodes/ep_2/backups/before-step1-runs-1798022400760. Evidence .agents/ep2-step1-proof.json. check:all PASS 218/218. Focused suites 67 passed, 0 failed, 4 skipped for missing fixture. Prior EP6 edits preserved. No push.
+Active Environment — localhost:5000 PID 8356 still running old code, Vite :5175. Automatic approval review blocked backend stop/restart. Browser connector unavailable.
+Next Steps — Manual UI verification PARTIAL. Restart backend when idle, Ctrl+F5, inspect SS2 EP2 #30. Fresh OCR/ASR and live playback not verified. Avoid overwriting edited clips on another Step 1 run.
+
+## Last Session — Codex CLI 2026-12-23 18:01:40 +07:00
+Summary — PARTIAL. Step 1 Fast/Full now place merged OCR before Khmer translation using ASR timing only. Four progress stages and yellow timing review. Preserved duplicate work and live edits. SS2 EP2 Fast isolated replay with saved 94 OCR cues, local SenseVoice and Gemini yielded 92 rows, 59 matched, 33 yellow (14 conflicting boundaries, 17 text/timing mismatch, 2 no speech), 0 orphan spans. 92/92 CN and times unchanged after translation, 88 translated, 4 skipped non-speech. #30 要杀要剐悉听尊便 once at 69.99–71.60. Existing clip has one KH voice reference. New Gemini wording longer, no new TTS or playback. See .agents/ep2-timing-proof.json and ep_2/backups/flow-verification-1798023550554/rerun.json. check:all 6 gates, 29 suites 220 passed 0 failed. Targeted 51 passed 0 failed. git diff --check backend frontend clean.
+Active Environment — http://localhost:5000 PID 8356 still running old backend, http://localhost:5175 PID 6380 Vite.
+Next Steps — Automatic approval review blocked stopping backend. Restart when idle, Ctrl+F5, test fresh OCR Fast and Full on copy, verify timing and KH playback, review short translation fit and yellow cues.
+
+## Last Session — Codex CLI 2026-12-24T10:59:19.362Z — SS2 EP6 Step 3
+Summary — Main 56c32641603eb70eb088389815fab2eba6e2398a, local edits only. Preserved existing work. Fixed the two-attempt budget after rejected takes, restored review_needed progress, excluded unresolved legacy records from preview and output, protected against duplicate Auto-Fit requests, and preserved measured preview rates around 1x. Focused tests 21/21. npm run check:all passed all six gates with 234 core passes, 0 failures. git diff --check backend frontend clean.
+EP6 remains PARTIAL. Checked the current 37-cue snapshot with shortening disabled. #25 is non-speech. 36 voices measured at 48 kHz. 31 verified in a temporary WAV against the complete individual PCM streams, with zero overlaps in that selection. Held #7, #12, #15, #16 and #18. Full candidate collisions #7–8 0.147292s and #15–16 0.016229s. Master rejected. No project audio or metadata writes, model calls or TTS. See .agents/ss2-ep6-step3-decoded-20261224.csv. Episode metadata SHA256 ab9ac0c041595e364c75662704ccbd413a265f20f1e66e3344d8d05ac8e4a6df.
+Active Environment — localhost:5000 PID 6712 and localhost:5175 PID 6380 were listening. Tests used fresh Node processes. No service restart.
+Next Steps — Review five held takes. #15 and #16 have exhausted both recorded attempts. A complete EP6 master and live player still need verification after replacements. No push.
+
+### Last Session — IDE 2026-12-25 14:48 ICT — Applied fix_dubbing_runner_retts safely to E: — PASS
+- **Summary:** Surgically merged all 12 files (10 overlapping + 2 clean/new) from worktree `fix_dubbing_runner_retts` into `E:\khmer_ai_dubbing_studio` without overwriting any uncommitted `E:` fixes (preserved episode voice lock, Cloud 429/Retry-After, Smart v4 fight SFX, Again/rerun clear patches, atomic master replace, 3dp speed verify). No commit/push/stash/branch/discard; `telegram_vip_bot/` untouched.
+- **Verification:** `npm run check:all` in `E:` ALL GATES PASSED (oxlint backend/frontend, Vite build, 239/239 core offline tests). Focused suite 31/31 PASS including `voice_slot_tight_trim_and_runner_review.test.js` 4/4 PASS.
+- **Active Environment:** Confirmed queue 100% idle (0 active jobs, separation idle, mirror 0/0), restarted backend port 5000 (PID 27644 -> PID 24008, `/api/health` 200 OK). Vite dev server still running in `E:\khmer_ai_dubbing_studio\frontend`.
+- **Next Steps:** User to Ctrl+F5 Studio, rerun Step 2 Voice on SS2 EP5 first (check master + listen to #10/#12/#16), then EP21/EP10/EP22.

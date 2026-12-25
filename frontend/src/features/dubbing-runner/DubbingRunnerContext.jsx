@@ -27,6 +27,9 @@ import {
   isSystemicBackendDownError,
   resolveSequentialStepContinuation,
   resolveEpisodeConcurrency,
+  classifyVoiceReviewResult,
+  formatRunnerReviewLog,
+  resolveRunnerReviewSummaryLabel,
 } from './dubbingExecutionAdapter';
 import { createDynamicEpisodePool } from './dynamicEpisodePool';
 import {
@@ -37,7 +40,10 @@ import {
   runSingleAutoFitSpeed as runSingleAutoFitSpeedExec,
   runSingleAutoCompact as runSingleAutoCompactExec,
 } from './singleEpisodeRunners';
-import { sortEpisodesNumerically } from '../gemini-route/utils/batchStageSelection';
+import {
+  sortEpisodesNumerically,
+  buildEpisodeForceRerunClearPatch,
+} from '../gemini-route/utils/batchStageSelection';
 
 const DubbingRunnerContext =
   (typeof globalThis !== 'undefined' && globalThis.__DRAGONDUB_RUNNER_CONTEXT__) ||
@@ -383,9 +389,59 @@ export function DubbingRunnerProvider({
     if (current?.token === token) singleJobRegistryRef.current.delete(key);
   }, []);
 
+  const clearEpisodesForForceRerun = useCallback((originSeriesId, stepType, targetEpisodes, options = {}) => {
+    const list = Array.isArray(targetEpisodes) ? targetEpisodes.filter((ep) => ep && ep.id) : [];
+    if (!originSeriesId || list.length === 0) return;
+    const targetIdSet = new Set(list.map((ep) => ep.id));
+    const bucketsToClear = stepType === 'all3'
+      ? ['translate', 'repair', 'compact', 'tts', 'autofit', 'demucs']
+      : (stepType === 'translate'
+        ? ['translate', 'repair']
+        : (STEP_LIVE_STATS_TYPE[stepType] ? [STEP_LIVE_STATS_TYPE[stepType]] : []));
+
+    if (bucketsToClear.length > 0) {
+      updateLiveStatsForSeries(originSeriesId, (seriesStats) => {
+        let changed = false;
+        const nextSeriesStats = { ...seriesStats };
+        for (const bucketKey of bucketsToClear) {
+          const prevBucket = seriesStats[bucketKey];
+          if (!prevBucket || typeof prevBucket !== 'object') continue;
+          let bucketChanged = false;
+          const nextBucket = { ...prevBucket };
+          for (const epId of targetIdSet) {
+            if (Object.prototype.hasOwnProperty.call(nextBucket, epId)) {
+              delete nextBucket[epId];
+              bucketChanged = true;
+            }
+          }
+          if (bucketChanged) {
+            nextSeriesStats[bucketKey] = nextBucket;
+            changed = true;
+          }
+        }
+        return changed ? nextSeriesStats : seriesStats;
+      });
+    }
+
+    const patchOrigin = patchEpisodeForOrigin(originSeriesId);
+    const forceReplaceScript = stepType === 'translate' || stepType === 'all3';
+    for (const ep of list) {
+      try {
+        patchOrigin(
+          ep.id,
+          (prevEp) => buildEpisodeForceRerunClearPatch(prevEp || ep, stepType, options),
+          { syncWorkspace: true, ...(forceReplaceScript ? { forceReplaceScript: true } : {}) }
+        );
+      } catch (_) {}
+    }
+  }, [updateLiveStatsForSeries, patchEpisodeForOrigin]);
+
   const executeSingleScoped = useCallback(async (executor, stepType, ep, options, signal, execCtx) => {
     const originSeriesId = execCtx?.seriesId || activeSeries?.id || ep?.seriesId || FALLBACK_SERIES_ID;
     const originSeriesSnapshot = execCtx?.activeSeries || (activeSeries?.id === originSeriesId ? activeSeries : null);
+    if (options?.force && !execCtx?.isBatchRun && ep?.id) {
+      clearEpisodesForForceRerun(originSeriesId, stepType, [ep], options);
+    }
     const registration = registerSingleJob(originSeriesId, stepType, ep, signal, execCtx?.jobToken);
     const updateTrackedJob = ({ videoRef: nextVideoRef, jobId: nextJobId } = {}) => {
       const singleEntry = singleJobRegistryRef.current.get(singleJobKeyFor(originSeriesId, stepType, ep?.id || ''));
@@ -992,12 +1048,19 @@ export function DubbingRunnerProvider({
     // Always process episodes in strict numeric order (EP1, EP2, ..., EP32, ...)
     queue = sortEpisodesNumerically(queue);
 
+    // Explicit Redo ("Again / ធ្វើឡើងវិញ") clears stale episode outputs/status & live stats FIRST
+    // so stage counters drop from 100% immediately and cards visibly switch to Running/Queued.
+    if (options.force) {
+      clearEpisodesForForceRerun(originSeriesId, stepType, queue, options);
+    }
+
     const targetSeriesId = originSeriesId;
     const usesWorkers = stepType === 'translate' || stepType === 'voice' || stepType === 'autofit';
     const initialRemainingIds = (usesWorkers ? queue : queue.slice(1)).map((e) => e.id);
     const completedEpIds = [];
     const failedEpIds = [];
     const reviewEpIds = [];
+    const reviewKinds = new Set();
     const completedWithReviewEpIds = [];
     const activeEpIds = new Set();
 
@@ -1121,7 +1184,12 @@ export function DubbingRunnerProvider({
         });
 
         let pool = null;
-        const triggerRateLimitPause = ({ status = 429, pauseUntil = null, pauseMs = VOICE_RATE_LIMIT_PAUSE_MS, episodeId = null } = {}) => {
+        const triggerRateLimitPause = ({
+          status = 429,
+          pauseUntil = null,
+          pauseMs = VOICE_RATE_LIMIT_PAUSE_MS,
+          episodeId = null,
+        } = {}) => {
           if (stepType !== 'voice' || controller.signal.aborted) return;
           const until = pool?.pauseDispatch(pauseMs, pauseUntil);
           if (until) {
@@ -1247,7 +1315,7 @@ export function DubbingRunnerProvider({
                   }
                   if (
                     (stepType === 'autofit' ||
-                      (stepType === 'voice' && isRateLimit) ||
+                      (stepType === 'voice' && (isRateLimit || (queue.length > 1 && isTransientRunnerError(errMsg)))) ||
                       (stepType === 'translate' && queue.length > 1 && isTransientRunnerError(errMsg))) &&
                     !controller.signal.aborted
                   ) {
@@ -1279,7 +1347,7 @@ export function DubbingRunnerProvider({
                 {
                   consecutiveBackendDown,
                   continueTransientFailure:
-                    (stepType === 'voice' && queue.length > 1 && isEdgeRateLimitOr503Error(failedErrText)) ||
+                    (stepType === 'voice' && queue.length > 1 && (isEdgeRateLimitOr503Error(failedErrText) || isTransientRunnerError(failedErrText))) ||
                     (stepType === 'translate' && queue.length > 1 && Boolean(failedErrText) && isTransientRunnerError(failedErrText)),
                 }
               );
@@ -1289,10 +1357,9 @@ export function DubbingRunnerProvider({
                 if (!controller.signal.aborted) controller.abort();
               } else if (continuation === 'continue_review') {
                 if (!reviewEpIds.includes(currentEp.id)) reviewEpIds.push(currentEp.id);
-                const reviewAction = stepType === 'voice'
-                  ? 'Re-TTS ឃ្លាដែលខ្វះ'
-                  : (stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ជួសជុល');
-                console.warn(`[1-by-1 Runner] ⚠️ [EP${currentEp.episodeNumber || currentEp.id}] មានឃ្លាត្រូវការ ${reviewAction} — បន្តទៅភាគបន្ទាប់...`);
+                if (stepType === 'voice') reviewKinds.add(classifyVoiceReviewResult(stepResult).kind);
+                const epLabel = `EP${currentEp.episodeNumber || currentEp.id}`;
+                console.warn(formatRunnerReviewLog(stepType, epLabel, stepResult));
               } else if (continuation === 'continue_failed') {
                 if (!failedEpIds.includes(currentEp.id)) failedEpIds.push(currentEp.id);
               } else if (continuation === 'halt_failed') {
@@ -1486,10 +1553,9 @@ export function DubbingRunnerProvider({
           if (!reviewEpIds.includes(currentEp.id)) {
             reviewEpIds.push(currentEp.id);
           }
-          const reviewActionLabel = stepType === 'voice'
-            ? 'Re-TTS ឃ្លាដែលខ្វះ'
-            : (stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ជួសជុល');
-          console.warn(`[1-by-1 Runner] ⚠️ [EP${currentEp.episodeNumber || currentEp.id}] មានឃ្លាត្រូវការ ${reviewActionLabel} — បន្តទៅភាគបន្ទាប់...`);
+          if (stepType === 'voice') reviewKinds.add(classifyVoiceReviewResult(stepResult).kind);
+          const epLabel = `EP${currentEp.episodeNumber || currentEp.id}`;
+          console.warn(formatRunnerReviewLog(stepType, epLabel, stepResult));
           activeEpIds.delete(currentEp.id);
           markEpisodeInactiveForSeries(targetSeriesId, currentEp.id);
           updateRunnerState({
@@ -1565,9 +1631,7 @@ export function DubbingRunnerProvider({
         return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });
       }
 
-      const reviewLabel = stepType === 'voice'
-        ? 'Re-TTS ឃ្លាដែលខ្វះ'
-        : (stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ចុច "ជួសជុល"');
+      const reviewLabel = resolveRunnerReviewSummaryLabel(stepType, reviewKinds);
       const failedEpisodeLabels = queue
         .filter((ep) => failedEpIds.includes(ep.id))
         .map((ep) => `EP${ep.episodeNumber || ep.id}`);
@@ -1619,7 +1683,7 @@ export function DubbingRunnerProvider({
         markEpisodeInactiveForSeries(targetSeriesId, remainingEpId);
       }
     }
-  }, [activeSeries, updateRunnerStateForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries, claimJobToken, runSingleTranslate, runSingleTextRepair, runSingleVoice, runSingleCleanBgm, runSingleAutoFitSpeed, runSingleAutoCompact, runSingleEpisodeAll3, refreshEpisodeForOrigin]);
+  }, [activeSeries, updateRunnerStateForSeries, markEpisodeActiveForSeries, markEpisodeInactiveForSeries, claimJobToken, clearEpisodesForForceRerun, runSingleTranslate, runSingleTextRepair, runSingleVoice, runSingleCleanBgm, runSingleAutoFitSpeed, runSingleAutoCompact, runSingleEpisodeAll3, refreshEpisodeForOrigin]);
 
   /**
    * Stop an active runner cleanly (Guarantees both UI loop & Backend processes are terminated).

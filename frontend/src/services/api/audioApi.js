@@ -368,8 +368,22 @@ export async function updateSegmentSpeedApi({ seriesId, episodeId, segmentId, se
 /**
  * Trigger AI Vocal Separation (Demucs Turbo / Studio / FFmpeg Instant Clean BGM) for a single episode or video
  */
-export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', cleanBgmMode = 'smart', force = false, jobId = null, signal } = {}) {
-  const payload = { videoPath, seriesId, episodeId, twoStems, separationPreset, cleanBgmMode, force: Boolean(force) };
+export async function separateAudioApi({ videoPath, seriesId = null, episodeId = null, twoStems = 'vocals', model, separationPreset = 'turbo', cleanBgmMode = 'smart', force = false, forceDemucs = null, remixOnly = false, jobId = null, signal } = {}) {
+  const effectiveForce = Boolean(force);
+  const effectiveForceDemucs = forceDemucs !== null && forceDemucs !== undefined
+    ? Boolean(forceDemucs)
+    : Boolean(effectiveForce && !remixOnly);
+  const payload = {
+    videoPath,
+    seriesId,
+    episodeId,
+    twoStems,
+    separationPreset,
+    cleanBgmMode,
+    force: effectiveForce,
+    ...(effectiveForceDemucs ? { forceDemucs: true } : {}),
+    ...(remixOnly ? { remixOnly: true } : {}),
+  };
   if (model) {
     payload.model = model;
   }

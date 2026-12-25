@@ -1763,9 +1763,20 @@ async function separateAudio(options = {}) {
   });
   os_mkdir_p(targetDir);
   if (force) {
-    for (const staleMarker of ['.sfx_rescued_v1', '.sfx_rescued_v2', '.sfx_rescued_v3', '.sfx_rescued_v4']) {
+    for (const staleFile of [
+      'vocals.wav',
+      'no_vocals.wav',
+      'no_vocals_full.wav',
+      'selective_clean_bgm.wav',
+      'selective_clean_bgm.meta.json',
+      'provenance.json',
+      '.sfx_rescued_v1',
+      '.sfx_rescued_v2',
+      '.sfx_rescued_v3',
+      '.sfx_rescued_v4',
+    ]) {
       try {
-        const mp = path.join(targetDir, staleMarker);
+        const mp = path.join(targetDir, staleFile);
         if (fs.existsSync(mp)) fs.unlinkSync(mp);
       } catch (_) {}
     }
@@ -1794,6 +1805,11 @@ async function separateAudio(options = {}) {
       model,
       separationPreset,
       jobId,
+      noVocalsPath: null,
+      noVocalsUrl: null,
+      selectiveApplied: false,
+      isDone: false,
+      isFailed: false,
       logs: [],
     });
   }

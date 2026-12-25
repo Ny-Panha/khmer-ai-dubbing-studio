@@ -2009,11 +2009,13 @@ export class WebAudioScheduler {
     this.stopAll();
     this.lruCache.clear();
     const context = this.ctx;
+    const masterGain = this.masterGain;
     this.ctx = null;
     this.masterGain = null;
-    if (context && context === sharedAudioContext) {
-      try { closeSharedAudioContext()?.catch(() => { }); } catch (_) { }
-    } else if (context && context.state !== 'closed') {
+    try { masterGain?.disconnect(); } catch (_) { }
+    // Keep the app-wide sharedAudioContext open across React StrictMode remounts and route switches;
+    // closing it permanently silences any HTMLMediaElement already bound via createMediaElementSource().
+    if (context && context !== sharedAudioContext && context.state !== 'closed') {
       try { context.close()?.catch(() => { }); } catch (_) { }
     }
   }

@@ -312,6 +312,46 @@ async function persistCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset, no
   }
 }
 
+async function clearCleanBgmMetadata(pSeriesId, pEpisodeId, resolvedPreset = "turbo") {
+  if (!pSeriesId || !pEpisodeId) return false;
+  const cleanPSeries = sanitizeProjectName(pSeriesId);
+  const cleanPEp = sanitizeEpisodeId(pEpisodeId);
+  const metaPath = path.join(getUploadsDir(), "projects", cleanPSeries, "series.json");
+  if (!fs.existsSync(metaPath)) return false;
+
+  const targetPreset = String(resolvedPreset || "turbo").trim().toLowerCase();
+  let cleared = false;
+  await withSeriesMetadataLock(cleanPSeries, async () => {
+    await updateEpisodeMetadataAsync(cleanPSeries, cleanPEp, (targetEp) => {
+      if (!targetEp) return false;
+      if (targetEp.separationArtifacts && typeof targetEp.separationArtifacts === "object") {
+        delete targetEp.separationArtifacts[targetPreset];
+      }
+      const remainingPresets = targetEp.separationArtifacts && typeof targetEp.separationArtifacts === "object"
+        ? Object.keys(targetEp.separationArtifacts).filter((k) => {
+            const art = targetEp.separationArtifacts[k];
+            return Boolean(art && (art.bgmAudioUrl || art.cleanBgmPath));
+          })
+        : [];
+      targetEp.separationPresetsReady = remainingPresets;
+      const activePreset = String(targetEp.separationPreset || "turbo").trim().toLowerCase();
+      if (remainingPresets.length === 0 || activePreset === targetPreset) {
+        const fallbackPreset = remainingPresets[0] || null;
+        const fallbackArt = fallbackPreset ? targetEp.separationArtifacts[fallbackPreset] : null;
+        targetEp.bgmAudioUrl = fallbackArt?.bgmAudioUrl || null;
+        targetEp.cleanBgmPath = fallbackArt?.cleanBgmPath || null;
+        targetEp.isDemucsDone = Boolean(fallbackArt);
+        targetEp.hasDemucs = Boolean(fallbackArt);
+        targetEp.separationPreset = fallbackPreset || targetPreset;
+        targetEp.cleanBgmMode = fallbackArt?.cleanBgmMode || null;
+      }
+      cleared = true;
+      return true;
+    }, { skipDiskHydration: true, skipNormalize: true });
+  });
+  return cleared;
+}
+
 module.exports = {
   parseSubtitleIntervalTime,
   normalizeSubtitleSpeechIntervals,
@@ -321,4 +361,5 @@ module.exports = {
   searchSeriesVideoFallback,
   readProvenanceJobId,
   persistCleanBgmMetadata,
+  clearCleanBgmMetadata,
 };

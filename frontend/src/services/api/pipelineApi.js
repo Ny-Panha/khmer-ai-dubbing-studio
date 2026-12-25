@@ -3,10 +3,10 @@
  * DragonDub AI Studio - Frontend Services
  */
 
-import { parseResponseJson, fetchResilientGet, fetchInteractiveApi } from './client.js';
+import { parseResponseJson, fetchResilientGet } from './client.js';
 
 /**
- * Generate Khmer Storytelling Script using Gemini AI
+ * Generate Khmer script using the project's translation provider.
  * @param {Object} params
  */
 export async function generateScriptApi({ 
@@ -16,6 +16,7 @@ export async function generateScriptApi({
   ocrOnly = false,
   recapStyle = 'standard', 
   narratorGender = 'male',
+  translationProvider,
   genre = 'auto',
   customPrompt = '', 
   inputText = '', 
@@ -27,6 +28,7 @@ export async function generateScriptApi({
   seriesGlossary,
   force = false,
   confirmed = false,
+  overwriteEditedClips = false,
   signal 
 }) {
   const res = await fetch('/api/generate-script', {
@@ -40,6 +42,7 @@ export async function generateScriptApi({
       ocrOnly: Boolean(ocrOnly),
       recapStyle,
       narratorGender,
+      translationProvider,
       genre,
       customPrompt: customPrompt || inputText,
       inputText: inputText ? inputText.trim() : undefined,
@@ -51,12 +54,13 @@ export async function generateScriptApi({
       seriesGlossary,
       force,
       confirmed,
+      overwriteEditedClips: Boolean(overwriteEditedClips),
     }),
   });
 
   let data;
   try {
-    data = await parseResponseJson(res, 'Failed to generate script with Gemini AI');
+    data = await parseResponseJson(res, 'Failed to generate script');
   } catch (err) {
     err.videoId = videoId;
     err.requestId = requestId;
@@ -83,12 +87,18 @@ export async function generateScriptApi({
  */
 export async function retranslateSegmentApi(chineseText, context = {}) {
   const apiKey = context.apiKey || localStorage.getItem('GEMINI_API_KEY') || '';
+  const { translationProvider: _ignoredProvider, ...cleanContext } = context || {};
   const res = await fetch('/api/dubbing/retranslate-segment', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chineseText, apiKey, context }),
+    body: JSON.stringify({ chineseText, apiKey, context: cleanContext }),
   });
   return await parseResponseJson(res, 'Failed to retranslate segment dialogue');
+}
+
+function resolveGeminiOnlyApiKey(provider, customApiKey) {
+  if (provider !== 'gemini') return undefined;
+  return customApiKey || localStorage.getItem('GEMINI_API_KEY') || undefined;
 }
 
 /**
@@ -103,21 +113,24 @@ export async function retranslateAllSegmentsApi({
   apiKey = null,
   signal = null,
 } = {}) {
-  const effectiveApiKey = apiKey || localStorage.getItem('GEMINI_API_KEY') || '';
+  const translationProvider = String(options?.translationProvider || '').trim().toLowerCase() || undefined;
+  const effectiveApiKey = resolveGeminiOnlyApiKey(translationProvider, apiKey);
+  const payload = {
+    segments,
+    seriesId,
+    episodeId,
+    options: { style: 'compact', ...options },
+  };
+  if (translationProvider) {
+    payload.translationProvider = translationProvider;
+    payload.options.translationProvider = translationProvider;
+  }
+  if (effectiveApiKey) payload.apiKey = effectiveApiKey;
   const res = await fetch('/api/dubbing/retranslate-all', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal,
-    body: JSON.stringify({
-      segments,
-      seriesId,
-      episodeId,
-      options: {
-        style: 'compact',
-        ...options,
-      },
-      apiKey: effectiveApiKey,
-    }),
+    body: JSON.stringify(payload),
   });
   return await parseResponseJson(res, 'Failed to batch retranslate segments');
 }

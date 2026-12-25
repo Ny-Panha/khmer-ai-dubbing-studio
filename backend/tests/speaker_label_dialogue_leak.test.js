@@ -94,7 +94,7 @@ test('Step 1 script generation strips leaked labels across multiple episodes and
       },
     });
 
-    assert.match(prompt, /SPEAKER\/TEXT SEPARATION/, `EP${episodeNumber}`);
+    assert.match(prompt, /Speaker labels outside speech only/, `EP${episodeNumber}`);
     assert.deepEqual(generated.scriptSegments.map((seg) => seg.khmerText), outputs.map((line) => line.expected), `EP${episodeNumber}`);
     assert.deepEqual(generated.scriptSegments.map((seg) => seg.speaker), outputs.map((line) => line.speaker), `EP${episodeNumber}`);
   }

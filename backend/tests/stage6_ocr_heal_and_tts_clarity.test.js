@@ -10,6 +10,10 @@ const {
   isFlashLiteModel,
 } = require('../services/geminiModelCatalog');
 const {
+  DIALOGUE_PROMPT_VERSION,
+  SKILL_PREFIX,
+} = require('../services/dialoguePrompt');
+const {
   KHMER_TRANSLATION_POLICY_VERSION,
   KHMER_SEMANTIC_FIDELITY_RULES,
 } = require('../utils/translationQuality');
@@ -68,7 +72,7 @@ function create24kMonoEdgeLikeMp3(outputPath, { leadSilenceSec = 0.22, toneSec =
   assert.ok(fs.existsSync(outputPath));
 }
 
-test('Stage 6 Model Lock: Strictly forbids flash-lite models in catalog, cascade builder, and live script generation', async () => {
+test('Stage 6 keeps the full Flash catalog first in standard mode and honors the Fast OCR Lite route', async () => {
   assert.ok(TRANSLATION_CASCADE_MODELS.length >= 5, 'Must have strong full Flash translation models');
   assert.ok(TRANSLATION_CASCADE_MODELS.every((m) => !isFlashLiteModel(m)), 'TRANSLATION_CASCADE_MODELS must contain zero flash-lite models');
   assert.ok(STAGE6_CASCADE_MODELS.every((m) => !isFlashLiteModel(m)), 'STAGE6_CASCADE_MODELS must contain zero flash-lite models');
@@ -79,7 +83,9 @@ test('Stage 6 Model Lock: Strictly forbids flash-lite models in catalog, cascade
     'gemini-3.6-flash',
   ]);
   assert.ok(ordered.length > 0);
-  assert.ok(ordered.every((m) => !isFlashLiteModel(m)), `buildStage6OrderedModels leaked flash-lite: ${ordered.join(', ')}`);
+  const firstLite = ordered.findIndex(isFlashLiteModel);
+  assert.ok(firstLite > 0);
+  assert.ok(ordered.slice(firstLite).every(isFlashLiteModel), 'Emergency Lite models must come after all full Flash models');
   assert.ok(STAGE6_CASCADE_MODELS.includes(ordered[0]), `First model must be a strong Stage 6 model, got ${ordered[0]}`);
 
   const orderedDefault = buildStage6OrderedModels('gemini-3.5-flash-lite', ['gemini-flash-lite-latest']);
@@ -97,7 +103,7 @@ test('Stage 6 Model Lock: Strictly forbids flash-lite models in catalog, cascade
             summary: 'តេស្ត OCR Auto-Heal និងខ្លីចំអត្ថន័យ',
             detectedGenre: 'modern',
             segments: [
-              { index: 1, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'អត់ទេ ខ្ញុំចង់ថា...' },
+              { index: 1, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'អត់ទេ ខ្ញុំចង់ថា' },
               { index: 2, speaker: 'តួឯកប្រុស', gender: 'male', khmerText: 'អ្នកឱ្យតម្លៃលុយពេកហើយ។' },
             ],
           }),
@@ -121,19 +127,20 @@ test('Stage 6 Model Lock: Strictly forbids flash-lite models in catalog, cascade
   });
 
   assert.equal(attemptedModels.length, 1);
-  assert.ok(!isFlashLiteModel(attemptedModels[0]), `Stage 6 must never call flash-lite, called ${attemptedModels[0]}`);
-  assert.equal(result.scriptSegments[0].khmerTranslatedText, 'អត់ទេ ខ្ញុំចង់ថា...');
+  assert.equal(attemptedModels[0], 'gemini-3.5-flash-lite');
+  assert.equal(result.scriptSegments[0].khmerTranslatedText, 'អត់ទេ ខ្ញុំចង់ថា');
   assert.equal(result.scriptSegments[1].khmerTranslatedText, 'អ្នកឱ្យតម្លៃលុយពេកហើយ។');
 
-  // Verify prompt includes OCR Auto-Heal and Short Spoken Subtext rules
-  assert.equal(KHMER_TRANSLATION_POLICY_VERSION, 'v13_ocr_heal_compact_strong');
+  // Verify shared dialoguePrompt includes prefix, v18 version, source cues, and semantic fidelity rules
+  assert.equal(KHMER_TRANSLATION_POLICY_VERSION, 'v16_no_auto_grandparent_pronouns');
+  assert.equal(DIALOGUE_PROMPT_VERSION, 'v18_shared_feeling_context');
   assert.match(KHMER_SEMANTIC_FIDELITY_RULES, /OCR TYPO AUTO-CORRECTION/i);
-  assert.match(capturedPrompt, /MANDATORY OCR TYPO AUTO-CORRECTION/i);
+  assert.ok(capturedPrompt.startsWith(SKILL_PREFIX));
+  assert.ok(capturedPrompt.includes(DIALOGUE_PROMPT_VERSION));
+  assert.match(capturedPrompt, /NEVER drop pronouns, negation, key nouns, emotion, quantity or units/);
   assert.match(capturedPrompt, /哦不我是望說/);
-  assert.match(capturedPrompt, /哦不我是想说/);
   assert.match(capturedPrompt, /你太物质了/);
-  assert.match(capturedPrompt, /អ្នកឱ្យតម្លៃលុយពេកហើយ/);
-  assert.match(capturedPrompt, /ខ្លីចំអត្ថន័យ/);
+  assert.match(capturedPrompt, /maxKhmerChars/);
 });
 
 test('TTS Distortion Fix: trimTtsSilence, autoStretchTtsAudio (<=1.20x hard cap), and Master Mix output clean 44100Hz Stereo with >=35ms acoustic cushion', async () => {
@@ -239,13 +246,20 @@ test('Frontend audioSyncUtils & Pipeline Guardrails: >=35ms cushion floor, no do
   // Static audit against regressions across ttsService, stage9, audioRoutes, ffmpegService
   const ttsCode = fs.readFileSync(path.resolve(__dirname, '../services/ttsService.js'), 'utf8');
   const stage9Code = fs.readFileSync(path.resolve(__dirname, '../services/pipeline/stages/stage9_generateSegmentTTS.js'), 'utf8');
-  const routesCode = fs.readFileSync(path.resolve(__dirname, '../routes/audioRoutes.js'), 'utf8');
+  const routesCode = fs.readFileSync(path.resolve(__dirname, '../routes/audio/audioSpeedAndAutoFitRoutes.js'), 'utf8');
   const ffmpegCode = fs.readFileSync(path.resolve(__dirname, '../services/ffmpegService.js'), 'utf8');
 
   assert.ok(!ttsCode.includes('Math.max(1.50'), 'ttsService.js must never force auto-stretch speed UP to 1.50x');
   assert.ok(!stage9Code.includes('maxSpeed: 1.50'), 'stage9 must not use 1.50x auto-stretch');
   assert.ok(!stage9Code.includes('maxSpeed: 1.35'), 'stage9 must not use 1.35x auto-stretch');
-  assert.match(routesCode, /cappedMaxSpeed\s*=\s*Math\.min\(2\.0/);
-  assert.match(routesCode, /priorAppliedSpeed/);
+  assert.match(routesCode, /cappedMaxSpeed\s*=\s*Math\.min\(MAX_NATURAL_SPEED/);
+  const { computeSlotLockedFit, AUTOFIT_MAX_SPEED } = require('../utils/autoFitWindow');
+  const { resolveSegmentBaseAudioDuration } = require('../utils/autoFitSegmentHelpers');
+  assert.equal(AUTOFIT_MAX_SPEED, 1.25);
+  const baseDur = resolveSegmentBaseAudioDuration({ audioDurationSec: 2, appliedSpeed: 1.2 });
+  assert.equal(baseDur, 2.4);
+  const fit = computeSlotLockedFit({ slotStart: 0, slotEnd: 1, baseDur, maxSpeed: 2 });
+  assert.equal(fit.speed, 1.25);
+  assert.equal(fit.tooLong, true);
   assert.match(ffmpegCode, /TTS_AUDIO_NORMALIZE_FILTER/);
 });

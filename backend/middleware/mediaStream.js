@@ -118,7 +118,8 @@ router.get(/^\/(.+\.(?:mp3|wav|ogg|m4a|aac|mp4|webm|mov))$/i, async (req, res, n
   };
   const contentType = mimeTypes[ext] || "application/octet-stream";
   const isVideo = ext === ".mp4" || ext === ".webm" || ext === ".mov";
-  const isLargeWav = ext === ".wav" && fileSize > 4 * 1024 * 1024;
+  const isSelectiveWav = path.basename(filePath).toLowerCase() === "selective_clean_bgm.wav";
+  const isLargeWav = ext === ".wav" && (fileSize > 4 * 1024 * 1024 || isSelectiveWav);
   const isStreamedMedia = isVideo || isLargeWav;
   const etag = `"${fileSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   const lastModified = stat.mtime.toUTCString();

@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import { segmentsToBridgeCues, cuesToSrtString } from '../../utils/chatgptSrtBridge';
 import { formatTimecode } from '../../utils/timestampUtils';
+import { getTranslationProvider } from '../../utils/translationProvider.js';
 import {
   hasEpisodeVideo,
   checkEpisodeHasScript,
@@ -346,6 +347,26 @@ function BatchEpisodeCard({
     epBrokenScan.textBrokenCount === 0 &&
     ep.scriptData?.source?.startsWith('imported_')
   );
+  const scriptProviderUsed = String(
+    ep.scriptData?.pipelineMeta?.translationProviderUsed ||
+    ep.scriptData?.step1Timing?.providerUsed ||
+    ep.scriptData?.translationProvider ||
+    activeJob?.finalResult?.pipelineMeta?.translationProviderUsed ||
+    activeJob?.config?.translationProvider ||
+    ''
+  ).trim().toLowerCase();
+  const seriesSelectedProvider = getTranslationProvider(activeSeries, activeSeries?.id || ep?.seriesId);
+  const isMuse4AiTranslated = Boolean(
+    !isOcrOnlyPending &&
+    hasScript &&
+    epBrokenScan.textBrokenCount === 0 &&
+    !isGptApiTranslated &&
+    !isChatGptTranslated &&
+    !isImportedKhmer &&
+    (scriptProviderUsed.startsWith('muse4ai') ||
+      ep.scriptData?.translationSource === 'muse4ai' ||
+      (!scriptProviderUsed && seriesSelectedProvider === 'muse4ai'))
+  );
   const isFastOcr = !isOcrOnlyPending && (ep.scriptData?.generationMode === 'fast_ocr' || ep.scriptData?.source?.startsWith('imported_'));
 
   const importInputRef = React.useRef(null);
@@ -387,6 +408,41 @@ function BatchEpisodeCard({
   const showStage2 = cardStageView === 'all' || cardStageView === 'tts';
   const showStage3 = cardStageView === 'all' || cardStageView === 'autofit';
   const showStage4 = cardStageView === 'all' || cardStageView === 'demucs';
+
+  const isFocusedStageRunning = Boolean(
+    (cardStageView === 'translate' && isRunning) ||
+    (cardStageView === 'compact' && isCurrentCompactRunnerEp) ||
+    (cardStageView === 'tts' && (
+      (isGeneratingBatchTTS && activeTtsEpisodeId === ep.id) ||
+      (runnerStates?.voice?.status === 'running' && (runnerStates?.voice?.activeEpIds?.includes(ep.id) || runnerStates?.voice?.currentEpId === ep.id)) ||
+      (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.currentEpId === ep.id)
+    )) ||
+    (cardStageView === 'autofit' && (
+      runnerStates?.autofit?.status === 'running' && (runnerStates?.autofit?.activeEpIds?.includes(ep.id) || runnerStates?.autofit?.currentEpId === ep.id)
+    )) ||
+    (cardStageView === 'demucs' && (
+      (isSeparatingBatchDemucs && activeDemucsEpisodeId === ep.id) ||
+      (runnerStates?.clean_bgm?.status === 'running' && runnerStates?.clean_bgm?.currentEpId === ep.id) ||
+      (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.currentEpId === ep.id)
+    ))
+  );
+  const isFocusedStageQueued = !isFocusedStageRunning && Boolean(
+    (cardStageView === 'translate' && isQueued) ||
+    (cardStageView === 'compact' && isCompactQueued) ||
+    (cardStageView === 'tts' && (
+      (isGeneratingBatchTTS && activeTtsEpisodeIds?.has(ep.id)) ||
+      (runnerStates?.voice?.status === 'running' && runnerStates?.voice?.queuedEpIds?.includes(ep.id)) ||
+      (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.queuedEpIds?.includes(ep.id))
+    )) ||
+    (cardStageView === 'autofit' && (
+      runnerStates?.autofit?.status === 'running' && runnerStates?.autofit?.queuedEpIds?.includes(ep.id)
+    )) ||
+    (cardStageView === 'demucs' && (
+      (isSeparatingBatchDemucs && activeDemucsEpisodeIds?.has(ep.id)) ||
+      (runnerStates?.clean_bgm?.status === 'running' && runnerStates?.clean_bgm?.queuedEpIds?.includes(ep.id)) ||
+      (runnerStates?.all3?.status === 'running' && runnerStates?.all3?.queuedEpIds?.includes(ep.id))
+    ))
+  );
 
   return (
     <div
@@ -478,19 +534,31 @@ function BatchEpisodeCard({
                 fontWeight: 700,
                 padding: '2px 7px',
                 borderRadius: 999,
-                background: isFocusedStageDone
-                  ? (cardStageView === 'translate' && isChatGptTranslated ? 'rgba(6, 182, 212, 0.16)' : 'rgba(16, 185, 129, 0.16)')
-                  : (cardStageView === 'translate' && isOcrOnlyPending
-                    ? 'rgba(16, 185, 129, 0.14)'
-                    : 'rgba(148, 163, 184, 0.12)'),
-                border: `1px solid ${isFocusedStageDone
-                  ? (cardStageView === 'translate' && isChatGptTranslated ? 'rgba(34, 211, 238, 0.45)' : 'rgba(16, 185, 129, 0.42)')
-                  : (cardStageView === 'translate' && isOcrOnlyPending
-                    ? 'rgba(52, 211, 153, 0.45)'
-                    : 'rgba(148, 163, 184, 0.25)')}`,
-                color: isFocusedStageDone
-                  ? (cardStageView === 'translate' && isChatGptTranslated ? '#22D3EE' : '#34D399')
-                  : (cardStageView === 'translate' && isOcrOnlyPending ? '#6EE7B7' : '#94A3B8'),
+                background: isFocusedStageRunning
+                  ? 'rgba(56, 189, 248, 0.18)'
+                  : isFocusedStageQueued
+                    ? 'rgba(245, 158, 11, 0.16)'
+                    : isFocusedStageDone
+                      ? (cardStageView === 'translate' && isChatGptTranslated ? 'rgba(6, 182, 212, 0.16)' : 'rgba(16, 185, 129, 0.16)')
+                      : (cardStageView === 'translate' && isOcrOnlyPending
+                        ? 'rgba(16, 185, 129, 0.14)'
+                        : 'rgba(148, 163, 184, 0.12)'),
+                border: `1px solid ${isFocusedStageRunning
+                  ? 'rgba(56, 189, 248, 0.55)'
+                  : isFocusedStageQueued
+                    ? 'rgba(245, 158, 11, 0.45)'
+                    : isFocusedStageDone
+                      ? (cardStageView === 'translate' && isChatGptTranslated ? 'rgba(34, 211, 238, 0.45)' : 'rgba(16, 185, 129, 0.42)')
+                      : (cardStageView === 'translate' && isOcrOnlyPending
+                        ? 'rgba(52, 211, 153, 0.45)'
+                        : 'rgba(148, 163, 184, 0.25)')}`,
+                color: isFocusedStageRunning
+                  ? '#7DD3FC'
+                  : isFocusedStageQueued
+                    ? '#FDE68A'
+                    : isFocusedStageDone
+                      ? (cardStageView === 'translate' && isChatGptTranslated ? '#22D3EE' : '#34D399')
+                      : (cardStageView === 'translate' && isOcrOnlyPending ? '#6EE7B7' : '#94A3B8'),
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: 4,
@@ -498,15 +566,23 @@ function BatchEpisodeCard({
                 flexShrink: 0,
               }}
             >
-              {isFocusedStageDone
-                ? <Check size={10} strokeWidth={3} />
-                : (cardStageView === 'translate' && isOcrOnlyPending ? <FileText size={9} /> : <Circle size={9} />)}
+              {isFocusedStageRunning
+                ? <Loader2 size={10} className="animate-spin" />
+                : isFocusedStageQueued
+                  ? <Clock size={10} />
+                  : isFocusedStageDone
+                    ? <Check size={10} strokeWidth={3} />
+                    : (cardStageView === 'translate' && isOcrOnlyPending ? <FileText size={9} /> : <Circle size={9} />)}
               <span>
-                {isFocusedStageDone
-                  ? (cardStageView === 'translate'
-                    ? (isGptApiTranslated ? 'GPT' : ((isChatGptTranslated || isImportedKhmer) ? 'Import SRT' : 'Gemini'))
-                    : 'ធ្វើរួច')
-                  : (cardStageView === 'translate' && isOcrOnlyPending ? 'SRT ចិន' : 'មិនទាន់')}
+                {isFocusedStageRunning
+                  ? 'កំពុងរត់'
+                  : isFocusedStageQueued
+                    ? 'រង់ចាំ'
+                    : isFocusedStageDone
+                      ? (cardStageView === 'translate'
+                        ? (isMuse4AiTranslated ? 'Muse4AI' : (isGptApiTranslated ? 'GPT' : ((isChatGptTranslated || isImportedKhmer) ? 'Import SRT' : 'Gemini')))
+                        : 'ធ្វើរួច')
+                      : (cardStageView === 'translate' && isOcrOnlyPending ? 'SRT ចិន' : 'មិនទាន់')}
               </span>
             </span>
           ) : (
@@ -1042,13 +1118,17 @@ function BatchEpisodeCard({
                           ? `SRT ចិន (${segmentCount} ឃ្លា) • រង់ចាំប្រែ`
                           : (epBrokenScan.textBrokenCount > 0
                             ? `ខូច ${epBrokenScan.textBrokenCount} ឃ្លា`
-                            : (isGptApiTranslated
-                              ? 'OpenAI GPT បកប្រែរួច 100%'
-                              : ((isChatGptTranslated || isImportedKhmer)
-                                ? 'Import SRT រួច 100%'
-                                : (step1Timing?.totalSec
-                                  ? `${step1Timing.modeLabel || (step1Timing.mode === 'fast' ? 'Script Fast' : 'Script Full')} • ${Number(step1Timing.totalSec).toFixed(1)}s`
-                                  : 'Gemini បកប្រែរួច 100%')))))
+                            : (isMuse4AiTranslated
+                              ? (step1Timing?.totalSec
+                                ? `Muse4AI • ${step1Timing.modeLabel || (step1Timing.mode === 'fast' ? 'Script Fast' : 'Script Full')} • ${Number(step1Timing.totalSec).toFixed(1)}s`
+                                : 'Muse4AI បកប្រែរួច 100%')
+                              : (isGptApiTranslated
+                                ? 'OpenAI GPT បកប្រែរួច 100%'
+                                : ((isChatGptTranslated || isImportedKhmer)
+                                  ? 'Import SRT រួច 100%'
+                                  : (step1Timing?.totalSec
+                                    ? `${step1Timing.modeLabel || (step1Timing.mode === 'fast' ? 'Script Fast' : 'Script Full')} • ${Number(step1Timing.totalSec).toFixed(1)}s`
+                                    : 'Gemini បកប្រែរួច 100%'))))))
                         : (hasVideo
                           ? (isOcrOnlyModeSelected
                             ? 'មិនទាន់មាន .SRT'
@@ -1166,9 +1246,9 @@ function BatchEpisodeCard({
                             variant: 'warning',
                             badge: 'RE-TRANSLATE SCRIPT',
                             title: `បញ្ជាក់ការបកប្រែ Script ឡើងវិញ (ភាគ ${epNum})`,
-                            message: `តើអ្នកពិតជាចង់បកប្រែ Script ភាគ ${epNum} ឡើងវិញមែនទេ? Script ចាស់ និងសំឡេងដែលបានបង្កើតនឹងត្រូវលុបចេញ ដើម្បីវិភាគវីដេអូ និងបកប្រែថ្មីពីដើម។`,
-                            confirmText: 'យល់ព្រមបកប្រែឡើងវិញ',
-                            cancelText: 'បោះបង់',
+                            message: `តើអ្នកពិតជាចង់បកប្រែ Script ភាគ ${epNum} ឡើងវិញមែនទេ? Script ចាស់ (រួមទាំងឃ្លាដែលបានកែដោយដៃ) និងសំឡេងដែលបានបង្កើតនឹងត្រូវសរសេរជាន់ឡើងវិញ ដើម្បីវិភាគវីដេអូ និងបកប្រែថ្មីពីដើម។`,
+                            confirmLabel: 'យល់ព្រមបកប្រែឡើងវិញ',
+                            cancelLabel: 'បោះបង់',
                           });
                           if (confirmed) {
                             executeBatchTranslateEnqueue([ep], { force: true });
@@ -1310,7 +1390,9 @@ function BatchEpisodeCard({
           const isCurrentRunning = (isGeneratingBatchTTS && activeTtsEpisodeId === ep.id) || isCurrentVoiceRunnerEp;
           const isTtsQueued = ((isGeneratingBatchTTS && activeTtsEpisodeIds.has(ep.id) && activeTtsEpisodeId !== ep.id) || isQueuedVoiceRunnerEp) && !isCompletedVoiceRunnerEp;
 
-          const effectiveLiveStats = ttsLiveStats[ep.id] || runnerLiveStats?.tts?.[ep.id] || (isCurrentRunning ? {
+          const effectiveLiveStats = (isCurrentVoiceRunnerEp
+            ? (runnerLiveStats?.tts?.[ep.id] || ttsLiveStats[ep.id])
+            : (ttsLiveStats[ep.id] || runnerLiveStats?.tts?.[ep.id])) || (isCurrentRunning ? {
             percent: runnerStates?.voice?.progress || 15,
             message: runnerStates?.voice?.message || 'កំពុងបង្កើតសំឡេងខ្មែរ AI...',
             logs: [{
@@ -1326,6 +1408,26 @@ function BatchEpisodeCard({
             }
             await handleKillTTS(targetEp);
           };
+
+          const runtimeReviewCues = Array.isArray(ep.autoFitRuntime?.reviewCues) ? ep.autoFitRuntime.reviewCues : [];
+          const summarySlotIds = Array.isArray(ep.summaryStats?.sr) ? ep.summaryStats.sr : [];
+          const segSlotIds = Array.isArray(ep.scriptData?.segments)
+            ? ep.scriptData.segments
+              .filter((s) => s && !s.muted && !s.isMuted && (s.slotPlacementBlocked || s.autoFitStatus === 'too_long' || s.autoFitStatus === 'review'))
+              .map((s) => s.id)
+              .filter((id) => id !== undefined && id !== null)
+            : [];
+          const slotReviewCueIds = runtimeReviewCues.length > 0
+            ? runtimeReviewCues.map((c) => c?.id).filter((id) => id !== undefined && id !== null)
+            : (segSlotIds.length > 0 ? segSlotIds : summarySlotIds);
+          const slotReviewCount = Math.max(
+            slotReviewCueIds.length,
+            Number(ep.autoFitRuntime?.tooLongCount || 0),
+            Number(ep.summaryStats?.src || 0)
+          );
+          const slotReviewCueText = slotReviewCueIds.length > 0
+            ? slotReviewCueIds.slice(0, 4).map((id) => `#${id}`).join(', ') + (slotReviewCueIds.length > 4 ? `, +${slotReviewCueIds.length - 4}` : '')
+            : '';
 
           return (
             <div style={{ borderBottom: (showStage3 || showStage4) ? '1px solid var(--border-subtle)' : 'none' }}>
@@ -1352,7 +1454,7 @@ function BatchEpisodeCard({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
                     {isAudioReady && !isAudioOutdated ? (
                       <CheckCircle2 size={14} color="#34D399" style={{ flexShrink: 0 }} />
-                    ) : isAudioOutdated ? (
+                    ) : (isAudioOutdated || slotReviewCount > 0) ? (
                       <AlertTriangle size={14} color="#FBBF24" style={{ flexShrink: 0 }} />
                     ) : (
                       <Circle size={13} color="var(--text-dim)" style={{ flexShrink: 0 }} />
@@ -1388,7 +1490,7 @@ function BatchEpisodeCard({
                           </span>
                         )}
                       </div>
-                      <div style={{ fontSize: '11px', color: (isAudioOutdated || (!isAudioReady && hasScript && missingAudioCount === 0)) ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      <div style={{ fontSize: '11px', color: (isAudioOutdated || slotReviewCount > 0 || (!isAudioReady && hasScript && missingAudioCount === 0)) ? '#FBBF24' : 'var(--text-dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {isAudioReady
                           ? (isAudioOutdated ? 'សំឡេងចាស់ — គួរបង្កើតវិញ' : showReview ? reviewDetail : `រួចរាល់ (${segmentCount || '100%'} ឃ្លា)`)
                           : (hasScript
@@ -1396,7 +1498,9 @@ function BatchEpisodeCard({
                               ? `នៅខ្វះ ${missingAudioCount} ឃ្លា`
                               : (epBrokenScan.textBrokenCount > 0
                                 ? `ខូចអត្ថបទ ${epBrokenScan.textBrokenCount} ឃ្លា — ជួសជុលជំហាន ១ សិន`
-                                : 'ត្រូវសម្អាតសំឡេងមិនមែនពាក្យ'))
+                                : (slotReviewCount > 0
+                                  ? `លើស slot ${slotReviewCount} ឃ្លា${slotReviewCueText ? ` (${slotReviewCueText})` : ''} — ត្រូវការពិនិត្យ`
+                                  : 'ត្រូវសម្អាតសំឡេងមិនមែនពាក្យ')))
                             : 'រង់ចាំ Script ជាមុនសិន')}
                       </div>
                     </div>
@@ -1432,8 +1536,8 @@ function BatchEpisodeCard({
                             badge: 'RE-GENERATE VOICE',
                             title: `បញ្ជាក់ការបង្កើតសំឡេងឡើងវិញ (ភាគ ${epNum})`,
                             message: `តើអ្នកពិតជាចង់បង្កើតសំឡេងភាគ ${epNum} ឡើងវិញមែនទេ? សំឡេងចាស់នឹងត្រូវលុបចេញ ដើម្បីបង្កើតសំឡេងថ្មី ដោយរក្សាទុក Script ដដែល។`,
-                            confirmText: 'យល់ព្រមបង្កើតសំឡេងឡើងវិញ',
-                            cancelText: 'បោះបង់',
+                            confirmLabel: 'យល់ព្រមបង្កើតសំឡេងឡើងវិញ',
+                            cancelLabel: 'បោះបង់',
                           });
                           if (confirmed) {
                             handleBatchGenerateTTS([ep], { force: true });
@@ -1560,7 +1664,7 @@ function BatchEpisodeCard({
                     onClick={(e) => {
                       e.stopPropagation();
                       if (runSingleAutoFitSpeed) {
-                        runSingleAutoFitSpeed(ep);
+                        runSingleAutoFitSpeed(ep, { force: isAutoFitted });
                       }
                     }}
                     style={{
@@ -1621,7 +1725,9 @@ function BatchEpisodeCard({
           const demucsQueuePos = demucsQueueIdx + 1;
           const demucsQueueTotal = activeDemucsWaitingIds.length;
 
-          const effectiveLiveStats = demucsLiveStats[ep.id] || runnerLiveStats?.demucs?.[ep.id] || (isCurrentRunning ? {
+          const effectiveLiveStats = (isCurrentDemucsRunnerEp
+            ? (runnerLiveStats?.demucs?.[ep.id] || demucsLiveStats[ep.id])
+            : (demucsLiveStats[ep.id] || runnerLiveStats?.demucs?.[ep.id])) || (isCurrentRunning ? {
             percent: runnerStates?.clean_bgm?.progress || 5,
             message: runnerStates?.clean_bgm?.message || 'កំពុងបំបែកភ្លេង Demucs...',
             logs: [{
@@ -1646,6 +1752,7 @@ function BatchEpisodeCard({
                   liveStats={effectiveLiveStats}
                   ep={ep}
                   seriesId={activeSeries?.id || ep?.seriesId}
+                  separationPreset={separationPreset}
                   isCurrentRunning={true}
                   onKill={handleStopOrKillDemucs}
                   onRequestConfirm={openStudioDialog}
@@ -1727,7 +1834,7 @@ function BatchEpisodeCard({
               ) : (
                 <button
                   type="button"
-                  disabled={isSeparatingBatchDemucs}
+                  disabled={isSeparatingBatchDemucs || isRunnerCleanBgm}
                   onClick={(e) => {
                     e.stopPropagation();
                     handleBatchDemucsSeparation([ep], { force: true });
@@ -1738,7 +1845,7 @@ function BatchEpisodeCard({
                     background: 'var(--bg-elevated-panel)',
                     border: '1px solid var(--border-subtle)',
                     color: 'var(--text-secondary)',
-                    cursor: isSeparatingBatchDemucs ? 'not-allowed' : 'pointer',
+                    cursor: (isSeparatingBatchDemucs || isRunnerCleanBgm) ? 'not-allowed' : 'pointer',
                   }}
                 >
                   <RotateCcw size={10} />

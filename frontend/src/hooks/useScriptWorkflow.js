@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { generateScriptApi, startGenerationJob, getJobStatus, cancelJobApi } from '../services/api';
 import { buildSpeakerRegistry, applySpeakerVoiceToSegments } from '../utils/speakerUtils';
 import { sanitizeScriptData } from '../utils/timelineUtils';
+import { getTranslationProvider } from '../utils/translationProvider.js';
 
 /**
  * Custom hook to handle Gemini Flash AI script generation workflow and state
@@ -23,6 +24,7 @@ export function useScriptWorkflow({
   setVideoClips,
   setActiveClipId,
   activeRequestRef,
+  activeSeries,
   seriesId,
   episodeId,
   seriesGlossary,
@@ -73,11 +75,15 @@ export function useScriptWorkflow({
     const ocrOnly = Boolean((typeof params === 'object' && params.ocrOnly) || generationMode === 'ocr_only');
     const force = typeof params === 'object' && Boolean(params.force);
     const confirmed = typeof params === 'object' && Boolean(params.confirmed);
+    const overwriteEditedClips = typeof params === 'object' && Boolean(
+      params.overwriteEditedClips !== undefined ? params.overwriteEditedClips : (force || confirmed)
+    );
     const recapStyle = mode === 'dialogue'
       ? 'standard'
       : (typeof params === 'object' && params.recapStyle ? params.recapStyle : 'story_recap');
     const narratorGender = typeof params === 'object' && params.narratorGender ? params.narratorGender : 'male';
-    const genre = typeof params === 'object' && params.genre ? params.genre : 'auto';
+    const genre = params?.genre || activeSeries?.genre || 'auto';
+    const translationProvider = params?.translationProvider || getTranslationProvider(activeSeries, targetSeriesId);
     const customPrompt = typeof params === 'object' ? (params.customPrompt || '') : String(params || '');
 
     // In-flight guard: prevent accidental double-clicks from spawning duplicate jobs
@@ -134,6 +140,7 @@ export function useScriptWorkflow({
           ocrOnly,
           recapStyle,
           narratorGender,
+          translationProvider,
           genre,
           customPrompt,
           apiKey: apiKey || undefined,
@@ -142,6 +149,7 @@ export function useScriptWorkflow({
           seriesGlossary,
           force,
           confirmed,
+          overwriteEditedClips,
         });
 
         if (jobInit && jobInit.jobId) {
@@ -313,6 +321,7 @@ export function useScriptWorkflow({
           ocrOnly,
           recapStyle,
           narratorGender,
+          translationProvider,
           genre,
           customPrompt,
           apiKey: apiKey || undefined,
@@ -322,6 +331,7 @@ export function useScriptWorkflow({
           seriesGlossary,
           force,
           confirmed,
+          overwriteEditedClips,
           signal: abortController.signal,
         });
       }

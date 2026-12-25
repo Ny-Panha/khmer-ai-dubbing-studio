@@ -653,7 +653,7 @@ Return JSON ONLY matching this schema:
     // Decodes audio chunk into raw PCM ONCE, then runs in-memory YIN
     // without spawning hundreds of ffmpeg sub-processes!
     // ==============================================================
-    if (audioSegments.length > 0 && fs.existsSync(audioFilePath)) {
+    if (!tokenTiming && audioSegments.length > 0 && fs.existsSync(audioFilePath)) {
       checkAbort();
       try {
         const pcmPath = path.join(tempDir, 'chunk_raw.pcm');

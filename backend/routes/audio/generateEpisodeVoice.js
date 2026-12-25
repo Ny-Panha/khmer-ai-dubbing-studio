@@ -3,6 +3,7 @@ const { generateBatchSegmentsAudio, computeMasterAudioSignature, verifyAudioFile
 const { shouldSkipNonSpeechTts } = require("../../utils/translationQuality");
 const { getSegmentKhmerText, getSegmentSpokenText, isSegmentMuted, isSegmentSkipTts } = require("../../models/segmentModel");
 const { updateEpisodeMetadataAsync, withSeriesMetadataLock } = require("../../services/episodeService");
+const { acquireEpisodeVoiceLock } = require("../../services/episode/episodeLocking");
 const { hydrateEpisodeSegmentAudio } = require("../../services/episode/episodeAudioRelink");
 const { getUploadsDir, activeBatchStages, publishTtsStepProgress, invalidateEpisodeRenderCache } = require("./audioHelpers");
 const { resolveAutoFitSegmentAudioPath, resyncAutoFitMasterNarration } = require("./audioAutoFitPersistence");
@@ -10,6 +11,27 @@ const { createAllowedAutoFitAudioPathChecker } = require("./audioAutoFitHandler"
 const { fitEpisodeVoiceSlots } = require("./fitEpisodeVoiceSlots");
 
 const jobs = new Map();
+const VOICE_CONFLICT_FIELDS = [
+  "startSec", "endSec", "speakerId", "voiceId", "voiceOverride", "manualTextOverridden",
+  "muted", "isMuted", "skipTts", "userShifted", "userTrimmed", "audioOffset",
+  "userCustomSpeed", "speed", "rate", "pitch", "deliveryType", "audioEffect",
+];
+
+function hasUserEditableSegmentChange(latestSegs, originalSegs) {
+  if (!Array.isArray(latestSegs) || !Array.isArray(originalSegs)) return true;
+  if (latestSegs.length !== originalSegs.length) return true;
+  for (let i = 0; i < originalSegs.length; i += 1) {
+    const a = originalSegs[i] || {};
+    const b = latestSegs[i] || {};
+    if (String(a.id ?? "") !== String(b.id ?? "")) return true;
+    if (getSegmentKhmerText(a) !== getSegmentKhmerText(b)) return true;
+    for (const field of VOICE_CONFLICT_FIELDS) {
+      if ((a[field] ?? null) !== (b[field] ?? null)) return true;
+    }
+  }
+  return false;
+}
+
 function cancelEpisodeVoice(key) {
   for (const [id, controller] of jobs) {
     if (id === key || key === "all" || id.startsWith(key + ":")) controller.abort();
@@ -23,6 +45,7 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
   const controller = new AbortController();
   const signal = controller.signal;
   jobs.set(key, controller);
+  const releaseVoiceLock = acquireEpisodeVoiceLock(seriesId, episodeId);
   const onClose = () => { if (!res.writableEnded) controller.abort(); };
   res.on("close", onClose);
   try {
@@ -55,16 +78,68 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
             pitch: seg.pitch ?? "+0Hz", deliveryType: seg.deliveryType || "out_loud", effectConfigKey: seg.effectConfigKey }).valid) continue;
       pending.push(i);
     }
+    const allowShorten = !req.body.disableAiAutoShorten && !req.body.isZeroGemini && req.body.autoShortenOverflow !== false && req.body.enableAiAutoShorten !== false;
+    // Fast-return unchanged episodes whose voices are 100% ready and already checked as slot-review
+    // (avoids re-running FFmpeg + Gemini shorten on identical past_slot cues every batch click).
+    const prevRuntime = episode.autoFitRuntime;
+    const prevReviewCues = Array.isArray(prevRuntime?.reviewCues) ? prevRuntime.reviewCues : [];
+    if (!ctx.forceRegen && pending.length === 0 &&
+        episode.scriptData?.autoFitVersion === "decoded_slots_v1" &&
+        !episode.scriptData?.autoFitted &&
+        prevRuntime?.status === "review_needed" &&
+        prevRuntime?.reviewNeeded === true &&
+        prevReviewCues.length > 0 &&
+        !segments.some(s => s._failed || s.ttsStatus === "error")) {
+      const sameCheckedRevision = Number(prevRuntime.checkedAtRevision || 0) === revision && revision > 0;
+      const allReviewCuesExhausted = prevReviewCues.every((cue) => {
+        const seg = segments.find((s) => String(s.id) === String(cue.id));
+        if (!seg || seg.autoFitStatus !== "too_long" || !seg.autoFitTightTrimmed) return false;
+        return !allowShorten || Number(seg.autoFitReTtsAttempts || 0) >= 2;
+      });
+      if (sameCheckedRevision || allReviewCuesExhausted) {
+        const summaryMessage = "Voice needs review: " + prevReviewCues.map(c => "#" + c.id + " " + (c.reasons || []).join("+")).join(", ");
+        publishTtsStepProgress(seriesId, episodeId, {
+          status: "review_needed",
+          stage: "review",
+          reviewNeeded: true,
+          failedCount: 0,
+          tooLongCount: Number(prevRuntime.tooLongCount || prevReviewCues.length),
+          reviewCues: prevReviewCues,
+          progress: 100,
+          message: summaryMessage,
+        });
+        return res.json({
+          success: false,
+          placementChecked: true,
+          alreadyReviewed: true,
+          autoFitRuntime: prevRuntime,
+          reviewNeeded: true,
+          reviewCues: prevReviewCues,
+          tooLongCount: Number(prevRuntime.tooLongCount || prevReviewCues.length),
+          remainingOverlapsCount: Number(prevRuntime.remainingOverlapsCount || 0),
+          shortenedCount: Number(prevRuntime.shortenedCount || 0),
+          failedCount: 0,
+          segments,
+          updatedAt: revision,
+          fullAudioUrl: null,
+          masterAudioSignature: null,
+          fullAudioPath: null,
+          validCount: segments.filter(s => s.autoFitStatus === "fit").length,
+          summaryMessage,
+        });
+      }
+    }
     let telemetry;
     if (pending.length) {
-      const generated = await generateBatchSegmentsAudio(pending.map(i => {
+      const pendingSegs = pending.map(i => {
         const seg = segments[i];
         return seg.userCustomSpeed ? seg : { ...seg, speed: 1, rate: "+0%" };
-      }), audioDir, {
-        seriesId, episodeId, signal, speakerMap: ctx.speakerMap, honorResolvedVoice: true,
-        autoStretch: false, forceRegen: ctx.forceRegen, preservePriorAudioOnDisk: true,
-        episodeConcurrency: req.body.episodeConcurrency, deferProgressCompletion: true, preserveTrim: true,
       });
+      const generated = await generateBatchSegmentsAudio(pendingSegs, audioDir, {
+            seriesId, episodeId, signal, speakerMap: ctx.speakerMap, honorResolvedVoice: true,
+            autoStretch: false, forceRegen: ctx.forceRegen, preservePriorAudioOnDisk: true,
+            episodeConcurrency: req.body.episodeConcurrency, deferProgressCompletion: true, preserveTrim: true,
+          });
       telemetry = generated.telemetry;
       signal.throwIfAborted();
       for (const [j, i] of pending.entries()) {
@@ -83,6 +158,7 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
         delete next.autoFitReTtsAttempts;
         delete next.autoFitSpokenText;
         delete next.autoShortenedFrom;
+        delete next.autoFitTightTrimmed;
         segments[i] = next;
       }
     }
@@ -90,7 +166,7 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
     publishTtsStepProgress(seriesId, episodeId, { stage: "fitting", current: segments.length, total: segments.length, progress: 95, message: "Measuring decoded voice against subtitle slots" });
     const { placementRes } = await fitEpisodeVoiceSlots(segments, {
       seriesId, episodeId, signal, progressKey: key,
-      allowShorten: !req.body.disableAiAutoShorten && !req.body.isZeroGemini && req.body.autoShortenOverflow !== false && req.body.enableAiAutoShorten !== false,
+      allowShorten,
     });
     const { reviewCues, tooLongCount, remainingOverlapsCount } = placementRes;
     const fitted = placementRes.segments.map(seg => {
@@ -107,15 +183,19 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
     await withSeriesMetadataLock(seriesId, () => updateEpisodeMetadataAsync(seriesId, episodeId, latest => {
       signal.throwIfAborted();
       if (Number(latest.scriptData?.updatedAt || 0) !== revision ||
-          JSON.stringify(latest.scriptData.segments) !== JSON.stringify(original)) {
-        throw new Error("Episode changed during Generate Voice. Current edits were preserved.");
+          hasUserEditableSegmentChange(latest.scriptData?.segments, original)) {
+        const conflictErr = new Error("Episode changed during Generate Voice. Current edits were preserved.");
+        conflictErr.status = 409;
+        conflictErr.statusCode = 409;
+        conflictErr.code = "EPISODE_CHANGED_DURING_VOICE";
+        throw conflictErr;
       }
       persistedRevision = Math.max(revision + 1, Date.now());
       latest.scriptData = { ...latest.scriptData, segments: fitted, updatedAt: persistedRevision, autoFitted: false, autoFitVersion: "decoded_slots_v1" };
       Object.assign(latest, { autoFitted: false, autoFitVersion: "decoded_slots_v1", audioGenerated: false,
         audioOutdated: true, isAudioOutdated: true, hasAudio: fitted.some(s => s.audioPath),
         fullAudioUrl: null, fullAudioPath: null, masterAudioSignature: null,
-        autoFitRuntime: { ...autoFitRuntime, status: reviewNeeded ? "review_needed" : "publishing" } });
+        autoFitRuntime: { ...autoFitRuntime, status: reviewNeeded ? "review_needed" : "publishing", ...(reviewNeeded && failedCount === 0 ? { checkedAtRevision: persistedRevision } : {}) } });
       invalidateEpisodeRenderCache(latest);
       return true;
     }, { skipDiskHydration: true, skipNormalize: true }));
@@ -125,7 +205,16 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
     signal.throwIfAborted();
     if (!reviewNeeded && !fullAudioUrl) throw new Error("Could not publish the verified master.");
     const summaryMessage = reviewNeeded ? "Voice needs review: " + reviewCues.map(c => "#" + c.id + " " + c.reasons.join("+")).join(", ") : "Voice fits every script slot";
-    publishTtsStepProgress(seriesId, episodeId, { status: reviewNeeded ? "error" : "completed", stage: "completed", progress: 100, message: summaryMessage });
+    publishTtsStepProgress(seriesId, episodeId, {
+      status: reviewNeeded ? (failedCount > 0 ? "error" : "review_needed") : "completed",
+      stage: reviewNeeded ? "review" : "completed",
+      reviewNeeded,
+      failedCount,
+      tooLongCount,
+      reviewCues,
+      progress: 100,
+      message: summaryMessage,
+    });
     return res.json({ success: !reviewNeeded, placementChecked: true, autoFitRuntime, reviewNeeded, reviewCues, tooLongCount,
       remainingOverlapsCount, shortenedCount, failedCount, segments: fitted, updatedAt: persistedRevision, fullAudioUrl,
       masterAudioSignature: fullAudioUrl ? computeMasterAudioSignature(fitted.filter(s => !isSegmentMuted(s) && !shouldSkipNonSpeechTts(s))) : null,
@@ -133,9 +222,17 @@ async function generateEpisodeVoice(req, res, ctx, episode) {
       validCount: fitted.filter(s => s.autoFitStatus === "fit").length, summaryMessage, telemetry });
   } catch (err) {
     if (signal.aborted) return res.destroyed ? undefined : res.status(499).json({ cancelled: true });
+    if (err?.status === 409 || err?.statusCode === 409) {
+      return res.status(409).json({
+        success: false,
+        code: err.code || "EPISODE_CHANGED_DURING_VOICE",
+        error: err.message,
+      });
+    }
     throw err;
   } finally {
     res.off("close", onClose);
+    releaseVoiceLock();
     jobs.delete(key);
     activeBatchStages.delete(key);
   }

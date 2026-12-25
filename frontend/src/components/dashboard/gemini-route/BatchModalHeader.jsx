@@ -1,6 +1,12 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Cpu, X } from 'lucide-react';
 import { computeHeaderQuotaBadge } from './geminiRouteBatchHelpers';
+
+function hasActiveQuotaCooldown(keysHealth) {
+  if (!keysHealth) return false;
+  const keys = Array.isArray(keysHealth.keys) ? keysHealth.keys : [];
+  return keys.some((k) => Number(k?.cooldownRemainingSec || k?.retryAfterSec || 0) > 0);
+}
 
 export default function BatchModalHeader({
   keysHealth,
@@ -9,7 +15,15 @@ export default function BatchModalHeader({
   handleOpenQuotaConsole,
   onClose,
 }) {
-  const { pillColor, pillBg, pillBorder, pillLabel } = computeHeaderQuotaBadge(keysHealth, quotaNowMs);
+  const [localNowMs, setLocalNowMs] = useState(() => Date.now());
+  const needsTick = quotaNowMs == null && hasActiveQuotaCooldown(keysHealth);
+  useEffect(() => {
+    if (!needsTick) return undefined;
+    const timer = setInterval(() => setLocalNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [needsTick]);
+  const effectiveNowMs = quotaNowMs ?? localNowMs;
+  const { pillColor, pillBg, pillBorder, pillLabel } = computeHeaderQuotaBadge(keysHealth, effectiveNowMs);
 
   return (
     <div

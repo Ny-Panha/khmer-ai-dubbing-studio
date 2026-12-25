@@ -468,13 +468,18 @@ export default function DubbingStepCardsBar({
                         variant: 'warning',
                         badge: 'RE-TRANSLATE',
                         title: 'បកប្រែ Script ឡើងវិញ?',
-                        message: `តើអ្នកពិតជាចង់បកប្រែ Script ឡើងវិញលើទាំង ${targetEpisodes.length} ភាគនេះ${breakdown}មែនទេ? Script ចាស់ និងសំឡេងដែលបានបង្កើតនឹងត្រូវលុបចេញ ដើម្បីបកប្រែថ្មីពីដើម។`,
+                        message: `តើអ្នកពិតជាចង់បកប្រែ Script ឡើងវិញលើទាំង ${targetEpisodes.length} ភាគនេះ${breakdown}មែនទេ? Script ចាស់ (រួមទាំងឃ្លាដែលបានកែដោយដៃ) និងសំឡេងដែលបានបង្កើតនឹងត្រូវសរសេរជាន់ឡើងវិញ ដើម្បីបកប្រែថ្មីពីដើម។`,
                         confirmLabel: `ធ្វើឡើងវិញទាំង ${targetEpisodes.length} ភាគ`,
                         cancelLabel: 'បោះបង់',
                       })
                     : true;
                   if (confirmed) {
-                    runSequentialStep('translate', targetEpisodes, { ...setupOptions, force: true });
+                    runSequentialStep('translate', targetEpisodes, {
+                      ...setupOptions,
+                      force: true,
+                      confirmed: true,
+                      overwriteEditedClips: true,
+                    });
                   }
                 }}
                 style={{
@@ -922,7 +927,7 @@ export default function DubbingStepCardsBar({
                     }
                     return;
                   }
-                  runSequentialStep('voice', targetEpisodes, setupOptions);
+                  runSequentialStep('voice', targetEpisodes, effectiveSetupOptions);
                 }}
                 style={{
                   ...STEP_BTN_BASE,
@@ -950,7 +955,7 @@ export default function DubbingStepCardsBar({
                       })
                     : true;
                   if (confirmed) {
-                    runSequentialStep('voice', targetEpisodes, { ...setupOptions, force: true });
+                    runSequentialStep('voice', targetEpisodes, { ...effectiveSetupOptions, force: true });
                   }
                 }}
                 style={{

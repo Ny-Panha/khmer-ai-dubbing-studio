@@ -840,16 +840,20 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
     assert.equal(out[1].muted, true);
     assert.equal(out[1].audioStartSec, 2.5);
     assert.equal(out[1].renderedEnd, undefined);
-    assert.equal(out[2].audioStartSec, 4.0, 'muted #2 must NEVER push audible #3 to the right');
-    assert.equal(out[2].audioEndSec, 6.0);
+    assert.equal(out[2].audioStartSec, 4, 'muted #2 must NEVER push audible #3 to the right');
+    assert.equal(out[2].audioEndSec, 6);
+    assert.equal(out[3].audioStartSec, 175);
+    assert.equal(out[4].audioStartSec, 179);
+    assert.equal(out[4].audioEndSec, 182);
+    assert.equal(out[4].audioOverrun, true);
 
-    // #49 exceeds 1.45x (6.0 / 1.45 = 4.14s > 3.0s) -> clamped bar at 182.0s WITHOUT silently destroying rawAudioDur or hiding overrun
+    // The final clip still reaches the episode boundary after the original pause.
     const s49 = out[4];
     assert.equal(s49.speed, 1.45);
-    assert.equal(s49.audioStartSec, 179.0);
+    assert.equal(s49.audioStartSec, 179);
     assert.equal(s49.audioEndSec, 182.0);
-    assert.equal(s49.audioDurationSec, 3.0);
-    assert.equal(s49.finalAudioDuration, 4.14);
+    assert.equal(s49.audioDurationSec, 3);
+    assert.equal(s49.finalAudioDuration, 4.138);
     assert.equal(s49.rawAudioDur, 6.0, 'rawAudioDur must NOT be overwritten with clamped bar length 3.0');
     assert.equal(s49.originalAudioDuration, 6.0, 'originalAudioDuration must NOT be overwritten with clamped bar length 3.0');
     assert.equal(s49.audioTrimmed, true, 'clamped #49 must flag audioTrimmed: true');
@@ -858,7 +862,7 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
     assert.ok(res.report.overrunClips.includes(49));
 
     // Idempotent second run even with clamped #49
-    const res2 = autoAlign({ videoClips: [], segments: out }, { totalDuration: 182.0 });
+    const res2 = autoAlign(res.state, { totalDuration: 182.0 });
     assert.equal(res2.report.alignedCount, 0, 'second Auto-Align run must remain idempotent');
 
     // Also verify userCustomSpeed #49 keeps speed, rawAudioDur, and audioTrimmed/audioOverrun flags
@@ -876,7 +880,7 @@ describe('4. Pre-commit review regression fixes (disk race, Auto-Align, cross-la
     assert.equal(c49.originalAudioDuration, 4.0);
     assert.equal(c49.audioTrimmed, true);
     assert.equal(c49.audioOverrun, true);
-    assert.equal(c49.overflowSec, 1.0);
+    assert.equal(c49.overflowSec, 1);
   });
 
   it('prevents Track 2 -> Track 1 drop overlap onto #8, supports round-trip past #8, absorbs 16ms playhead jitter, and promotes unblocked Track 2 clip in moveClip', async () => {

@@ -133,8 +133,8 @@ async function hydrateSingleEpisodeIfNeeded(
   const missingSegments = needSegments && !hasSegments && (ep.isSummary || checkEpisodeHasScript(ep));
   if (!missingVideo && !missingSegments) return ep;
 
-  const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}`;
-  const timed = createTimedAbortSignal(signal, 25000);
+  const url = `/api/series/${encodeURIComponent(seriesId)}/episodes/${encodeURIComponent(ep.id)}?prioritizeMirror=false`;
+  const timed = createTimedAbortSignal(signal, 45000);
   let lastTransientErr = null;
   try {
     const res = await fetchResilientGet(
@@ -357,6 +357,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         seriesGlossary: norm.seriesGlossary,
         force: norm.force,
         confirmed: norm.confirmed,
+        overwriteEditedClips: Boolean(norm.overwriteEditedClips),
         ...(norm.fillMissing ? { fillMissing: true } : {}),
         ...(norm.fillMissing || norm.autoDeduplicate ? { autoDeduplicate: Boolean(norm.autoDeduplicate) } : {}),
       });
@@ -445,6 +446,12 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
     throw new Error('Translation aborted by user');
   }
 
+  const translateFallbackLabel = norm.translationProvider === 'muse4ai'
+    ? 'Muse4AI @translator'
+    : (norm.translationProvider === 'openai'
+      ? 'OpenAI GPT'
+      : (norm.translationProvider === 'gemini' ? 'Gemini Translation' : 'AI Translation'));
+
   // Listen on shared SSE stream (0ms completion detection) with automatic polling fallback
   let lastLoggedProgress = -1;
   const applySnapshot = (st) => {
@@ -475,8 +482,8 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
             percent: progress,
             ocrOnly: Boolean(norm.ocrOnly),
             generationMode: norm.generationMode,
-            stageMessage: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `Gemini Translation: ${progress}%`),
-            message: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `Gemini Translation: ${progress}%`),
+            stageMessage: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `${translateFallbackLabel}: ${progress}%`),
+            message: stageMsg || (norm.ocrOnly ? `📄 Subtitle ចិន (.SRT): ${progress}%` : `${translateFallbackLabel}: ${progress}%`),
             logs: mergedLogs,
             isDone: curStatus === 'completed',
             isFailed: curStatus === 'failed',
@@ -534,7 +541,7 @@ export async function runSingleTranslate(ep, options = {}, signal = null, ctx = 
         ...(finalResult.step1Timing ? { step1Timing: finalResult.step1Timing } : {}),
         ...(finalResult.ocrOnly !== undefined ? { ocrOnly: Boolean(finalResult.ocrOnly) } : {}),
         status: statusValue,
-      }, { syncWorkspace: true });
+      }, { syncWorkspace: true, ...(norm.overwriteEditedClips ? { forceReplaceScript: true } : {}) });
       return Boolean(patchedEp);
     } catch (_) {
       return false;
@@ -1053,12 +1060,14 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
 
   let pollTimer = null;
   try {
+  const voiceRunStartedAt = Date.now();
   setRunnerLiveStats((prev) => ({
     ...prev,
     tts: {
       ...prev.tts,
       [ep.id]: {
         percent: 15,
+        runStartedAt: voiceRunStartedAt,
         logs: [
           {
             time: new Date().toLocaleTimeString(),
@@ -1263,7 +1272,7 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
       patchEpisode(ep.id, {
         scriptData: { ...ep.scriptData, segments: finalSegments, updatedAt: ttsRes.updatedAt ?? Date.now(),
           ...(ttsRes.placementChecked ? { autoFitVersion: "decoded_slots_v1", autoFitted: !ttsRes.reviewNeeded } : {}) },
-        ...(ttsRes.placementChecked ? { autoFitVersion: "decoded_slots_v1", autoFitted: !ttsRes.reviewNeeded, fullAudioUrl: ttsRes.fullAudioUrl, fullAudioPath: ttsRes.fullAudioPath,
+        ...(ttsRes.placementChecked ? { autoFitVersion: "decoded_slots_v1", autoFitted: !ttsRes.reviewNeeded, autoFitClearedForRerun: false, fullAudioUrl: ttsRes.fullAudioUrl, fullAudioPath: ttsRes.fullAudioPath,
           masterAudioSignature: ttsRes.masterAudioSignature ?? null, autoFitRuntime: ttsRes.autoFitRuntime } : {}),
         ...(ttsRes?.fullAudioUrl ? { fullAudioUrl: ttsRes.fullAudioUrl } : {}),
         ...(ttsRes?.fullAudioPath ? { fullAudioPath: ttsRes.fullAudioPath } : {}),
@@ -1292,10 +1301,45 @@ export async function runSingleVoice(ep, options = {}, signal = null, ctx = {}) 
     }
   }
   if (ttsRes.reviewNeeded) {
-    setRunnerLiveStats(prev => ({ ...prev, tts: { ...prev.tts, [ep.id]: {
-      ...prev.tts?.[ep.id], isDone: false, isFailed: true, reviewNeeded: true, message: ttsRes.summaryMessage,
-    } } }));
-    return createStepResult({ status: STEP_STATUS.REVIEW_NEEDED, error: ttsRes.summaryMessage, data: ttsRes });
+    const reviewCues = Array.isArray(ttsRes.reviewCues) ? ttsRes.reviewCues : [];
+    const cueIds = reviewCues.slice(0, 6).map((c) => `#${c.id}`).join(', ');
+    const extraCues = reviewCues.length > 6 ? `, +${reviewCues.length - 6}` : '';
+    const slotReviewCount = reviewCues.length || Number(ttsRes.tooLongCount || 0);
+    const reviewMsg = failedCount > 0
+      ? (ttsRes.summaryMessage || `⚠️ បង្កើតសំឡេងមាន ${failedCount} ឃ្លាបរាជ័យ`)
+      : (slotReviewCount > 0
+        ? `⚠️ សំឡេង TTS រួចរាល់ តែមាន ${slotReviewCount} ឃ្លាលើស slot${cueIds ? ` (${cueIds}${extraCues})` : ''} — ត្រូវការពិនិត្យ`
+        : (ttsRes.summaryMessage || '⚠️ ត្រូវការពិនិត្យសំឡេងលើស slot'));
+    const reviewPct = failedCount > 0 && segments.length > 0
+      ? Math.round((Math.max(0, segments.length - failedCount) / segments.length) * 100)
+      : 100;
+    setRunnerLiveStats((prev) => ({
+      ...prev,
+      tts: {
+        ...prev.tts,
+        [ep.id]: {
+          ...(prev.tts?.[ep.id] || {}),
+          percent: reviewPct,
+          status: 'review_needed',
+          isDone: false,
+          isFailed: failedCount > 0,
+          reviewNeeded: true,
+          failedCount,
+          tooLongCount: Number(ttsRes.tooLongCount || 0),
+          reviewCues,
+          message: reviewMsg,
+          logs: [
+            ...(prev.tts?.[ep.id]?.logs || []),
+            {
+              time: new Date().toLocaleTimeString(),
+              progress: reviewPct,
+              message: ttsRes.summaryMessage ? `${reviewMsg} (${ttsRes.summaryMessage})` : reviewMsg,
+            },
+          ],
+        },
+      },
+    }));
+    return createStepResult({ status: STEP_STATUS.REVIEW_NEEDED, error: ttsRes.summaryMessage || reviewMsg, data: ttsRes });
   }
   if (failedCount > 0) {
     const succeededCount = Math.max(0, segments.length - failedCount);
@@ -1620,6 +1664,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
     message: `[EP${ep.episodeNumber || ep.id}] កំពុងបិទសំឡេងចិន (${presetLabel})...`,
   });
 
+  const demucsRunStartedAt = Date.now();
   let throttledDemucsProgress = null;
   try {
     setRunnerLiveStats((prev) => ({
@@ -1628,6 +1673,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
       ...prev.demucs,
       [ep.id]: {
         percent: 5,
+        jobId: sepJobId,
+        runStartedAt: demucsRunStartedAt,
         logs: [
           {
             time: new Date().toLocaleTimeString(),
@@ -1781,6 +1828,8 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
         separationPreset,
         cleanBgmMode,
         force: norm.force,
+        forceDemucs: Boolean(norm.force && !options.remixOnly),
+        ...(options.remixOnly ? { remixOnly: true } : {}),
         jobId: sepJobId,
         ...(options.model ? { model: options.model } : {}),
         signal,
@@ -2213,6 +2262,7 @@ export async function runSingleCleanBgm(ep, options = {}, signal = null, ctx = {
           hasPureFullStem: sepRes.hasPureFullStem,
           isLegacyStem: Boolean(sepRes.isLegacyStem),
           legacyStemWarning: finalLegacyWarning,
+          sfxPreserveIntervals: Array.isArray(sepRes.sfxPreserveIntervals) ? sepRes.sfxPreserveIntervals : [],
         },
       }));
     } catch (_) {}
@@ -2296,6 +2346,9 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
         ...prev.autofit,
         [epId]: {
           percent: 15,
+          runStartedAt: Date.now(),
+          isDone: false,
+          isFailed: false,
           message: `⚡ [EP${ep.episodeNumber || epId}] ចាប់ផ្តើមវិភាគសំឡេង...`,
           logs: [{
             time: new Date().toLocaleTimeString(),
@@ -2351,6 +2404,7 @@ export async function runSingleAutoFitSpeed(ep, options = {}, signal = null, ctx
             ...(res.reviewNeeded ? { fullAudioPath: null, masterAudioSignature: null } : {}),
             ...(res.fullAudioPath ? { fullAudioPath: res.fullAudioPath } : {}),
             autoFitted: !res.reviewNeeded,
+            autoFitClearedForRerun: false,
             autoFitVersion: 'decoded_slots_v1',
             audioGenerated: !res.reviewNeeded,
             audioOutdated: Boolean(res.reviewNeeded),
@@ -2465,7 +2519,7 @@ export async function runSingleAutoCompact(ep, options = {}, signal = null, ctx 
       segments: allSegments,
       seriesId,
       episodeId: epId,
-      options: { style: 'compact', smartReview: true },
+      options: { style: 'compact', smartReview: true, translationProvider: norm.translationProvider },
       signal,
     });
     if (signal?.aborted) return createStepResult({ status: STEP_STATUS.CANCELLED, reason: 'aborted' });

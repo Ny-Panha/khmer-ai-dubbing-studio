@@ -1,7 +1,10 @@
 import { subscribeToStepProgress } from '../../../services/stepProgressStream';
 import { fetchInteractiveApi } from '../../../services/api/client';
 import { hasEpisodeVideo, checkEpisodeHasDemucsReady } from '../geminiRouteHelpers';
-import { sortEpisodesNumerically } from '../../../features/gemini-route/utils/batchStageSelection';
+import {
+  sortEpisodesNumerically,
+  buildEpisodeForceRerunClearPatch,
+} from '../../../features/gemini-route/utils/batchStageSelection';
 import { firstTruthy } from './geminiRouteBatchHelpers';
 import {
   hydrateModalEpisodeIfSummary,
@@ -36,6 +39,7 @@ export function useBatchDemucsRunner({
   batchSetters,
   refs,
   openStudioDialog,
+  onPatchEpisode = null,
   refreshSeriesIfOriginActive,
 }) {
   const { selectedEpIds, setSelectedEpIds } = queueView;
@@ -207,7 +211,11 @@ export function useBatchDemucsRunner({
       ...prev,
       [ep.id]: {
         percent: 5,
+        runStartedAt: Date.now(),
+        separationPreset,
+        cleanBgmMode,
         isDone: false,
+        isFailed: false,
         logs: [{ time: new Date().toLocaleTimeString(), progress: 5, message: `🎧 [ភាគ ${index + 1}/${total}] ចាប់ផ្ដើមបំបែកសំឡេងដើម (Demucs AI Model: htdemucs) សម្រាប់ ${titleStr}...` }],
         message: 'AI Deep Learning Stem Separation...',
         model: 'htdemucs',
@@ -322,6 +330,31 @@ export function useBatchDemucsRunner({
       setBatchInfo(null);
       setDemucsProgressPercent(5);
       cancellationRef.current = false;
+      if (force) {
+        const rerunIds = new Set(episodesWithVideo.map((e) => e.id));
+        setCompletedDemucsEpIds((prev) => {
+          const next = new Set(prev);
+          for (const id of rerunIds) next.delete(id);
+          return next;
+        });
+        setDemucsLiveStats((prev) => {
+          const next = { ...prev };
+          for (const id of rerunIds) delete next[id];
+          return next;
+        });
+        if (typeof onPatchEpisode === 'function') {
+          for (const targetEp of episodesWithVideo) {
+            try {
+              onPatchEpisode(
+                targetSeriesId,
+                targetEp.id,
+                (prevEp) => buildEpisodeForceRerunClearPatch(prevEp || targetEp, 'clean_bgm', { separationPreset }),
+                { syncWorkspace: true }
+              );
+            } catch (_) {}
+          }
+        }
+      }
       setActiveDemucsEpisodeIds(new Set(episodesWithVideo.map((e) => e.id)));
       setActiveDemucsEpisodeId(episodesWithVideo[0] ? episodesWithVideo[0].id : null);
       setDemucsCurrentEpTitle(`កំពុងបំបែកសំឡេង Clean BGM តាមលំដាប់លំដោយ (${episodesWithVideo.length} ភាគ)...`);

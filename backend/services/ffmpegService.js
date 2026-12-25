@@ -17,8 +17,9 @@ const {
   SELECTIVE_CLEAN_BGM_FILENAME,
   isPureNonSpeechForBgm,
   extractProtectedNonSpeechIntervals,
-  inspectCachedFullStem,
+  readSelectiveSfxPreserveIntervals,
   synthesizeSelectiveCleanBgm,
+  ensureSelectiveCleanBgmUpToDate,
 } = require("./selectiveCleanBgmService");
 const {
   isAdClip,
@@ -444,11 +445,45 @@ async function renderDubbedVideoWithDucking(options = {}) {
       const effectiveBgDuck = mixPolicy.effectiveBgDuck;
       const effectiveBgNormal = mixPolicy.effectiveBgNormal;
       const effectiveFightSfxOnly = mixPolicy.effectiveFightSfxOnly;
-      const { protectedIntervals: allProtectedIntervals } = extractProtectedNonSpeechIntervals(segments);
+      const extractedProtectedBundle = extractProtectedNonSpeechIntervals(segments);
+      const allProtectedIntervals = extractedProtectedBundle.protectedIntervals;
+      let activeSeparatedBgAudioPath = separatedBgAudioPath;
+      if (
+        mixPolicy.isSelectiveSmart &&
+        isSeparatedStem &&
+        activeSeparatedBgAudioPath &&
+        Array.isArray(segments) &&
+        segments.length > 0 &&
+        (extractedProtectedBundle.dialogueSegmentsInfo.length > 0 || allProtectedIntervals.length > 0)
+      ) {
+        try {
+          const upgraded = await ensureSelectiveCleanBgmUpToDate({
+            originalAudioPath: inputVideoPath,
+            bgmAudioPath: activeSeparatedBgAudioPath,
+            speechIntervals: extractedProtectedBundle.dialogueSegmentsInfo,
+            protectedIntervals: allProtectedIntervals,
+            mixedCueCount: extractedProtectedBundle.mixedCueCount,
+            mixedSplitCount: extractedProtectedBundle.mixedSplitCount,
+            mixedUnSplitCount: extractedProtectedBundle.mixedUnSplitCount,
+            cleanBgmMode: mixPolicy.cleanBgmMode,
+          });
+          if (upgraded?.path && fs.existsSync(upgraded.path)) {
+            activeSeparatedBgAudioPath = upgraded.path;
+          }
+        } catch (_refreshErr) {
+          // Non-fatal: continue with existing selective_clean_bgm.wav on disk
+          void synthesizeSelectiveCleanBgm;
+        }
+      }
+      const sfxPreserveIntervals = (mixPolicy.isSelectiveSmart && isSeparatedStem)
+        ? readSelectiveSfxPreserveIntervals(activeSeparatedBgAudioPath)
+        : [];
       const spokenSegmentsForDucking = mixPolicy.isSelectiveSmart ? segments : validSegments.filter((seg) => !isPureNonSpeechSegment(seg) && !isPureNonSpeechForBgm(seg));
       const duckFilterOpts = {
         cleanBgmMode: mixPolicy.cleanBgmMode,
-        protectedIntervals: allProtectedIntervals,
+        protectedIntervals: sfxPreserveIntervals.length > 0
+          ? [...allProtectedIntervals, ...sfxPreserveIntervals]
+          : allProtectedIntervals,
       };
       const buildBgGainFilter = (duckVol = effectiveBgDuck, normalVol = effectiveBgNormal, clipsForMute = mixPolicy.effectiveMutedClips) => (
         safeBgVol <= 0.005
@@ -504,14 +539,14 @@ async function renderDubbedVideoWithDucking(options = {}) {
             `${amixOrder}amix=inputs=2:duration=first:normalize=0:dropout_transition=2147483647,alimiter=limit=0.95[final_audio]`
           );
         }
-      } else if (!youtubeSafeAudio && separatedBgAudioPath && fs.existsSync(separatedBgAudioPath)) {
+      } else if (!youtubeSafeAudio && activeSeparatedBgAudioPath && fs.existsSync(activeSeparatedBgAudioPath)) {
         // AI Vocal Separation Mode (Demucs):
         // Input 0 = Video
         // Input 1 = Khmer Master Narration
-        // Input 2 = no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
-        args.push("-i", getSafeCliPath(separatedBgAudioPath));
+        // Input 2 = selective_clean_bgm.wav / no_vocals.wav (Clean BGM & Sound Effects, Chinese dialogue stripped)
+        args.push("-i", getSafeCliPath(activeSeparatedBgAudioPath));
         if (effectiveFightSfxOnly && safeBgVol > 0.005) {
-          await audioSeparationService.ensureCachedStemSfxRescued(separatedBgAudioPath, { sfxOnly: true });
+          await audioSeparationService.ensureCachedStemSfxRescued(activeSeparatedBgAudioPath, { sfxOnly: true });
         }
         const bgFilter = buildBgGainFilter(effectiveBgDuck, effectiveBgNormal, mixPolicy.effectiveMutedClips);
         const preFilter = (effectiveFightSfxOnly && safeBgVol > 0.005)
@@ -523,7 +558,7 @@ async function renderDubbedVideoWithDucking(options = {}) {
           ? extractNonSpeechVocalWindows(segments, { mutedClips: mixPolicy.effectiveMutedClips })
           : [];
         const siblingVocalsPath = nonSpeechWindows.length > 0
-          ? resolveSiblingVocalsPath(separatedBgAudioPath)
+          ? resolveSiblingVocalsPath(activeSeparatedBgAudioPath)
           : null;
         const nonSpeechGateFilter = siblingVocalsPath
           ? buildNonSpeechVocalsGateFilter(nonSpeechWindows, Math.min(1.0, Math.max(0.75, effectiveBgNormal)))

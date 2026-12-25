@@ -5,6 +5,8 @@
  * Repair, Run All 3, Re-TTS, Clean BGM).
  */
 
+import { getTranslationProvider } from '../../utils/translationProvider.js';
+
 export const STEP_STATUS = {
   COMPLETED: 'completed',
   SKIPPED: 'skipped',
@@ -212,14 +214,19 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
       : (generationMode === 'fast_ocr' ? 'fast_ocr' : 'dialogue'));
 
   const recapStyle = options.recapStyle || ep?.scriptData?.recapStyle || 'story_recap';
-  const genre = options.genre || ep?.scriptData?.genre || ep?.scriptData?.detectedGenre || 'auto';
+  const genre = options.genre || ep?.scriptData?.genre || ep?.scriptData?.detectedGenre || activeSeries?.genre || 'auto';
   const narratorGender = options.narratorGender || 'male';
   const customPrompt = options.customPrompt || options.customDirection || '';
-  const translationProvider = options.translationProvider || 'auto';
+  const translationProvider = options.translationProvider || getTranslationProvider(activeSeries, seriesId);
 
   const force = Boolean(options.force || options.forceRegen);
   const confirmed = Boolean(options.force || options.confirmed || options.forceRegen);
   const fillMissing = Boolean(options.fillMissing);
+  const overwriteEditedClips = !fillMissing && Boolean(
+    options.overwriteEditedClips !== undefined
+      ? options.overwriteEditedClips
+      : (force || confirmed)
+  );
   const autoDeduplicate = options.autoDeduplicate !== undefined
     ? Boolean(options.autoDeduplicate)
     : fillMissing;
@@ -282,6 +289,7 @@ export function normalizeDubbingOptions(ep, stepType, options = {}, context = {}
     force,
     forceRegen: force,
     confirmed,
+    overwriteEditedClips,
     fillMissing,
     autoDeduplicate,
     voiceId,
@@ -396,4 +404,96 @@ export function resolveSequentialStepContinuation(stepType, stepResult, aborted 
     return 'halt_failed';
   }
   return 'completed';
+}
+
+function formatReviewCuePreview(reviewCues, maxItems = 4) {
+  if (!Array.isArray(reviewCues) || reviewCues.length === 0) return '';
+  const shown = reviewCues
+    .slice(0, maxItems)
+    .map((c) => {
+      if (c && typeof c === 'object') {
+        const idLabel = c.id !== undefined && c.id !== null ? `#${c.id}` : '';
+        const reasons = Array.isArray(c.reasons) && c.reasons.length > 0 ? ` ${c.reasons.join('+')}` : '';
+        return `${idLabel}${reasons}`.trim();
+      }
+      return `#${c}`;
+    })
+    .filter(Boolean);
+  if (shown.length === 0) return '';
+  const extra = reviewCues.length > maxItems ? `, +${reviewCues.length - maxItems}` : '';
+  return `${shown.join(', ')}${extra}`;
+}
+
+/**
+ * Classifies a Voice step `REVIEW_NEEDED` result so logs/UI never falsely claim
+ * "Re-TTS ឃ្លាដែលខ្វះ" when 100% of TTS clips succeeded and only slot-fit review is required.
+ */
+export function classifyVoiceReviewResult(stepResult) {
+  const data = stepResult?.data && typeof stepResult.data === 'object' ? stepResult.data : {};
+  const failedCount = Number(data.failedCount || 0);
+  const reviewCues = Array.isArray(data.reviewCues)
+    ? data.reviewCues
+    : (Array.isArray(data.autoFitRuntime?.reviewCues) ? data.autoFitRuntime.reviewCues : []);
+  const tooLongCount = Number(data.tooLongCount ?? data.autoFitRuntime?.tooLongCount ?? 0);
+  const slotCount = reviewCues.length || tooLongCount;
+  const hasSlotReview = slotCount > 0 || (Boolean(data.placementChecked) && failedCount === 0);
+  const cuePreview = formatReviewCuePreview(reviewCues);
+
+  if (failedCount > 0 && hasSlotReview) {
+    return {
+      kind: 'mixed',
+      failedCount,
+      slotCount,
+      cuePreview,
+      actionLabel: 'Re-TTS ឃ្លាបរាជ័យ និងពិនិត្យឃ្លាលើស slot',
+      detailText: `បរាជ័យ ${failedCount} ឃ្លា • លើស slot ${slotCount} ឃ្លា${cuePreview ? ` (${cuePreview})` : ''}`,
+    };
+  }
+  if (hasSlotReview) {
+    return {
+      kind: 'slot_review',
+      failedCount: 0,
+      slotCount,
+      cuePreview,
+      actionLabel: 'ពិនិត្យសំឡេងលើស slot',
+      detailText: slotCount > 0
+        ? `${slotCount} ឃ្លា${cuePreview ? `: ${cuePreview}` : ''}`
+        : String(data.summaryMessage || stepResult?.error || 'លើសប្រវែង slot'),
+    };
+  }
+  return {
+    kind: 'missing_tts',
+    failedCount,
+    slotCount: 0,
+    cuePreview: '',
+    actionLabel: 'Re-TTS ឃ្លាដែលខ្វះ',
+    detailText: failedCount > 0 ? `${failedCount} ឃ្លាបរាជ័យ` : String(stepResult?.error || ''),
+  };
+}
+
+export function formatRunnerReviewLog(stepType, epLabel, stepResult) {
+  if (stepType === 'voice') {
+    const info = classifyVoiceReviewResult(stepResult);
+    if (info.kind === 'slot_review') {
+      return `[1-by-1 Runner] ⚠️ [${epLabel}] សំឡេង TTS រួចរាល់ តែមានឃ្លាត្រូវការ ${info.actionLabel}${info.detailText ? ` (${info.detailText})` : ''} — បន្តទៅភាគបន្ទាប់...`;
+    }
+    return `[1-by-1 Runner] ⚠️ [${epLabel}] មានឃ្លាត្រូវការ ${info.actionLabel}${info.detailText ? ` (${info.detailText})` : ''} — បន្តទៅភាគបន្ទាប់...`;
+  }
+  const actionLabel = stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ជួសជុល';
+  const detail = stepResult?.error ? ` (${stepResult.error})` : '';
+  return `[1-by-1 Runner] ⚠️ [${epLabel}] មានឃ្លាត្រូវការ ${actionLabel}${detail} — បន្តទៅភាគបន្ទាប់...`;
+}
+
+export function resolveRunnerReviewSummaryLabel(stepType, reviewKinds = null) {
+  if (stepType === 'voice') {
+    const kinds = reviewKinds instanceof Set ? reviewKinds : new Set(Array.isArray(reviewKinds) ? reviewKinds : []);
+    if (kinds.size > 0 && !kinds.has('missing_tts') && !kinds.has('mixed')) {
+      return 'ពិនិត្យសំឡេងលើស slot';
+    }
+    if (kinds.has('slot_review') || kinds.has('mixed')) {
+      return 'Re-TTS ឃ្លាខ្វះ / ពិនិត្យឃ្លាលើស slot';
+    }
+    return 'Re-TTS ឃ្លាដែលខ្វះ';
+  }
+  return stepType === 'autofit' ? 'ពិនិត្យ Auto-Fit ឃ្លាលើស' : 'ចុច "ជួសជុល"';
 }

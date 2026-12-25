@@ -4,6 +4,7 @@ import { parseTimeToSeconds, formatMinSec } from '../../utils/timestampUtils';
 import { findAssociatedSegmentIndices, resolveSegmentIsFemale, doesClipMatchSegment } from '../../utils/timelineUtils';
 import { isGapClip, isAdClip } from '../../utils/timelineOps';
 import { buildNextSpokenSegmentStartMap, resolveRenderedVoiceDuration, resolveSegmentAudioUrl } from '../../utils/audioSyncUtils';
+import { isSegmentSkipTts, getCanonicalBgVolume } from '../../utils/canonicalSchemas';
 import { uploadVideoFile } from '../../services/api';
 import { resolveMediaUrl } from '../../utils/mediaUrls';
 import {
@@ -591,7 +592,9 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
     : (isClipMovingAssociated ? Math.max(0.3, rawEnd + clipMoveDelta) : rawEnd);
 
   const audioLeft = startSec * pps;
-  const audioWidth = Math.max(2, (endSec - startSec) * pps - 2);
+  // The border is already inside the clip. A fixed pixel gutter would
+  // exaggerate a 10 ms voice gap by a different amount at each zoom.
+  const audioWidth = Math.max(2, (endSec - startSec) * pps);
   const segKey = seg._uid || (seg.id !== undefined && seg.id !== null ? seg.id : idx);
   const segmentNumber = seg.segmentId ?? seg.id ?? idx + 1;
 
@@ -628,7 +631,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
   const clipWidthPx = audioWidth;
   const isCompactClip = clipWidthPx < 48;
   const isWideClip = clipWidthPx >= 95;
-  const compactIdLabel = `#${segmentNumber}${isAudioOutdated || isOverrun || isReviewNeeded ? '⚠' : ''}`;
+  const compactIdLabel = `#${segmentNumber}${isAudioOutdated || isOverrun || seg.uncertainTiming || isReviewNeeded ? '⚠' : ''}`;
   const mediumVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${isAudioOutdated ? ' ⚠' : ''}${overMarker}${trimMarker}`;
   const fullVoiceLabel = `#${segmentNumber} ${clipSpeakerLabel}${overMarker}${trimMarker}${pendingMarker}`;
   const voiceLabel = isCompactClip ? compactIdLabel : (isWideClip ? fullVoiceLabel : mediumVoiceLabel);
@@ -657,7 +660,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
           className="video-clip-ghost"
           style={{
             left: dragOrigStart * pps,
-            width: Math.max(2, (renderedDuration * pps) - 2),
+            width: Math.max(2, renderedDuration * pps),
             height: 'calc(100% - 6px)',
           }}
         />
@@ -678,6 +681,8 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
         className={`voice-segment-block ${isFemale ? 'voice-female' : 'voice-male'} ${!hasAudio ? 'is-pending-audio' : ''} ${isAudioOutdated ? 'is-outdated-audio' : ''} ${isGeneratingVoice ? 'is-generating-voice' : ''} ${isSelected ? 'selected' : ''} ${isLinked ? 'is-linked-clip' : ''} ${isDragging ? 'is-dragging' : ''} ${isSliver ? 'clip-sliver' : ''} ${isCompactClip ? 'is-compact-clip' : ''} ${isOverrun ? 'has-audio-overrun' : ''}`}
         style={{
           cursor: isDragging ? 'grabbing' : 'grab',
+          outline: seg.uncertainTiming ? '2px solid #facc15' : undefined,
+          outlineOffset: -2,
           left: audioLeft,
           width: audioWidth,
           zIndex: isDragging ? 100 : (isSelected ? 20 : (isLinked ? 8 : 5)),
@@ -686,7 +691,7 @@ const MemoVoiceSegmentItem = React.memo(function MemoVoiceSegmentItem({
           willChange: isDragging ? 'transform' : undefined,
           pointerEvents: isDragging && dragMode === 'move' ? 'none' : 'auto',
         }}
-        title={`#${segmentNumber} [${speakerTooltipLabel}] (${startSec.toFixed(1)}s - ${endSec.toFixed(1)}s)${isAudioOutdated ? ' ⚠️ សំឡេងចាស់ត្រូវបានបិទ (Script ថ្មី — សូមរត់ Step 2 Voice AI)' : ''}${isOverrun ? ` ⚠️ Audio Overrun` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
+        title={`#${segmentNumber} ${seg.uncertainTiming ? "⚠ " + (seg.timingReviewReason || "Check timing") + " " : ""}[${speakerTooltipLabel}] (${startSec.toFixed(3)}s - ${endSec.toFixed(3)}s)${isAudioOutdated ? ' ⚠️ សំឡេងចាស់ត្រូវបានបិទ (Script ថ្មី — សូមរត់ Step 2 Voice AI)' : ''}${isOverrun ? ` ⚠️ Audio Overrun` : ''}\n"${khmerPreview || '(មិនទាន់មានអត្ថបទ / រង់ចាំសំឡេង)'}"`}
       >
         {isSelected && !isSliver && (
           <div
@@ -1537,6 +1542,7 @@ function TimelineTracksCanvas({
   const shouldRenderOnVoiceTrack = React.useCallback((seg) => {
     if (!seg) return false;
     if (seg.audioUrl || seg.audioPath || seg.audioFile) return true;
+    if (seg.subtitleOnly || seg.isSilentScene || isSegmentSkipTts(seg)) return false;
     return Boolean(
       hasAnyVoiceAudio ||
       seg.userAdded ||
@@ -2313,7 +2319,7 @@ function TimelineTracksCanvas({
       {/* Clean BGM Track Lane (Height: 40px) */}
       {(() => {
         const isBgmMuted = Boolean(
-          mutedTracks?.cleanBgm || (voiceSettings && typeof voiceSettings.duckingVolume === 'number' && voiceSettings.duckingVolume === 0)
+          mutedTracks?.cleanBgm || (voiceSettings && getCanonicalBgVolume(voiceSettings, 0.15) <= 0.005)
         );
         const isCleanBgmReady = Boolean(!isCustomBgmActive && (isDemucsDone || bgmAudioUrl));
         const bgmPeaks = activeBgmPeaksKey ? decodedPeaks.get(activeBgmPeaksKey) : null;

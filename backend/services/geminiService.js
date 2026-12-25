@@ -17,7 +17,6 @@ const {
   isUsableDubbingModel,
   orderStep1TranslationModels,
 } = require("./geminiModelCatalog");
-const { SOURCE_NAME_WINS_RULE } = require("../utils/sourceNameRule");
 const { geminiQuotaTracker } = require("./geminiQuotaTracker");
 const {
   resolveTranslationProvider,
@@ -26,13 +25,37 @@ const {
   resolveOpenAICascadeModels,
   extractAllOpenAIKeys,
 } = require("./openaiClientService");
+const {
+  createSmartMuse4AIClient,
+  isMuse4AIConfigured,
+  planMuse4AIPrompts,
+  parseMuse4AILineResponse,
+} = require("./muse4aiClientService");
+const {
+  DIALOGUE_PROMPT_VERSION,
+  SKILL_PREFIX,
+  buildStage6SeriesGlossaryPrompt,
+  dialoguePromptContext,
+  buildDialogueCue,
+  buildDialoguePrompt: buildSharedDialoguePrompt,
+} = require("./dialoguePrompt");
+const {
+  computeDialogueBudget,
+  verifyDialogue,
+} = require("./dialogueVerifier");
+const {
+  detectDramaGenre,
+  getGenrePromptGuidelines,
+  getSegmentEffectiveDuration,
+  extractSegmentsFromParsedResponse,
+  resolveBatchTranslationMatches,
+} = require("./pipeline/stages/stage6PromptAndConsistency");
 
 const {
   syncSegmentsWithSpeakerRegistry,
   detectSpeakerGender,
   getDefaultVoiceForGender,
 } = require("../models/speakerRegistry");
-const { isSegmentSkipTts, getSegmentKhmerText } = require("../models/segmentModel");
 const { parseTimeToSec } = require("../models/timestampUtils");
 const {
   DRAMA_DUBBING_SYSTEM_PROMPT,
@@ -50,13 +73,7 @@ const {
   verifiedDialogueGender,
   getNonSpeechLabel,
   shouldSkipNonSpeechTts,
-  isGrandparentPronounMeta,
-  hasLockedGrandparentRelationship,
 } = require("../utils/translationQuality");
-const {
-  normalizeRelationshipType,
-  normalizePronounPair,
-} = require("./pipeline/pipelineTypes");
 
 const KHMER_DUBBING_BASE_SYSTEM_PROMPT = `${DRAMA_DUBBING_SYSTEM_PROMPT}
 
@@ -122,36 +139,71 @@ function getGeminiClient(customApiKey) {
   return createSmartGenAIClient(customApiKey);
 }
 
+function createProviderMissingKeyError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  err.status = 400;
+  err.statusCode = 400;
+  err.nonRetryable = true;
+  if (code.startsWith("MUSE4AI_")) err.isMuse4AIError = true;
+  return err;
+}
+
 function resolveTextAiClientAndModels(customApiKey = null, options = {}) {
   if (options.aiClient) {
-    const isOai = Boolean(options.aiClient.isOpenAI || options.aiClient.provider === 'openai');
+    const isMuse = Boolean(options.aiClient.isMuse4AI || options.aiClient.provider === "muse4ai");
+    if (isMuse) {
+      const m = `muse4ai:@${options.aiClient.employee || "translator"}`;
+      return { ai: options.aiClient, modelToUse: m, fallbackModels: [m], providerUsed: "muse4ai" };
+    }
+    const isOai = Boolean(options.aiClient.isOpenAI || options.aiClient.provider === "openai");
     const m = isOai ? resolveOpenAIPrimaryModel(options.modelName) : resolveValidModelName(options.modelName);
     return {
       ai: options.aiClient,
       modelToUse: m,
       fallbackModels: options.fallbackModels || (isOai ? resolveOpenAICascadeModels(m) : DEFAULT_MODELS),
-      providerUsed: isOai ? 'openai' : 'gemini',
+      providerUsed: isOai ? "openai" : "gemini",
     };
   }
-  const reqProv = options.translationProvider || 'auto';
-  const resolved = resolveTranslationProvider({ requestedProvider: reqProv });
-  if (resolved === 'openai' && extractAllOpenAIKeys().length > 0) {
+  const rawReq = String(options.translationProvider || "").trim().toLowerCase();
+  const seriesProv = String(options.seriesTranslationProvider || "").trim().toLowerCase();
+  const effectiveReq = (!rawReq || rawReq === "auto") ? (seriesProv || "auto") : rawReq;
+  const resolved = resolveTranslationProvider({ requestedProvider: effectiveReq });
+  if (resolved === "muse4ai") {
+    if (!isMuse4AIConfigured()) {
+      throw createProviderMissingKeyError(
+        "MUSE4AI_MISSING_KEY",
+        "MUSE4AI_API_KEY មិនទាន់បានកំណត់ក្នុង backend/.env ទេ"
+      );
+    }
+    const museClient = createSmartMuse4AIClient({
+      employee: options.museEmployee || "translator",
+      disableGeminiFallback: true,
+      timeoutMs: options.timeoutMs,
+    });
+    const m = `muse4ai:@${museClient.employee}`;
+    return { ai: museClient, modelToUse: m, fallbackModels: [m], providerUsed: "muse4ai" };
+  }
+  if (resolved === "openai") {
+    if (extractAllOpenAIKeys().length === 0) {
+      throw createProviderMissingKeyError(
+        "OPENAI_MISSING_KEY",
+        "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)"
+      );
+    }
     const m = resolveOpenAIPrimaryModel(options.modelName);
     return {
       ai: createSmartOpenAIClient(),
       modelToUse: m,
       fallbackModels: options.fallbackModels || resolveOpenAICascadeModels(m),
-      providerUsed: 'openai',
+      providerUsed: "openai",
     };
-  }
-  if (String(reqProv).toLowerCase() === 'openai' || String(reqProv).toLowerCase() === 'gpt') {
-    throw new Error('OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)');
   }
   return {
     ai: getGeminiClient(customApiKey),
     modelToUse: resolveValidModelName(options.modelName),
     fallbackModels: options.fallbackModels || DEFAULT_MODELS,
-    providerUsed: 'gemini',
+    providerUsed: "gemini",
   };
 }
 
@@ -196,25 +248,31 @@ async function generateContentWithModelFallback(
   buildPayload,
   { models = DEFAULT_MODELS, logTag = "Gemini", timeoutMs = 25000, liteLast = false } = {}
 ) {
+  const isCustomProvider = Boolean(ai?.isOpenAI || ai?.provider === "openai" || ai?.isMuse4AI || ai?.provider === "muse4ai");
+  const isMuseProvider = Boolean(ai?.isMuse4AI || ai?.provider === "muse4ai");
   let orderedModels = [];
-  const seen = new Set();
-  for (const m of [primaryModel, ...(Array.isArray(models) ? models : DEFAULT_MODELS)]) {
-    const clean = String(m || "").trim();
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      orderedModels.push(clean);
+  if (isMuseProvider) {
+    orderedModels = [String(primaryModel || `muse4ai:@${ai?.employee || "translator"}`).trim()];
+  } else {
+    const seen = new Set();
+    for (const m of [primaryModel, ...(Array.isArray(models) ? models : DEFAULT_MODELS)]) {
+      const clean = String(m || "").trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        orderedModels.push(clean);
+      }
     }
-  }
-  if (!ai?.isOpenAI && models === DEFAULT_MODELS) {
-    orderedModels = geminiQuotaTracker.prioritizeAvailableModels(orderedModels, extractAllGeminiKeys());
-  } else if (!ai?.isOpenAI && liteLast) {
-    // Step 1 translation: ready strong Flash first, ready Flash-Lite only after them (fallback).
-    orderedModels = geminiQuotaTracker.prioritizeAvailableModels(
-      orderedModels,
-      extractAllGeminiKeys(),
-      Date.now(),
-      { liteLast: true, pinnedModel: primaryModel }
-    );
+    if (!isCustomProvider && models === DEFAULT_MODELS) {
+      orderedModels = geminiQuotaTracker.prioritizeAvailableModels(orderedModels, extractAllGeminiKeys());
+    } else if (!isCustomProvider && liteLast) {
+      // Step 1 translation: ready strong Flash first, ready Flash-Lite only after them (fallback).
+      orderedModels = geminiQuotaTracker.prioritizeAvailableModels(
+        orderedModels,
+        extractAllGeminiKeys(),
+        Date.now(),
+        { liteLast: true, pinnedModel: primaryModel }
+      );
+    }
   }
 
   let lastErr = null;
@@ -224,7 +282,7 @@ async function generateContentWithModelFallback(
     try {
       const rawPayload = typeof buildPayload === "function" ? buildPayload(currentModel) : buildPayload;
       const payload =
-        !ai?.isOpenAI && rawPayload && typeof rawPayload === "object" && !rawPayload?.config?.safetySettings
+        !isCustomProvider && rawPayload && typeof rawPayload === "object" && !rawPayload?.config?.safetySettings
           ? {
               ...rawPayload,
               config: {
@@ -260,7 +318,7 @@ async function generateContentWithModelFallback(
         .replace(/key=[a-zA-Z0-9_-]+/gi, "key=[REDACTED]")
         .slice(0, 180);
 
-      if (!isModelFallbackEligibleError(err)) {
+      if (isMuseProvider || err?.isMuse4AIError || err?.nonRetryable || !isModelFallbackEligibleError(err)) {
         throw err;
       }
 
@@ -1219,9 +1277,38 @@ function sanitizeKhmerDialogue(str = "", fallbackSource = "") {
   return cleaned;
 }
 
+function resolveDialogueEffectiveGenre(rawGenre, chineseText, userDirection = "") {
+  const cleanGenre = String(rawGenre || "").trim().toLowerCase();
+  if (cleanGenre && cleanGenre !== "auto") {
+    return cleanGenre === "ceo" ? "modern" : cleanGenre;
+  }
+  const detected = detectDramaGenre(chineseText, userDirection);
+  return detected === "ceo" ? "modern" : (detected || "general");
+}
+
+function formatSurroundingCuesFallback(context = {}) {
+  const explicit = String(context.context || context.surroundingContext || "").trim();
+  if (explicit) return explicit;
+  const parts = [];
+  if (Array.isArray(context.previousCues)) {
+    for (const c of context.previousCues.slice(-3)) {
+      const text = String(c?.chineseText || c?.originalChineseText || "").trim();
+      if (text) parts.push(`[prev${c.speaker ? ` ${c.speaker}` : ""}] ${text}`);
+    }
+  }
+  if (Array.isArray(context.nextCues)) {
+    for (const c of context.nextCues.slice(0, 3)) {
+      const text = String(c?.chineseText || c?.originalChineseText || "").trim();
+      if (text) parts.push(`[next${c.speaker ? ` ${c.speaker}` : ""}] ${text}`);
+    }
+  }
+  return parts.join(" | ");
+}
+
 /**
- * ✨ AI Single Segment Re-Translation with 3 Classical Cinema Options
- * Powered by DragonDub AI Expert Chinese-to-Khmer Subtitle Translator Rules
+ * ✨ AI Single Segment Re-Translation (3 Classical Cinema Options — Original Gemini Path)
+ * Powered by DragonDub AI Expert Chinese-to-Khmer Subtitle Translator Rules.
+ * Always uses Gemini (never Muse4AI) so single-line button never hits Muse4AI unreachable errors.
  */
 async function retranslateSingleDialogue(chineseText, customApiKey = null, context = {}) {
   const cleanChinese = String(chineseText || "").trim();
@@ -1232,18 +1319,26 @@ async function retranslateSingleDialogue(chineseText, customApiKey = null, conte
   if (getNonSpeechLabel(cleanChinese)) {
     return {
       chinese: cleanChinese,
-      options: ['classical', 'compact', 'dramatic'].map(style => ({ style, label: 'សំឡេងដើម', text: '' })),
-      note: 'សំឡេងមិនមែនពាក្យនិយាយ — មិនបង្កើតសំឡេង AI',
-      skipTts: true, skipTTS: true, keepOriginal: true, modelUsed: 'local_non_speech',
+      options: ["classical", "compact", "dramatic"].map((style) => ({ style, label: "សំឡេងដើម", text: "" })),
+      note: "សំឡេងមិនមែនពាក្យនិយាយ — មិនបង្កើតសំឡេង AI",
+      skipTts: true, skipTTS: true, keepOriginal: true, modelUsed: "local_non_speech",
     };
   }
-  const { ai, modelToUse, fallbackModels } = resolveTextAiClientAndModels(customApiKey, context);
+  const safeAiClient = (context.aiClient && !(context.aiClient.isMuse4AI || context.aiClient.provider === "muse4ai"))
+    ? context.aiClient
+    : undefined;
+  const { ai, modelToUse, fallbackModels } = resolveTextAiClientAndModels(customApiKey, {
+    ...context,
+    aiClient: safeAiClient,
+    translationProvider: "gemini",
+    seriesTranslationProvider: "gemini",
+  });
 
-  const previousTranslation = (context.previousTranslation || context.previous_translation || "").trim();
-  const surroundingContext = (context.context || context.surroundingContext || "").trim();
+  const previousTranslation = (context.previousTranslation || context.previous_translation || context.currentKhmer || "").trim();
+  const surroundingContext = formatSurroundingCuesFallback(context);
   const verifiedGender = verifiedDialogueGender(context);
   const speakerInfo = [context.speaker, verifiedGender ? `verified speaker gender: ${verifiedGender}` : "speaker gender unverified; prefer neutral acknowledgments"].filter(Boolean).join(" | ");
-  const rawDur = Number(context.durationSec ?? context.duration ?? 0);
+  const rawDur = Number(context.durationSec ?? context.slotSec ?? context.duration ?? 0);
   const effectiveDur = Number.isFinite(rawDur) && rawDur > 0 ? Math.max(0.4, Math.min(rawDur, 4.5)) : null;
   const maxKhmerWords = effectiveDur
     ? Math.min(14, Math.max(2, Math.ceil(effectiveDur * 2.5)))
@@ -1389,8 +1484,6 @@ All three options must express exactly the same facts, names, relationships and 
       for (const opt of parsed.options) {
         if (!allowed.has(opt?.style) || accepted.has(opt.style) || counts.get(opt.style) !== 1) continue;
         const raw = typeof opt.text === "string" ? opt.text.trim() : "";
-        // Reject leaked text BEFORE sanitation; deleting foreign characters
-        // can silently remove a name or important words.
         const text = sanitizeKhmerDialogue(raw, "");
         const quality = validateKhmerTranslationQuality(text, cleanChinese, context);
         if (!raw || FORBIDDEN_DIALOGUE_SCRIPT_RE.test(raw) || !quality.valid) {
@@ -1406,39 +1499,39 @@ All three options must express exactly the same facts, names, relationships and 
           rejected.set(opt.style, `BOOKISH_KHMER: ${formatBookishRepairFeedback(bookishIssues)}`);
           continue;
         }
-        accepted.set(opt.style, { ...styles.find(s => s.style === opt.style), text });
+        accepted.set(opt.style, { ...styles.find((s) => s.style === opt.style), text });
       }
       return parsed;
     };
-    let parsed = ingest(res, new Set(styles.map(s => s.style)));
+    let parsed = ingest(res, new Set(styles.map((s) => s.style)));
     let usedModel = modelUsed;
-    const missing = styles.filter(s => !accepted.has(s.style));
+    const missing = styles.filter((s) => !accepted.has(s.style));
     if (missing.length) {
       const repairPrompt = [
         "Repair only the requested missing or invalid styles. Translate directly from the exact Chinese source, not a rejected Khmer draft.",
         "If an issue mentions BOOKISH_KHMER, replace every flagged textbook/written phrase, trailing ឬ?, គឺ...តើ, ellipsis (.../…), or mid-dialogue ។ with crisp live spoken Cambodian dubbing Khmer.",
         KHMER_SEMANTIC_FIDELITY_RULES,
         "Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in Spaced Hanyu Pinyin (Lin Feng, Xiao Chuan, Zhang Jingjing) with Khmer titles; all other dialogue must be natural spoken Khmer script with zero Hanzi, Thai/Lao, general English sentences, or Romanized Khmer. Return JSON with chinese and options.",
-        JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, genre: rawGenre || "modern", requested: missing.map(s => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) })
+        JSON.stringify({ chinese: cleanChinese, context: surroundingContext, speaker: speakerInfo, genre: rawGenre || "modern", requested: missing.map((s) => ({ style: s.style, issue: rejected.get(s.style) || "MISSING_OPTION" })) }),
       ].join("\n");
       const configured = context.fallbackModels || DEFAULT_MODELS;
-      const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
+      const flashModels = configured.filter((m) => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
       const repairModels = flashModels.length ? flashModels : configured;
       const repaired = await generateContentWithModelFallback(ai, repairModels[0] || modelToUse, () => ({
         contents: [repairPrompt],
-        config: { systemInstruction: systemPrompt + "\nFor this repair request, return ONLY the requested styles; do not regenerate already accepted options.", temperature: 0.1, responseMimeType: "application/json", responseSchema: RETRANSLATE_SCHEMA }
+        config: { systemInstruction: systemPrompt + "\nFor this repair request, return ONLY the requested styles; do not regenerate already accepted options.", temperature: 0.1, responseMimeType: "application/json", responseSchema: RETRANSLATE_SCHEMA },
       }), { models: repairModels, logTag: "retranslateSingleDialogue:qualityRepair", timeoutMs: context.timeoutMs ?? 25000 });
-      const repairedParsed = ingest(repaired.response, new Set(missing.map(s => s.style)));
+      const repairedParsed = ingest(repaired.response, new Set(missing.map((s) => s.style)));
       if (!parsed) parsed = repairedParsed;
       usedModel = repaired.modelUsed || modelUsed;
     }
-    if (styles.some(s => !accepted.has(s.style))) {
+    if (styles.some((s) => !accepted.has(s.style))) {
       throw new Error("Translation quality check failed: missing or invalid Khmer options; no unverified draft was applied");
     }
     const note = typeof parsed?.note === "string" ? sanitizeKhmerDialogue(parsed.note, "") : "";
     return {
       chinese: cleanChinese,
-      options: styles.map(s => accepted.get(s.style)),
+      options: styles.map((s) => accepted.get(s.style)),
       note: FORBIDDEN_DIALOGUE_SCRIPT_RE.test(note) || /[\u0E00-\u0EFF]/u.test(note) ? "" : note,
       modelUsed: usedModel,
       ...(maxKhmerWords ? { maxKhmerWords } : {}),
@@ -1536,143 +1629,6 @@ function detectDuplicateTranslations(segments = []) {
 // Truly forbidden scripts (Chinese Hanzi, Thai, Lao); Latin tokens are validated by validateKhmerTranslationQuality()
 // so whitelisted English Brand/Tech terms and Spaced Hanyu Pinyin character names pass cleanly.
 const FORBIDDEN_DIALOGUE_SCRIPT_RE = /[\u4E00-\u9FFF\u3400-\u4DBF\u0E00-\u0E7F\u0E80-\u0EFF]/;
-
-const COMPACT_DUBBING_PROMPT_HEADER = `${DRAMA_DUBBING_SYSTEM_PROMPT}
-
-Your task is to generate natural, punchy, accurate spoken Khmer dialogue using the Compact Dubbing approach (📝 ខ្លីចំអត្ថន័យ).
-
-${KHMER_SEMANTIC_FIDELITY_RULES}
-
-## Translation Rules
-
-1. Analyze the original Chinese dialogue, existing Khmer translation, surrounding dialogue, character relationships, tone, and scene context.
-2. Preserve the complete original meaning, not just its gist.
-3. Use natural spoken Khmer, similar to professionally dubbed Chinese movies.
-4. Make dialogue short, clear, expressive, and suitable for lip-sync.
-5. Remove unnecessary filler words without losing meaning.
-6. Never translate mechanically or word-for-word.
-7. Preserve character names, numbers, titles, relationships, emotions, and important terminology.
-8. Use appropriate pronouns based on context:
-   - Family: ម៉ាក់, ប៉ា, កូន, បង, អូន
-   - Friends: ខ្ញុំ, ឯង, បង
-   - Enemies: អញ, ឯង, ហ្អែង
-   - Formal: ខ្ញុំ, លោក, អ្នក
-9. Output Khmer dialogue only. Preserve required identifiers and JSON structure outside the dialogue fields.
-10. Keep whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) in English and Chinese character names in capitalized Spaced Hanyu Pinyin (e.g. Lin Feng, Zhang Jingjing) with Khmer titles (លោកប្រធាន Lin, បងប្រុស Lin Feng). Never include Chinese Hanzi, Thai, Lao, general English sentences, or Romanized Khmer inside Khmer dialogue.
-11. Never add information that does not exist in the original Chinese dialogue.
-12. Do not shorten dialogue unnecessarily when it is already natural and compact.
-13. Expressive Sounds & Emotional Vocalizations (AUTO-COMPACT SAFE):
-   - NEVER skip short vocalizations or interjections merely because they contain few characters, and NEVER strip meaningful emotional sounds during compact dubbing.
-   - Translate meaningful spoken interjections and hesitation. For pure sound-only cues (cough with hesitation, sneeze, breathing, sniffing, yawning, crying, laughter, groaning, or environmental sound), return a descriptive Khmer label, not phonetic imitation. For mixed dialogue, translate only the spoken words.
-   - Use descriptive sound labels only for pure non-speech, not actual dialogue.
-   - Match the original cue duration as closely as possible and never leave untranslated Chinese or English vocalizations.
-
-## Translation Examples
-
-- 我没事 → ខ្ញុំមិនអីទេ
-- 结束了 → ចប់ហើយ
-- 如果我说不呢 → ចុះបើខ្ញុំមិនព្រមវិញ?
-- 给我十分钟时间 → ឱ្យពេលខ្ញុំ ១០ នាទី
-- 过家家游戏 → ល្បែងបាយឡុកបាយឡ
-- 你体内的那个家伙很危险 → អាដែលនៅក្នុងខ្លួនកូននោះ គ្រោះថ្នាក់ណាស់ (Parent-to-child context)
-- 老子好端端在角落里面待着 → អញនៅកៀនជ្រុងសុខៗសោះ
-- 哈哈哈 / hahaha → (Rule 9 skip_tts — leave empty / skip; never speak "ហាហាហាហា!" as TTS)
-- 呵呵 / hehehe → (Rule 9 skip_tts — leave empty / skip)
-- 啊啊啊 / 啊呃啊 → (Rule 9 skip_tts — leave empty / skip)
-- 咳咳咳 → (Rule 9 skip_tts — សំឡេងក្អក, never synthesize)
-- 嗯嗯嗯 → អ៊ឹម (only when meaningful spoken reply)
-- 哼 → (Rule 9 skip_tts unless clearly spoken line -> ហ៊ឹស!)
-- 唉 → (Rule 9 skip_tts — leave empty / skip)
-
-## Strict Output
-
-Return only the final compact Khmer dialogue equivalent to Option 2 (📝 ខ្លីចំអត្ថន័យ).
-
-Do not generate three options, explanations, headings, or alternative translations.`;
-
-/**
- * Validate 1:1 cue mapping, identifiers, and pure Khmer script for batch retranslation.
- */
-function validateCompactBatchOutput(inputLines, parsed, opts = {}) {
-  const normalizedList = Array.isArray(parsed)
-    ? parsed
-    : (Array.isArray(parsed?.segments)
-      ? parsed.segments
-      : (Array.isArray(parsed?.items) ? parsed.items : parsed));
-  if (!Array.isArray(normalizedList)) {
-    throw new Error("Invalid compact dubbing output: expected JSON array");
-  }
-  parsed = normalizedList;
-  if (parsed.length !== inputLines.length) {
-    throw new Error(`Invalid compact dubbing output: expected ${inputLines.length} cues, got ${parsed.length}`);
-  }
-
-  const expectedById = new Map();
-  inputLines.forEach((item) => {
-    expectedById.set(String(item.id), item);
-  });
-
-  const seenIds = new Set();
-  const seenSourceCueIds = new Set();
-  const validatedById = new Map();
-
-  for (const outItem of parsed) {
-    if (!outItem || typeof outItem !== "object") {
-      throw new Error("Invalid compact dubbing output: cue item must be an object");
-    }
-    const idKey = outItem.id !== undefined && outItem.id !== null ? String(outItem.id) : "";
-    if (!idKey || !expectedById.has(idKey)) {
-      throw new Error(`Invalid compact dubbing output: unknown or missing cue id "${idKey}"`);
-    }
-    if (seenIds.has(idKey)) {
-      throw new Error(`Invalid compact dubbing output: duplicate cue id "${idKey}"`);
-    }
-    seenIds.add(idKey);
-
-    const expected = expectedById.get(idKey);
-    if (expected.sourceCueId) {
-      if (outItem.sourceCueId !== undefined && outItem.sourceCueId !== null && String(outItem.sourceCueId) !== String(expected.sourceCueId)) {
-        throw new Error(`Invalid compact dubbing output: sourceCueId mismatch for id "${idKey}"`);
-      }
-      const cueKey = String(expected.sourceCueId);
-      if (seenSourceCueIds.has(cueKey)) {
-        throw new Error(`Invalid compact dubbing output: duplicate sourceCueId "${cueKey}"`);
-      }
-      seenSourceCueIds.add(cueKey);
-    }
-
-    const rawKhmer = typeof outItem.khmerText === "string" ? outItem.khmerText.trim() : "";
-    if (!rawKhmer) {
-      throw new Error(`Invalid compact dubbing output: empty khmerText for cue id "${idKey}"`);
-    }
-    if (FORBIDDEN_DIALOGUE_SCRIPT_RE.test(rawKhmer)) {
-      throw new Error(`Invalid compact dubbing output: non-Khmer script detected in cue id "${idKey}"`);
-    }
-
-    const quality = validateKhmerTranslationQuality(rawKhmer, expected.sourceChinese, expected);
-    if (!quality.valid) {
-      if (quality.code === "FOREIGN_LATIN_LEAK" || quality.code === "FOREIGN_SCRIPT_LEAK") {
-        throw new Error(`Invalid compact dubbing output: non-Khmer script detected (${quality.code}) in cue id "${idKey}"`);
-      }
-      throw new Error(`Invalid compact dubbing output: quality check failed (${quality.code}) for cue id "${idKey}"`);
-    }
-    const bookishIssues = detectBookishKhmerIssues(rawKhmer, {
-      genre: expected.genre || opts.genre || "",
-      isRecap: false,
-      durationSec: expected.durationSec,
-    });
-    if (bookishIssues.totalHard > 0) {
-      throw new Error(`Invalid compact dubbing output: quality check failed (BOOKISH_KHMER: ${formatBookishRepairFeedback(bookishIssues)}) for cue id "${idKey}"`);
-    }
-    validatedById.set(idKey, rawKhmer);
-  }
-
-  if (seenIds.size !== inputLines.length) {
-    throw new Error(`Invalid compact dubbing output: missing cue identifiers (${seenIds.size}/${inputLines.length})`);
-  }
-
-  return validatedById;
-}
 
 /**
  * Conservatively polish natural Khmer dialogue while preserving untouched cues.
@@ -1775,15 +1731,21 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
     }
     return result;
   }
-  const ai = options.aiClient || getGeminiClient(customApiKey);
-  const configured = Array.isArray(options.fallbackModels) ? options.fallbackModels : DEFAULT_MODELS;
-  const flashModels = configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
+  const resolvedSmartAi = resolveTextAiClientAndModels(customApiKey, options);
+  const ai = resolvedSmartAi.ai;
+  const smartProvider = resolvedSmartAi.providerUsed;
+  const isMuseSmart = smartProvider === "muse4ai";
+  const configured = Array.isArray(options.fallbackModels) ? options.fallbackModels : resolvedSmartAi.fallbackModels;
+  const flashModels = (isMuseSmart || smartProvider === "openai")
+    ? configured
+    : configured.filter(m => /flash/i.test(m) && !/lite/i.test(m) && isUsableDubbingModel(m));
   if (!flashModels.length) throw new Error('Smart compact: no Flash review model configured');
   const primary = flashModels.includes(options.modelName) ? options.modelName : flashModels[0];
 
   for (let i = 0; i < pending.length; i += 45) {
     const batch = pending.slice(i, i + 45);
     const prompt = [
+      ...(isMuseSmart ? [SKILL_PREFIX] : []),
       DRAMA_DUBBING_SYSTEM_PROMPT,
       EXPRESSIVE_KHMER_DUBBING_RULES,
       KHMER_PRONOUN_MATRIX_RULES,
@@ -1801,8 +1763,12 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
         cuesToReview: batch.map(({ index: _index, ...cue }) => cue),
       })
     ].join('\n');
+    console.log(`[Dialogue] provider=${smartProvider} mode=smart_compact promptChars=${prompt.length}`);
     const { response } = await generateContentWithModelFallback(ai, primary, () => ({
-      contents: [prompt], config: { temperature: 0.1, responseMimeType: 'application/json' }
+      contents: [prompt],
+      config: isMuseSmart
+        ? { museTitle: 'DragonDub smart-compact', timeoutMs: options.timeoutMs ?? 60000 }
+        : { temperature: 0.1, responseMimeType: 'application/json' },
     }), { models: flashModels, logTag: 'smartCompactReview', timeoutMs: options.timeoutMs ?? 60000 });
     const parsed = safeParseOrRepairJson(typeof response?.text === 'function' ? response.text() : response?.text || '');
     if (!Array.isArray(parsed)) throw new Error('Smart compact: review output must be a JSON array');
@@ -1859,25 +1825,107 @@ async function reviewCompactDialogues(segments, customApiKey = null, options = {
   return result;
 }
 
+function parseBatchDialogueSliceResponse(resp, expectedCues, providerUsed) {
+  const rawText = typeof resp?.text === "function" ? resp.text() : (resp?.text || "");
+  try {
+    const parsed = safeParseOrRepairJson(rawText);
+    return extractSegmentsFromParsedResponse(parsed);
+  } catch (err) {
+    if (providerUsed === "muse4ai") {
+      const lineParsed = parseMuse4AILineResponse(rawText, expectedCues);
+      if (lineParsed) return extractSegmentsFromParsedResponse(lineParsed);
+    }
+    throw err;
+  }
+}
+
+async function runSharedDialogueBatchSlices({
+  ai,
+  modelToUse,
+  resolvedFallbackModels,
+  providerUsed,
+  request,
+  label,
+  modeLabel,
+  timeoutMs,
+  isStep1GeminiDefault,
+}) {
+  const slices = providerUsed === "muse4ai"
+    ? planMuse4AIPrompts(request, label)
+    : [{ prompt: buildSharedDialoguePrompt(request), cues: request.dialoguePayload, label }];
+
+  const returnedSegments = [];
+  for (const slice of slices) {
+    console.log(`[Dialogue] provider=${providerUsed} mode=${modeLabel} promptChars=${slice.prompt.length}`);
+    const { response: res } = await generateContentWithModelFallback(
+      ai,
+      modelToUse,
+      () => ({
+        contents: [slice.prompt],
+        config: providerUsed === "muse4ai"
+          ? { museTitle: `DragonDub ${slice.label}`, timeoutMs }
+          : { temperature: modeLabel === "batch_repair" ? 0.1 : 0.2, responseMimeType: "application/json" },
+      }),
+      {
+        models: resolvedFallbackModels,
+        logTag: `retranslateBatchDialogues:${modeLabel}`,
+        timeoutMs,
+        liteLast: isStep1GeminiDefault,
+      }
+    );
+    const sliceSegments = parseBatchDialogueSliceResponse(res, slice.cues, providerUsed);
+    returnedSegments.push(...sliceSegments);
+  }
+  return returnedSegments;
+}
+
+function resolveMatchedBatchText(rawItem) {
+  if (!rawItem || typeof rawItem !== "object") return "";
+  return String(rawItem.khmerText ?? rawItem.khmerTranslatedText ?? rawItem.khmer ?? rawItem.textKh ?? "").trim();
+}
+
+function isHardBatchVerifierFailure(check, text) {
+  if (!text) return true;
+  if (FORBIDDEN_DIALOGUE_SCRIPT_RE.test(text)) return true;
+  if (!check || check.ok) return false;
+  return check.issues.some((code) => code !== "OVER_DURATION_BUDGET");
+}
+
+function applyBatchDialogueVerification(entries, matchedList, effectiveGenre) {
+  const accepted = new Map();
+  const pendingRepair = [];
+  for (let idx = 0; idx < entries.length; idx++) {
+    const entry = entries[idx];
+    const text = resolveMatchedBatchText(matchedList[idx]);
+    const check = verifyDialogue(entry.cue, text, { genre: effectiveGenre });
+    if (check.ok) {
+      accepted.set(entry.globalIdx, { text, check });
+    } else {
+      pendingRepair.push({ ...entry, prevText: text, prevCheck: check });
+    }
+  }
+  return { accepted, pendingRepair };
+}
+
 async function retranslateBatchDialogues(segments, customApiKey = null, options = {}) {
   if (!Array.isArray(segments) || segments.length === 0) return segments;
   if (options.smartReview === true) return reviewCompactDialogues(segments, customApiKey, options);
 
   const resolvedTextAi = resolveTextAiClientAndModels(customApiKey, options);
+  const providerUsed = resolvedTextAi.providerUsed;
   let ai = options.aiClient || null;
   let modelToUse = resolvedTextAi.modelToUse;
   let resolvedFallbackModels = resolvedTextAi.fallbackModels;
-  // Step 1 translation (Gemini, no explicit fallback list): strong Flash first, Flash-Lite LAST as
-  // fallback only. The explicit request model or the UI "Use First" pin (preferredModel) goes first.
-  const isStep1GeminiDefault = resolvedTextAi.providerUsed !== 'openai' && !options.fallbackModels;
+  const isStep1GeminiDefault = providerUsed === "gemini" && !options.fallbackModels;
   if (isStep1GeminiDefault) {
-    const reqModel = String(options.modelName || '').trim();
+    const reqModel = String(options.modelName || "").trim();
     const pin = isUsableDubbingModel(reqModel) ? reqModel : geminiQuotaTracker.getPreferredPrimaryModel(null);
     resolvedFallbackModels = orderStep1TranslationModels(pin);
     modelToUse = resolvedFallbackModels[0];
   }
 
-  const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : 25;
+  const defaultBatchSize = providerUsed === "muse4ai" ? 18 : 25;
+  const BATCH_SIZE = Number.isInteger(options.batchSize) && options.batchSize > 0 ? options.batchSize : defaultBatchSize;
   const effectiveSeriesGlossary = {
     ...(options.seriesGlossary && typeof options.seriesGlossary === "object" ? options.seriesGlossary : {}),
     ...(Array.isArray(options.relationships) && options.relationships.length > 0
@@ -1889,331 +1937,170 @@ async function retranslateBatchDialogues(segments, customApiKey = null, options 
         }
       : {}),
   };
-  const effectiveCastRegistry = Array.isArray(options.castRegistry) ? options.castRegistry : [];
+  const effectiveCastRegistry = Array.isArray(options.castRegistry)
+    ? options.castRegistry
+    : Object.values(options.castRegistry || {});
   const episodeRelCtx = inferEpisodeRelationshipContext(segments, {
     seriesGlossary: effectiveSeriesGlossary,
     castRegistry: effectiveCastRegistry,
   });
   const enrichedSourceSegments = episodeRelCtx.enrichedSegments;
   const updatedSegments = enrichedSourceSegments.map((s) => ({ ...s }));
-  const translationStyle = options.style || options.translationStyle || 'compact';
-  const isCompact = translationStyle === 'compact';
+  const translationStyle = options.style || options.translationStyle || "compact";
+  const sampleText = enrichedSourceSegments.slice(0, 40)
+    .map((s) => String(s.originalChineseText || s.chineseText || s.originalText || "").trim())
+    .join(" ");
+  const effectiveGenre = resolveDialogueEffectiveGenre(options.genre, sampleText, options.userDirection || "");
+  const promptCtx = dialoguePromptContext(enrichedSourceSegments, {
+    seriesGlossary: effectiveSeriesGlossary,
+    castRegistry: effectiveCastRegistry,
+    effectiveGenre,
+    genreGuidelines: getGenrePromptGuidelines(effectiveGenre),
+    relationshipSummary: episodeRelCtx.promptSummary || "",
+    userDirection: options.userDirection || "",
+  });
+  const timeoutMs = options.timeoutMs ?? (providerUsed === "muse4ai" ? 60000 : 45000);
   const completedIds = new Set();
-
-  let glossaryCharacterBlock = "";
-  if (Array.isArray(effectiveSeriesGlossary.characters) && effectiveSeriesGlossary.characters.length > 0) {
-    const charNames = effectiveSeriesGlossary.characters
-      .slice(0, 30)
-      .map((c) => {
-        const cn = String(c?.chineseName || c?.chineseAlias || "").trim();
-        const py = String(c?.pinyinName || c?.name || c?.speakerName || "").trim();
-        if (!py) return null;
-        return cn ? `${cn} -> "${py}"` : `"${py}"`;
-      })
-      .filter(Boolean);
-    if (charNames.length > 0) {
-      glossaryCharacterBlock += `\n[SERIES CHARACTER GLOSSARY]: ${charNames.join(", ")}`;
-    }
-  }
-  if (Array.isArray(effectiveSeriesGlossary.terms) && effectiveSeriesGlossary.terms.length > 0) {
-    const terms = effectiveSeriesGlossary.terms
-      .slice(0, 30)
-      .map((t) => `${t.term || t.key}${t.khmer ? ` -> "${t.khmer}"` : ""}`)
-      .filter(Boolean);
-    if (terms.length > 0) {
-      glossaryCharacterBlock += `\n[SERIES TERMS GLOSSARY]: ${terms.join(", ")}`;
-    }
-  }
 
   for (let i = 0; i < enrichedSourceSegments.length; i += BATCH_SIZE) {
     const batch = enrichedSourceSegments.slice(i, i + BATCH_SIZE);
-    batch.forEach((s, idx) => {
-      if (!shouldSkipNonSpeechTts(s)) return;
-      updatedSegments[i + idx] = {
-        ...s,
-        textKh: '',
-        khmerTranslatedText: '',
-        khmerText: '',
-        khmer: '',
-        skipTts: true,
-        skipTTS: true,
-        keepOriginal: true,
-        translationStyle,
-        audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
-      };
-      completedIds.add(String(s.id));
-    });
-    const inputLines = batch.map((s, idx) => {
-      if (shouldSkipNonSpeechTts(s)) return null;
+    const batchNum = Math.floor(i / BATCH_SIZE) + 1;
+    const entries = [];
+
+    for (let idx = 0; idx < batch.length; idx++) {
+      const s = batch[idx];
       const globalIdx = i + idx;
-      const prevSeg = globalIdx > 0 ? enrichedSourceSegments[globalIdx - 1] : null;
-      const nextSeg = globalIdx + 1 < enrichedSourceSegments.length ? enrichedSourceSegments[globalIdx + 1] : null;
-      const prevWindow = enrichedSourceSegments
-        .slice(Math.max(0, globalIdx - 5), globalIdx)
-        .map((p, wIdx) => {
-          const txt = String(p.originalChineseText || p.chineseText || p.originalText || p.spokenAudioText || '').trim();
-          if (!txt) return null;
-          const spk = p.speaker || p.speakerName || 'តួអង្គ';
-          return `[#${Math.max(0, globalIdx - 5) + wIdx + 1} ${spk}] ${txt}`;
-        })
-        .filter(Boolean);
-      const nextWindow = enrichedSourceSegments
-        .slice(globalIdx + 1, Math.min(enrichedSourceSegments.length, globalIdx + 6))
-        .map((n, wIdx) => {
-          const txt = String(n.originalChineseText || n.chineseText || n.originalText || n.spokenAudioText || '').trim();
-          if (!txt) return null;
-          const spk = n.speaker || n.speakerName || 'តួអង្គ';
-          return `[#${globalIdx + 2 + wIdx} ${spk}] ${txt}`;
-        })
-        .filter(Boolean);
-      const rawDur = typeof s.duration === 'number' && s.duration > 0
-        ? s.duration
-        : parseFloat(Math.max(0.6, (s.endSec || 0) - (s.startSec || 0)).toFixed(2));
-      const reliableSpeechDur = Number.isFinite(s.speechDuration) && s.speechDuration > 0
-        ? s.speechDuration
-        : null;
-      const effectiveDur = reliableSpeechDur || Math.min(rawDur, 4.5);
+      if (shouldSkipNonSpeechTts(s)) {
+        updatedSegments[globalIdx] = {
+          ...s,
+          textKh: "",
+          khmerTranslatedText: "",
+          khmerText: "",
+          khmer: "",
+          skipTts: true,
+          skipTTS: true,
+          keepOriginal: true,
+          translationStyle,
+          translationPromptVersion: DIALOGUE_PROMPT_VERSION,
+          audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
+        };
+        completedIds.add(String(s.id));
+        continue;
+      }
+      const effectiveDur = getSegmentEffectiveDuration(enrichedSourceSegments, globalIdx);
+      const cue = buildDialogueCue(enrichedSourceSegments, globalIdx, effectiveDur, { id: s.id }, effectiveSeriesGlossary);
+      if (!cue.sourceChineseToTranslate) continue;
+      const nonSpeech = verifyDialogue(cue, "", { genre: effectiveGenre });
+      if (nonSpeech.keepOriginal && nonSpeech.skipTts) {
+        updatedSegments[globalIdx] = {
+          ...s,
+          textKh: "",
+          khmerTranslatedText: "",
+          khmerText: "",
+          khmer: "",
+          skipTts: true,
+          skipTTS: true,
+          keepOriginal: true,
+          translationStyle,
+          translationPromptVersion: DIALOGUE_PROMPT_VERSION,
+          audioOutdated: Boolean(s.audioPath || s.audioUrl || s.audioFile || s.audioOutdated),
+        };
+        completedIds.add(String(s.id));
+        continue;
+      }
+      entries.push({ globalIdx, seg: s, cue });
+    }
 
-      const segmentChinese = String(s.originalChineseText || s.chineseText || s.originalText || s.original || '').trim();
-      const audioTranscript = String(s.spokenAudioText || '').trim();
-      const targetToTranslate = segmentChinese || audioTranscript;
-
-      const prevChinese = prevSeg ? String(prevSeg.originalChineseText || prevSeg.chineseText || prevSeg.originalText || prevSeg.spokenAudioText || '').trim() : '';
-      const nextChinese = nextSeg ? String(nextSeg.originalChineseText || nextSeg.chineseText || nextSeg.originalText || nextSeg.spokenAudioText || '').trim() : '';
-
-      return {
-        id: s.id,
-        ...(s.sourceCueId ? { sourceCueId: s.sourceCueId } : {}),
-        sourceChinese: targetToTranslate,
-        existingKhmer: s.khmerTranslatedText || s.khmerText || s.khmer || "",
-        speaker: s.speaker || s.speakerName || "តួអង្គ",
-        verifiedSpeakerGender: verifiedDialogueGender(s) || 'unknown',
-        ...(s.addresseeId ? { addresseeId: s.addresseeId } : {}),
-        ...(s.addressee ? { addressee: s.addressee } : {}),
-        ...(s.relationshipType ? { relationshipType: s.relationshipType } : {}),
-        ...(s.pronounPair ? { pronounPair: s.pronounPair } : {}),
-        ...(s.listenerVisualHint ? { listenerVisualHint: s.listenerVisualHint } : {}),
-        ...(s.sceneRelationHint ? { sceneRelationHint: s.sceneRelationHint } : {}),
-        durationSec: parseFloat(effectiveDur.toFixed(2)),
-        hardMaxKhmerChars: computeHardKhmerCharBudget(effectiveDur),
-        ...(prevChinese ? { prevDialogueContextOnly: prevChinese } : {}),
-        ...(nextChinese ? { nextDialogueContextOnly: nextChinese } : {}),
-        ...(prevWindow.length > 0 ? { prevContextWindow: prevWindow } : {}),
-        ...(nextWindow.length > 0 ? { nextContextWindow: nextWindow } : {}),
-      };
-    }).filter(item => Boolean(item?.sourceChinese.trim()));
-
-    if (inputLines.length === 0) continue;
+    if (entries.length === 0) continue;
     ai ||= resolvedTextAi.ai;
 
-    const batchPrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : `${DRAMA_DUBBING_SYSTEM_PROMPT}\n\nYou are an expert Chinese-to-Khmer movie dubbing and subtitle translator. Translate the following Chinese dialogue into live natural spoken Khmer.\n\n${EXPRESSIVE_KHMER_DUBBING_RULES}`}
-${glossaryCharacterBlock}
-${episodeRelCtx.promptSummary ? `\n${episodeRelCtx.promptSummary}\n` : ""}
-${SOURCE_NAME_WINS_RULE}
-
-${KHMER_PRONOUN_MATRIX_RULES}
-
-${KHMER_SEMANTIC_FIDELITY_RULES}
-
-## Input Cues (Context fields prevContextWindow/nextContextWindow/prevDialogueContextOnly/nextDialogueContextOnly are for reference only — never merge neighboring dialogue into a cue)
-${JSON.stringify(inputLines, null, 2)}
-
-## Required JSON Output Format
-Return a JSON Array with the exact same ${inputLines.length} items, preserving each "id" and "sourceCueId" (if present) 1:1 in the same order. Respect any per-cue "addressee", "relationshipType", and "pronounPair" when choosing Khmer pronouns:
-[
-  {
-    "id": 1,
-    "sourceCueId": "cue_1",
-    "khmerText": "អត្ថបទខ្មែរ"
-  }
-]`;
-
     try {
-      const { response: res, modelUsed } = await generateContentWithModelFallback(
+      const batchCues = entries.map((e) => e.cue);
+      const returnedPass1 = await runSharedDialogueBatchSlices({
         ai,
         modelToUse,
-        () => ({
-          contents: [batchPrompt],
-          config: {
-            systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator. Follow ALL rules, examples, and the JSON schema provided in the prompt strictly. Return valid JSON only.",
-            temperature: 0.2,
-            responseMimeType: "application/json",
-          },
-        }),
-        {
-          models: resolvedFallbackModels,
-          logTag: "retranslateBatchDialogues",
-          timeoutMs: options.timeoutMs ?? 45000,
-          liteLast: isStep1GeminiDefault,
-        }
-      );
-      console.log(`[Step1 Translate] batch ${Math.floor(i / BATCH_SIZE) + 1} translated by model: ${modelUsed}`);
+        resolvedFallbackModels,
+        providerUsed,
+        request: { ...promptCtx, dialoguePayload: batchCues, batchNum },
+        label: `retranslate_batch_${batchNum}`,
+        modeLabel: "batch",
+        timeoutMs,
+        isStep1GeminiDefault,
+      });
+      const matchedPass1 = resolveBatchTranslationMatches(returnedPass1, batchCues);
+      const { accepted, pendingRepair } = applyBatchDialogueVerification(entries, matchedPass1, effectiveGenre);
 
-      const rawText = typeof res?.text === "function" ? res.text() : (res?.text || "");
-      const parsed = safeParseOrRepairJson(rawText);
-
-      let validatedById;
-      try {
-        validatedById = validateCompactBatchOutput(inputLines, parsed, { genre: options.genre || "" });
-      } catch (valErr) {
-        const isRecoverableScriptLeak =
-          Array.isArray(parsed) &&
-          parsed.length === inputLines.length &&
-          /non-Khmer script detected|empty khmerText|quality check failed/i.test(String(valErr?.message || ""));
-
-        if (!isRecoverableScriptLeak) {
-          throw valErr;
-        }
-
-        // Isolate only the offending cue(s) and perform ONE strict pure-Khmer retry while preserving valid cues
-        const parsedById = new Map();
-        for (const item of parsed) {
-          if (item && item.id !== undefined && item.id !== null) {
-            parsedById.set(String(item.id), item);
-          }
-        }
-        // Do not let a quality rescue hide duplicate or unexpected response IDs.
-        if (parsedById.size !== inputLines.length || inputLines.some((inp) => !parsedById.has(String(inp.id)))) {
-          throw valErr;
-        }
-        const validMap = new Map();
-        const offendingInputs = [];
-        for (const inp of inputLines) {
-          const idKey = String(inp.id);
-          const outItem = parsedById.get(idKey);
-          const kh = typeof outItem?.khmerText === "string" ? outItem.khmerText.trim() : "";
-          const qRes = kh ? validateKhmerTranslationQuality(kh, inp.sourceChinese, inp) : { valid: false, code: "EMPTY_KHMER", reason: "Empty khmerText" };
-          const itemBookish = kh
-            ? detectBookishKhmerIssues(kh, { genre: options.genre || "", isRecap: false, durationSec: inp.durationSec })
-            : { totalHard: 0 };
-          if (
-            outItem &&
-            kh &&
-            !FORBIDDEN_DIALOGUE_SCRIPT_RE.test(kh) &&
-            qRes.valid &&
-            itemBookish.totalHard === 0 &&
-            (!inp.sourceCueId || outItem.sourceCueId === undefined || outItem.sourceCueId === null || String(outItem.sourceCueId) === String(inp.sourceCueId))
-          ) {
-            validMap.set(idKey, kh);
-          } else {
-            const reasons = [];
-            if (!kh) {
-              reasons.push("EMPTY_KHMER: Output was empty");
-            } else {
-              if (/[\u0E00-\u0E7F\u0E80-\u0EFF]/u.test(kh)) {
-                reasons.push("THAI_LAO_LEAK: Remove EVERY Thai/Lao character and rewrite 100% in Khmer script");
-              }
-              if (/[\u4E00-\u9FFF\u3400-\u4DBF]/u.test(kh)) {
-                reasons.push("HANZI_LEAK: Remove EVERY Chinese character and translate 100% into Khmer");
-              }
-              if (!qRes.valid) {
-                reasons.push(`${qRes.code || "QUALITY_FAIL"}: ${qRes.reason || "Invalid Khmer translation"}`);
-              }
-              if (itemBookish.totalHard > 0) {
-                reasons.push(`BOOKISH_KHMER: ${formatBookishRepairFeedback(itemBookish)}`);
-              }
-            }
-            const rejectedReason = reasons.join(" | ") || "INVALID_OUTPUT: Rewrite cleanly in live spoken Khmer";
-            offendingInputs.push({
-              ...inp,
-              _rejectedAttempt: kh,
-              previousRejectedOutput: kh,
-              rejectedReason,
-              ...(itemBookish.totalHard > 0 ? { bookishIssueHint: `BOOKISH_KHMER: ${formatBookishRepairFeedback(itemBookish)}` } : {}),
-            });
-          }
-        }
-
-        if (offendingInputs.length === 0) {
-          throw valErr;
-        }
-
-        console.warn(
-          `[GeminiService] ⚠️ Compact batch had ${offendingInputs.length}/${inputLines.length} cue(s) with non-Khmer/empty output (${offendingInputs.map((x) => `#${x.id}="${String(x._rejectedAttempt || "").slice(0, 40)}"`).join(", ")}). Retrying offending cue(s) in strict Khmer-only mode...`
-        );
-
-        const rescueLines = offendingInputs.map(({ _rejectedAttempt, ...rest }) => rest);
-        const rescuePrompt = `${isCompact ? COMPACT_DUBBING_PROMPT_HEADER : KHMER_DUBBING_BASE_SYSTEM_PROMPT}
-
-## STRICT CORRECTION REQUIRED
-Your previous translation failed a quality check. Fix EVERY cue below using its "rejectedReason" and NEVER repeat its "previousRejectedOutput" (empty, placeholder, bookish/written Khmer, trailing ឬ?, គឺ...តើ, ellipsis ... / …, mid-dialogue ។, incorrect idiom, malformed numeric fragment, or forbidden script). Re-translate from the original source, preserving all meaning in live spoken compact Khmer.
-${SOURCE_NAME_WINS_RULE}
-You MUST rewrite EVERY cue below in natural Khmer script (Unicode U+1780–U+17FF + punctuation/digits), allowing ONLY whitelisted English Brand/Tech terms (WeChat, TikTok, WiFi, VIP, CEO, App, Live, QR, Facebook, YouTube, Telegram) and capitalized Spaced Hanyu Pinyin character names (e.g. Lin Feng, Xiao Chuan, Zhang Jingjing).
-- Translate honorifics/titles into Khmer (e.g. 林总 -> លោកប្រធាន Lin, 地下停车场 -> ចំណតឡានក្រោមដី).
-- ZERO Chinese characters, ZERO Thai/Lao characters, ZERO general English sentences (translate/transliterate foreign phrases/titles into Khmer!), ZERO Romanized Khmer (e.g. soursdey, Koman).
-
-## Input Cues to Fix (${rescueLines.length} cue(s))
-${JSON.stringify(rescueLines, null, 2)}
-
-Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), preserving each "id" and "sourceCueId" (if present):
-[
-  {
-    "id": ${JSON.stringify(rescueLines[0].id)},${rescueLines[0].sourceCueId ? `\n    "sourceCueId": ${JSON.stringify(rescueLines[0].sourceCueId)},` : ""}
-    "khmerText": "អត្ថបទខ្មែរសុទ្ធ ១០០%"
-  }
-]`;
-
-        const { response: rescueRes } = await generateContentWithModelFallback(
+      if (pendingRepair.length > 0) {
+        const repairCues = pendingRepair.map((r) => ({
+          ...r.cue,
+          ...(r.prevText ? { currentKhmer: r.prevText } : {}),
+        }));
+        const repairReasons = pendingRepair.map((r) => `#${r.cue.index}: ${r.prevCheck.reason || "EMPTY_TRANSLATION"}`);
+        const returnedRepair = await runSharedDialogueBatchSlices({
           ai,
           modelToUse,
-          () => ({
-            contents: [rescuePrompt],
-            config: {
-              systemInstruction: "You are a professional Chinese-to-Khmer drama dubbing translator performing a strict error-repair pass. Follow ALL rules, rejectedReason hints, and the JSON schema in the prompt. Return valid JSON only.",
-              temperature: 0.1,
-              responseMimeType: "application/json",
-            },
-          }),
-          {
-            models: resolvedFallbackModels,
-            logTag: "retranslateBatchDialogues:khmerRescue",
-            timeoutMs: options.timeoutMs ?? 45000,
-            liteLast: isStep1GeminiDefault,
-          }
-        );
+          resolvedFallbackModels,
+          providerUsed,
+          request: {
+            ...promptCtx,
+            dialoguePayload: repairCues,
+            batchNum,
+            isRetry: true,
+            repairReasons,
+          },
+          label: `retranslate_repair_${batchNum}`,
+          modeLabel: "batch_repair",
+          timeoutMs,
+          isStep1GeminiDefault,
+        });
+        const matchedRepair = resolveBatchTranslationMatches(returnedRepair, repairCues);
 
-        const rescueRaw = typeof rescueRes?.text === "function" ? rescueRes.text() : (rescueRes?.text || "");
-        const rescueParsed = safeParseOrRepairJson(rescueRaw);
-        const rescuedMap = validateCompactBatchOutput(rescueLines, rescueParsed, { genre: options.genre || "" });
-        for (const [k, v] of rescuedMap.entries()) {
-          validMap.set(k, v);
+        for (let rIdx = 0; rIdx < pendingRepair.length; rIdx++) {
+          const item = pendingRepair[rIdx];
+          const repairedText = resolveMatchedBatchText(matchedRepair[rIdx]);
+          const repairedCheck = verifyDialogue(item.cue, repairedText, { genre: effectiveGenre });
+          if (repairedCheck.ok) {
+            accepted.set(item.globalIdx, { text: repairedText, check: repairedCheck });
+            continue;
+          }
+          const keepRepaired = repairedText &&
+            !hasFatalOptionIssues(repairedCheck) &&
+            (hasFatalOptionIssues(item.prevCheck) || repairedCheck.issues.length <= item.prevCheck.issues.length);
+          const chosenText = keepRepaired ? repairedText : item.prevText;
+          const chosenCheck = keepRepaired ? repairedCheck : item.prevCheck;
+          if (!chosenText || isHardBatchVerifierFailure(chosenCheck, chosenText)) {
+            const detail = chosenCheck?.reason || "EMPTY_TRANSLATION";
+            throw new Error(`Invalid batch dialogue output for cue id "${item.seg.id}": ${detail}`);
+          }
+          accepted.set(item.globalIdx, { text: chosenText, check: chosenCheck });
         }
-        validatedById = validMap;
       }
 
-      const parsedMetaById = new Map();
-      if (Array.isArray(parsed)) {
-        for (const item of parsed) {
-          if (item && item.id !== undefined && item.id !== null) {
-            parsedMetaById.set(String(item.id), item);
-          }
+      for (const entry of entries) {
+        const finalRes = accepted.get(entry.globalIdx);
+        if (!finalRes || !finalRes.text) {
+          throw new Error(`Invalid batch dialogue output: missing translation for cue id "${entry.seg.id}"`);
         }
-      }
-
-      for (const inputItem of inputLines) {
-        const idKey = String(inputItem.id);
-        const cleanKhmer = validatedById.get(idKey);
-        const matchIdx = updatedSegments.findIndex((s) => String(s.id) === idKey);
-        if (matchIdx !== -1 && cleanKhmer) {
-          const prevSeg = updatedSegments[matchIdx];
-          const preservedOriginalKhmer = prevSeg.originalKhmerText
-            || prevSeg.khmerTranslatedText
-            || prevSeg.khmerText
-            || prevSeg.khmer
-            || "";
-          updatedSegments[matchIdx] = {
-            ...prevSeg,
-            ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
-            textKh: cleanKhmer,
-            khmerTranslatedText: cleanKhmer,
-            khmerText: cleanKhmer,
-            khmer: cleanKhmer,
-            translationStyle,
-            textStatus: "retranslated",
-            audioOutdated: true,
-          };
-          completedIds.add(idKey);
-        }
+        const prevSeg = updatedSegments[entry.globalIdx];
+        const preservedOriginalKhmer = prevSeg.originalKhmerText ||
+          prevSeg.khmerTranslatedText || prevSeg.khmerText || prevSeg.khmer || "";
+        updatedSegments[entry.globalIdx] = {
+          ...prevSeg,
+          ...(preservedOriginalKhmer ? { originalKhmerText: preservedOriginalKhmer } : {}),
+          textKh: finalRes.text,
+          khmerTranslatedText: finalRes.text,
+          khmerText: finalRes.text,
+          khmer: finalRes.text,
+          translationStyle,
+          translationProvider: providerUsed,
+          translationPromptVersion: DIALOGUE_PROMPT_VERSION,
+          ...(finalRes.check.issues.length
+            ? { translationIssues: finalRes.check.reasons, reviewNeeded: true }
+            : { translationIssues: undefined }),
+          textStatus: "retranslated",
+          audioOutdated: true,
+        };
+        completedIds.add(String(entry.seg.id));
       }
     } catch (batchErr) {
       if (completedIds.size > 0 && batchErr && typeof batchErr === "object") {
@@ -2226,8 +2113,7 @@ Return ONLY a JSON Array with the exact same ${rescueLines.length} item(s), pres
     }
   }
 
-  const evaluatedSegments = detectDuplicateTranslations(updatedSegments);
-  return evaluatedSegments;
+  return detectDuplicateTranslations(updatedSegments);
 }
 
 module.exports = {

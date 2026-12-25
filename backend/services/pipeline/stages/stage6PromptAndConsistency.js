@@ -26,7 +26,10 @@ const {
   NARRATOR_SPEAKER_LABEL,
   NARRATOR_SPEAKER_ID,
 } = require('../../../utils/textEventClassifier');
-const { computeHardKhmerCharBudget } = require('../../../utils/dubbingPromptRules');
+const { computeDialogueBudget } = require('../../dialogueVerifier');
+const { DIALOGUE_PROMPT_VERSION } = require('../../dialoguePrompt');
+
+const DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION = `${KHMER_TRANSLATION_POLICY_VERSION}__${DIALOGUE_PROMPT_VERSION}`;
 
 // Smart Segment-Level Translation Cache (Persists verified Chinese -> Khmer segment translations)
 function getTranslationCacheDir() {
@@ -62,7 +65,7 @@ function getTranslationCacheKey(chineseSource, {
   prevContext = '',
   translationStyle = 'compact',
   durationSec = null,
-  schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
+  schemaVersion = DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION,
 } = {}) {
   const norm = String(chineseSource || '')
     .trim()
@@ -91,12 +94,12 @@ function getTranslationCacheKey(chineseSource, {
 
 function getCachedTranslation(chineseSource, options = {}) {
   if (!chineseSource) return null;
-  const key = getTranslationCacheKey(chineseSource, options);
+  const expectedSchema = options.schemaVersion || DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION;
+  const key = getTranslationCacheKey(chineseSource, { ...options, schemaVersion: expectedSchema });
   const cachePath = path.join(getTranslationCacheDir(), `tr_${key}.json`);
   if (!fs.existsSync(cachePath)) return null;
   try {
     const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
-    const expectedSchema = options.schemaVersion || KHMER_TRANSLATION_POLICY_VERSION;
     const requestedMaxChars = Number(options.maxKhmerChars);
     const requestedMaxFitChars = Number(options.maxFitKhmerChars);
     const effectiveMaxCachedChars =
@@ -136,7 +139,7 @@ function setCachedTranslation(chineseSource, {
   prevContext = '',
   translationStyle = 'compact',
   durationSec = null,
-  schemaVersion = KHMER_TRANSLATION_POLICY_VERSION,
+  schemaVersion = DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION,
 } = {}) {
   if (!chineseSource || !khmerText || isPlaceholderTranslationText(khmerText, chineseSource) || isSuspiciouslyShortKhmerTranslation(chineseSource, khmerText)) return;
   const normRelType = normalizeRelationshipType(relationshipType);
@@ -517,7 +520,7 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
   const shortEnglishDialogueCue = isShortEnglishDialogueCue(origChinese);
   const startSec = Math.max(0, typeof raw.startSec === 'number' ? raw.startSec : 0);
   const endSec = typeof raw.endSec === 'number' ? raw.endSec : startSec + 2.0;
-  const measured = raw.timingSource === 'asr' || raw.timingSource === 'asr_partial';
+  const measured = ['asr', 'asr_partial', 'ocr'].includes(raw.timingSource);
   const dur = parseFloat(Math.max(measured ? 0.1 : 0.6, endSec - startSec).toFixed(2));
   const evidenceSrc = raw.evidenceSource || raw.evidenceType || (mode === 'recap' ? 'cinematic_recap' : 'audio_asr');
   const cleanSpk = cleanKhmerSpokenText(raw.speaker || raw.speakerName) || (mode === 'recap' ? 'អ្នកសម្រាយរឿង' : 'តួអង្គ');
@@ -704,6 +707,8 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     keepOriginal: !shortEnglishDialogueCue && raw.keepOriginal === true,
     rawAudioPath: raw.rawAudioPath || null,
     rawAudioFile: raw.rawAudioFile || null,
+    ...(raw.translationIssues?.length ? { translationIssues: raw.translationIssues } : {}),
+    ...(raw.translationPromptVersion ? { translationPromptVersion: raw.translationPromptVersion } : {}),
     translationWarning: raw.translationWarning || null,
     translationStatus: shortEnglishDialogueCue && raw.translationStatus === 'skipped_non_speech'
       ? (khmerText ? 'translated' : 'review_needed')
@@ -716,9 +721,10 @@ function createCanonicalSegment(raw = {}, index = 0, mode = 'dialogue') {
     uncertainOcr: Boolean(raw.uncertainOcr || raw.ocrConfidence === 'low'),
     ocrConfidence: raw.ocrConfidence || 'high',
     ocrDisagreement: Boolean(raw.ocrDisagreement),
-    reviewNeeded: Boolean(raw.reviewNeeded || raw.speakerReviewNeeded || raw.uncertainOcr || raw.ocrDisagreement || (!khmerText && (!raw.keepOriginal || shortEnglishDialogueCue)) || raw.translationWarning === 'POTENTIAL_DUPLICATE_TRANSLATION'),
+    reviewNeeded: Boolean(raw.uncertainTiming || raw.reviewNeeded || raw.speakerReviewNeeded || raw.uncertainOcr || raw.ocrDisagreement || (!khmerText && (!raw.keepOriginal || shortEnglishDialogueCue)) || raw.translationWarning === 'POTENTIAL_DUPLICATE_TRANSLATION'),
     ...(raw.ocrOriginalText ? { ocrOriginalText: raw.ocrOriginalText, ocrDisagreement: true } : {}),
-    ...(raw.timingSource ? { timingSource: raw.timingSource, ocrStartSec: raw.ocrStartSec, ocrEndSec: raw.ocrEndSec } : {}),
+    ...(raw.timingSource ? { timingReviewReason: raw.timingReviewReason, asrSpeakerId: raw.asrSpeakerId,
+      timingSource: raw.timingSource, ocrStartSec: raw.ocrStartSec, ocrEndSec: raw.ocrEndSec } : {}),
     uncertainTiming: Boolean(raw.uncertainTiming),
     audioGenerated: false,
     audioOutdated: true,
@@ -756,14 +762,28 @@ function hasManualSpeakerOrVoiceOverride(seg) {
   );
 }
 
-function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOcrMode = false, castRegistry = [], forceRetranslate = false, allowGrandparent = false } = {}) {
+function applyTranslatedSegmentResult(targetSeg, t, segIdxOrLegacy = 0, segIdxArg = undefined, optsArg = {}) {
   if (!targetSeg || !t) return false;
+
+  // Preserve compatibility with both (targetSeg, t, segIdx, options) and legacy 5-arg callers.
+  let segIdx = 0;
+  let options = {};
+  if (typeof segIdxOrLegacy === 'object' && segIdxOrLegacy !== null) {
+    options = segIdxOrLegacy;
+  } else if (typeof segIdxArg === 'object' && segIdxArg !== null) {
+    segIdx = Number.isInteger(segIdxOrLegacy) ? segIdxOrLegacy : 0;
+    options = segIdxArg;
+  } else {
+    segIdx = Number.isInteger(segIdxArg) ? segIdxArg : (Number.isInteger(segIdxOrLegacy) ? segIdxOrLegacy : 0);
+    options = (optsArg && typeof optsArg === 'object') ? optsArg : {};
+  }
+  const { isFastOcrMode = false, castRegistry = [], forceRetranslate = false } = options;
 
   const targetChinese = String(targetSeg.originalChineseText || targetSeg.chineseText || targetSeg.originalText || '').trim();
   const candidateKhmerRaw = t.khmerText || t.khmerTranslatedText || t.khmer || t.khmer_dialogue || '';
   const rawTranslated = cleanKhmerDialogueText(candidateKhmerRaw);
   const usableTranslated = isPlaceholderTranslationText(rawTranslated, targetChinese, targetSeg) ? '' : rawTranslated;
-  const condensed = usableTranslated ? condenseKhmerDialogue(usableTranslated, maxWords) : '';
+  const condensed = usableTranslated ? condenseKhmerDialogue(usableTranslated) : '';
   const finalTranslated = !isPlaceholderTranslationText(condensed, targetChinese, targetSeg)
     ? condensed
     : (!isPlaceholderTranslationText(usableTranslated, targetChinese, targetSeg) ? usableTranslated : '');
@@ -967,7 +987,7 @@ function applyTranslatedSegmentResult(targetSeg, t, maxWords, segIdx, { isFastOc
     targetSeg.gender = vMeta.gender;
     targetSeg.speakerGender = vMeta.speakerGender;
     targetSeg.unverifiedSpeaker = cleanSpk === 'តួអង្គ' || cleanSpk.toLowerCase() === 'speaker' || targetSeg.voiceGender === 'unknown';
-    targetSeg.speakerId = buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
+    targetSeg.speakerId = targetSeg.speakerId || buildSafeSpeakerId(cleanSpk, targetSeg.voiceGender, segIdx);
   } else {
     targetSeg.voiceLabel = targetSeg.voiceLabel || vMeta.voiceLabel;
     targetSeg.avatar = targetSeg.avatar || vMeta.avatar;
@@ -1760,8 +1780,7 @@ function applyBatchTranslations({
     const targetSeg = dialogueList[gIdx];
     if (!targetSeg) continue;
     if (t) {
-      const maxWords = dialoguePayload[i]?.maxKhmerWords || 10;
-      const ok = applyTranslatedSegmentResult(targetSeg, t, maxWords, gIdx, {
+      const ok = applyTranslatedSegmentResult(targetSeg, t, gIdx, {
         isFastOcrMode,
         castRegistry,
         allowGrandparent,
@@ -1836,9 +1855,8 @@ function getSegmentEffectiveDuration(dialogueList = [], globalIdx = 0) {
   const s = Array.isArray(dialogueList) ? dialogueList[globalIdx] : null;
   if (!s) return 1.5;
   const nextSeg = Array.isArray(dialogueList) ? dialogueList[globalIdx + 1] : null;
-  const rawDur = typeof s.duration === 'number' && Number.isFinite(s.duration) && s.duration > 0
-    ? s.duration
-    : parseFloat(Math.max(0.4, (Number(s.endSec) || 0) - (Number(s.startSec) || 0)).toFixed(2));
+  const timed = Number(s.endSec) - Number(s.startSec);
+  const rawDur = timed > 0 ? timed : (Number(s.duration) || Number(s.durationSec) || 1.5);
   const startSec = Number(s.startSec) || 0;
   const slotUntilNext = (nextSeg && typeof nextSeg.startSec === 'number' && nextSeg.startSec > startSec)
     ? parseFloat((nextSeg.startSec - startSec).toFixed(2))
@@ -1846,26 +1864,12 @@ function getSegmentEffectiveDuration(dialogueList = [], globalIdx = 0) {
   const reliableSpeechDur = Number.isFinite(s.speechDuration) && s.speechDuration > 0
     ? s.speechDuration
     : null;
-  return Math.min(rawDur, slotUntilNext, reliableSpeechDur || rawDur, 4.5);
+  return Number(Math.min(rawDur, slotUntilNext, reliableSpeechDur || rawDur).toFixed(3));
 }
 
-/**
- * Compute realistic Khmer dubbing word & character budget from available slot duration.
- * - maxKhmerChars / hardMaxKhmerChars: prompt target from Rule 5 (~13 ch/s, [6, 78]) for ~1.0x pacing
- * - maxFitKhmerChars: empirical Edge TTS ceiling at <=1.25x speed for auto-shorten retry/review
- */
 function computeKhmerSlotBudget(durationSec = 1.5) {
-  const safeDur = Math.max(0.4, Math.min(4.5, Number(durationSec) || 1.5));
-  const maxKhmerWords = Math.min(14, Math.max(2, Math.ceil(safeDur * 2.5)));
-  const maxKhmerChars = computeHardKhmerCharBudget(safeDur);
-  const maxFitKhmerChars = computeMaxFitKhmerChars(safeDur);
-  return {
-    durationSec: parseFloat(safeDur.toFixed(2)),
-    maxKhmerWords,
-    maxKhmerChars,
-    hardMaxKhmerChars: maxKhmerChars,
-    maxFitKhmerChars,
-  };
+  const budget = computeDialogueBudget(durationSec);
+  return { ...budget, hardMaxKhmerChars: budget.maxKhmerChars, maxFitKhmerChars: budget.maxKhmerChars };
 }
 
 function buildRetrySegmentPayload(dialogueList, globalIdx) {
@@ -1885,7 +1889,6 @@ function buildRetrySegmentPayload(dialogueList, globalIdx) {
     ...(prevChinese ? { prevContext: prevChinese } : {}),
     ...(nextChinese ? { nextContext: nextChinese } : {}),
     durationSec: budget.durationSec,
-    maxKhmerWords: budget.maxKhmerWords,
     maxKhmerChars: budget.maxKhmerChars,
     hardMaxKhmerChars: budget.hardMaxKhmerChars,
     maxFitKhmerChars: budget.maxFitKhmerChars,
@@ -1990,7 +1993,7 @@ function extractSingleLineRescueCandidate(parsed, expectedItem) {
  * @returns {Promise<{ mode: string, genre: string, detectedGenre: string, summary: string, scriptSegments: Array, translationReport?: object }>}
  */
 
-function condenseKhmerDialogue(khmerText = '', _targetWordLimit = 0) {
+function condenseKhmerDialogue(khmerText = '') {
   if (!khmerText || typeof khmerText !== 'string') return khmerText;
   // Keep the compatibility API, but never delete lexical content to meet a timing budget.
   // Phrases such as "កុំបារម្ភអី" and "ទាល់តែសោះ" can carry essential meaning.
@@ -1998,6 +2001,7 @@ function condenseKhmerDialogue(khmerText = '', _targetWordLimit = 0) {
 }
 
 module.exports = {
+  DEFAULT_TRANSLATION_CACHE_SCHEMA_VERSION,
   getTranslationCacheDir,
   getCueDurationBucket,
   getTranslationCacheKey,

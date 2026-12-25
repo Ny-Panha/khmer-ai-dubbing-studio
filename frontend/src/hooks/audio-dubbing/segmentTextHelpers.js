@@ -145,11 +145,3 @@ export function buildTranslatedSegment(baseSeg, bestText) {
   }
   return nextSeg;
 }
-
-export function resolveTranslateDurationSec(targetSeg) {
-  const explicitDur = Number(targetSeg.duration);
-  if (explicitDur > 0) return explicitDur;
-  const rawStart = Number(targetSeg.startSec ?? targetSeg.startTime ?? 0);
-  const rawEnd = Number(targetSeg.endSec ?? targetSeg.endTime ?? 0);
-  return rawEnd > rawStart ? Number((rawEnd - rawStart).toFixed(2)) : undefined;
-}

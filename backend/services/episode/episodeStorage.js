@@ -12,6 +12,8 @@ const {
   sanitizeProjectName,
   buildSeriesCacheKey,
   getSeriesLockKey,
+  isEpisodeVoiceActive,
+  hasAnyActiveEpisodeVoice,
 } = require('./episodeLocking');
 const { buildEpisodeManifest } = require('./episodeSummary');
 const {
@@ -103,7 +105,9 @@ function hydrateLoadedSeriesEpisodes(sanitized, rawData, cleanSeries, seriesDir,
       : Number(rawEp?.scriptData?.totalSegments || 0);
     const hydratedSegmentCount = Array.isArray(ep.scriptData?.segments) ? ep.scriptData.segments.length : 0;
     if (rawSegmentCount !== hydratedSegmentCount) needsSave = true;
-    if (applySafeDiskHydration(ep, cleanSeries, seriesDir, projectsDir)) needsSave = true;
+    if (!isEpisodeVoiceActive(cleanSeries, ep.id) && applySafeDiskHydration(ep, cleanSeries, seriesDir, projectsDir)) {
+      needsSave = true;
+    }
   }
   return needsSave;
 }
@@ -256,7 +260,7 @@ function getSeriesMetadata(seriesId, options = {}) {
       const needsSave = !options.skipHydration &&
         hydrateLoadedSeriesEpisodes(sanitized, data, cleanSeries, seriesDir, projectsDir);
 
-      if (needsSave && !seriesCreationLocks.has(lockKey)) {
+      if (needsSave && !seriesCreationLocks.has(lockKey) && !hasAnyActiveEpisodeVoice(cleanSeries)) {
         if (tryOpportunisticSaveSync(sanitized, metaPath, stat, options, projectsDir, cacheKey)) {
           return sanitized;
         }

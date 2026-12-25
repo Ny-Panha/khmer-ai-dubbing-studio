@@ -365,6 +365,7 @@ async function persistEpisodeScriptData({
   seriesDetectedGenre = null,
   seriesSpeakerMap = null,
   fillMissingMergeInfo = null,
+  overwriteEditedClips = false,
   jobId = null,
   projectsDir = getProjectsDir(),
   _afterWriteHook = null,
@@ -417,8 +418,22 @@ async function persistEpisodeScriptData({
     }
 
     const targetEp = await readEpisodeFromManifestAsync(cleanSeries, targetManifestEp, { projectsDir });
+    const allowOverwriteEditedClips = Boolean(overwriteEditedClips) && !fillMissingMergeInfo;
+    if (scriptData?.subtitleMerge?.windows?.length && !fillMissingMergeInfo) {
+      const { editedMergeConflicts } = require('../../utils/subtitleRuns');
+      const conflicts = editedMergeConflicts(targetEp.scriptData?.segments, scriptData.subtitleMerge.windows);
+      if (conflicts.length) {
+        if (allowOverwriteEditedClips) {
+          console.log(
+            `[Persist] 🔄 Confirmed Step 1 rerun overwriting edited clips #${conflicts.join(', #')} for series=${cleanSeries}, episode=${cleanEpisode}`
+          );
+        } else {
+          throw createNonRetryableError('Step 1 merge would replace edited clips #' + conflicts.join(', #') + '. Existing clips were preserved.');
+        }
+      }
+    }
     // Recheck edits made while a long Script Fast job was running, under the metadata lock.
-    if (generationMode === 'fast_ocr' && scriptData?.step1Timing && !fillMissingMergeInfo &&
+    if (!allowOverwriteEditedClips && generationMode === 'fast_ocr' && scriptData?.step1Timing && !fillMissingMergeInfo &&
         Array.isArray(targetEp.scriptData?.segments)) {
       const { restoreScriptCorrections } = require('../pipeline/fastScriptVoice');
       incomingSegments = restoreScriptCorrections(incomingSegments, targetEp.scriptData.segments);

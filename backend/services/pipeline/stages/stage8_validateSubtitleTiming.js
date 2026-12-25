@@ -162,7 +162,7 @@ async function validateSubtitleTiming({ segments = [], sourceCues = null, durati
     const dynamicMinDur = availableSlot > 0.35 ? Math.min(availableSlot, readingTime) : Math.max(0.20, availableSlot);
 
     // A short measured utterance is valid even when the translation needs longer to read.
-    if (raw.timingSource !== 'asr' && raw.timingSource !== 'asr_partial' && rawDur < dynamicMinDur) {
+    if (!['asr', 'asr_partial', 'ocr'].includes(raw.timingSource) && rawDur < dynamicMinDur) {
       microDurationsCorrected++;
       endSec = parseFloat((startSec + dynamicMinDur).toFixed(2));
       uncertainTiming = true;
@@ -177,7 +177,7 @@ async function validateSubtitleTiming({ segments = [], sourceCues = null, durati
       const isDifferentSpeaker = raw.speakerId && prevSeg?.speakerId && raw.speakerId !== prevSeg.speakerId;
       const isVisualTitle = raw.evidenceType === 'visual_only' || raw.position === 'title_card' || prevSeg?.evidenceType === 'visual_only';
 
-      if (!isDifferentSpeaker && !isVisualTitle && prevSeg) {
+      if (!isDifferentSpeaker && !isVisualTitle && prevSeg && !['asr', 'ocr'].includes(prevSeg.timingSource)) {
         overlapsResolved++;
         const idealPrevEnd = parseFloat((startSec - 0.05).toFixed(2));
         const prevTextStr = (prevSeg.khmerTranslatedText || prevSeg.khmerText || prevSeg.originalChineseText || '').trim();
@@ -254,6 +254,12 @@ async function validateSubtitleTiming({ segments = [], sourceCues = null, durati
       slotDuration = parseFloat(Math.max(0.3, naturalEnd - startSec).toFixed(2));
     }
 
+    // A translated line cannot extend or shorten its already placed speech window.
+    if (['asr','ocr'].includes(raw.timingSource) && raw.sourceEndSec > raw.sourceStartSec) {
+      startSec = raw.sourceStartSec;
+      endSec = raw.sourceEndSec;
+      slotDuration = +(endSec - startSec).toFixed(2);
+    }
     const finalDur = parseFloat((endSec - startSec).toFixed(2));
     prevEndSec = endSec;
 

@@ -265,10 +265,14 @@ function mergeServerSummarySeriesList(prevList, incomingList, options = {}) {
     const mergedOcrRegion = prevOcrAt > srvOcrAt
       ? prevSeries.ocrRegion
       : (Object.prototype.hasOwnProperty.call(srvSeries, 'ocrRegion') ? srvSeries.ocrRegion : prevSeries.ocrRegion);
+    const mergedTranslationProvider = Object.prototype.hasOwnProperty.call(srvSeries, 'translationProvider')
+      ? srvSeries.translationProvider
+      : prevSeries.translationProvider;
 
     return {
       ...srvSeries,
       ...(mergedOcrRegion ? { ocrRegion: mergedOcrRegion } : {}),
+      ...(mergedTranslationProvider ? { translationProvider: mergedTranslationProvider } : {}),
       glossary: mergedGlossary,
       episodes: mergedEpisodes,
     };

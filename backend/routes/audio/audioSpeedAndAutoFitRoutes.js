@@ -41,23 +41,32 @@ async function persistAutoFitRuntimeState(seriesId, episodeId, state) {
 
 function getAutoFitRuntimeState(ep) {
   const state = ep?.autoFitRuntime;
-  if (!state || !["running", "recovering", "completed", "cancelled", "error"].includes(state.status)) return null;
+  if (!state || !["running", "recovering", "completed", "cancelled", "error", "review_needed"].includes(state.status)) return null;
+  const needsReview = state.status === "review_needed" || Boolean(state.reviewNeeded);
+  const completedReview = state.status === "review_needed";
+  const total = Number(state.total ?? ep.scriptData?.segments?.length) || 0;
+  const reviewCues = state.reviewCues || [];
   return {
-    status: state.status === "running" ? "recovering" : state.status,
-    progress: Number(state.progress) || 0,
-    current: Number(state.current) || 0,
-    total: Number(state.total) || 0,
+    status: completedReview ? "completed" : state.status === "running" ? "recovering" : state.status,
+    progress: completedReview ? 100 : Number(state.progress) || 0,
+    current: completedReview ? total : Number(state.current) || 0,
+    total,
     fittedCount: Number(state.fittedCount) || 0,
-    reviewCues: state.reviewCues || [],
-    reviewNeeded: Boolean(state.reviewNeeded),
+    reviewCues,
+    reviewNeeded: needsReview,
     tooLongCount: Number(state.tooLongCount) || 0,
     remainingOverlapsCount: Number(state.remainingOverlapsCount) || 0,
     shortenedCount: Number(state.shortenedCount) || 0,
     message: state.status === "running"
       ? "Auto-Fit ត្រូវបានផ្អាកដោយ backend restart — សូមដំណើរការ Auto-Fit ម្តងទៀត"
-      : (state.message || ""),
+      : (state.message || (needsReview ? formatReviewMessage(reviewCues) : "")),
     logs: [],
   };
+}
+
+function formatReviewMessage(cues) {
+  const details = cues.map(c => "#" + c.id + " " + (c.reasons || []).join("+")).join(", ");
+  return `⚠ Auto-Fit review required: ${details}. Master withheld.`;
 }
 
 function recordAutoFitCancellation(progressKey, seriesId, episodeId, processedCount, totalSegments, fittedCount) {
@@ -97,9 +106,16 @@ async function resolveAutoFitInput(seriesId, episodeId, clientSegments) {
   }
   if (!ep) return { status: 404, error: `Episode not found: ${episodeId}` };
 
-  const segments = Array.isArray(clientSegments) && clientSegments.length > 0
-    ? clientSegments
-    : (ep.scriptData?.segments || []);
+  let segments = ep.scriptData?.segments || [];
+  if (Array.isArray(clientSegments) && clientSegments.length > 0) {
+    // Older editors can omit the retry count. Keep the durable budget for the same cue.
+    const cueKey = (s, i) => String(s.id ?? s.segmentId ?? s._uid ?? i);
+    const stored = new Map(segments.map((s, i) => [cueKey(s, i), s]));
+    segments = clientSegments.map((s, i) => {
+      const attempts = stored.get(cueKey(s, i))?.autoFitReTtsAttempts;
+      return attempts > (Number(s.autoFitReTtsAttempts) || 0) ? { ...s, autoFitReTtsAttempts: attempts } : s;
+    });
+  }
   if (!Array.isArray(segments) || segments.length === 0) {
     return { status: 400, error: "No segments found to auto-fit" };
   }
@@ -132,7 +148,7 @@ async function finalizeAutoFitSuccessResponse(params) {
   const remainingOverlapsCount = Number(placementRes.remainingOverlapsCount) || 0;
   const reviewCues = placementRes.reviewCues;
   const reviewNeeded = reviewCues.length > 0;
-  const reviewMessage = `⚠ Auto-Fit review required: ${reviewCues.map(c => "#" + c.id + " " + c.reasons.join("+")).join(", ")}. Master withheld.`;
+  const reviewMessage = formatReviewMessage(reviewCues);
   const finalLogs = autoFitProgressMap.get(progressKey)?.logs || [];
   const realignSuffix = placementRes.realignedCount > 0 ? ` និងតម្រៀប ${placementRes.realignedCount} ឃ្លា` : "";
   const bulletSuffix = placementRes.realignedCount > 0 ? ` • តម្រៀប ${placementRes.realignedCount} ឃ្លា` : "";
@@ -245,6 +261,9 @@ async function handleAutoFitSpeed(req, res) {
   const { seriesId, episodeId, maxSpeed = MAX_NATURAL_SPEED, targetSegmentIds = null, segments: clientSegments = null } = req.body;
   const cappedMaxSpeed = Math.min(MAX_NATURAL_SPEED, Math.max(1.0, Number(maxSpeed) || MAX_NATURAL_SPEED));
   const progressKey = `${seriesId}:${episodeId}`;
+  if (autoFitAbortMap.has(progressKey)) {
+    return res.status(409).json({ success: false, error: "Auto-Fit is already running for this episode." });
+  }
   const controller = new AbortController();
   const abortState = { get aborted() { return controller.signal.aborted; }, set aborted(value) { if (value) controller.abort(); } };
   const onResClose = () => {
@@ -256,6 +275,8 @@ async function handleAutoFitSpeed(req, res) {
     res.on("close", onResClose);
   }
 
+  // Reserve before reading the retry budget so a double click cannot start two shortening runs.
+  autoFitAbortMap.set(progressKey, abortState);
   try {
     const resolved = await resolveAutoFitInput(seriesId, episodeId, clientSegments);
     if (resolved.error) return res.status(resolved.status).json({ success: false, error: resolved.error });
@@ -263,12 +284,13 @@ async function handleAutoFitSpeed(req, res) {
 
     await initAutoFitProgressState(progressKey, seriesId, episodeId, ep, segments.length);
     const targetSet = Array.isArray(targetSegmentIds) && targetSegmentIds.length > 0 ? new Set(targetSegmentIds.map(String)) : null;
-    autoFitAbortMap.set(progressKey, abortState);
 
     const fitTs = Date.now();
     const resolvedEpisodeId = ep.id || episodeId;
     const { placementRes, shortenedCount } = await fitEpisodeVoiceSlots(segments, {
       seriesId, episodeId: resolvedEpisodeId, cappedMaxSpeed, targetSet, fitTs, progressKey,
+      allowShorten: !req.body.disableAiAutoShorten && !req.body.isZeroGemini &&
+        req.body.autoShortenOverflow !== false && req.body.enableAiAutoShorten !== false,
       totalDuration: resolveEpisodeTotalDuration(req.body, ep), signal: controller.signal,
     });
     const { updatedSegments, syncedFullAudioUrl, masterSyncPending, aborted } = await persistAndSyncAutoFitResult({

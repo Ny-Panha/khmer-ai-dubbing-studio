@@ -3,7 +3,6 @@ const fs = require("fs");
 const path = require("path");
 const { uploadsDir, resolveMediaFile, sanitizeProjectName, sanitizeEpisodeId } = require("../utils/pathUtils");
 const { extractAllGeminiKeys } = require("../services/geminiKeyManager");
-const { extractAllOpenAIKeys, resolveTranslationProvider } = require("../services/openaiClientService");
 const {
   createJob,
   getJob,
@@ -15,6 +14,8 @@ const {
 } = require("../services/pipeline");
 const { productionJobQueue } = require("../services/pipeline/productionJobQueue");
 const {
+  resolveJobTranslationProvider,
+  translationConfigError,
   ensurePipelineWorkerRegistered,
   setTransientJobApiKey,
   clearTransientJobApiKey,
@@ -267,8 +268,14 @@ router.post("/generate", async (req, res) => {
         ? GENERATION_MODES.MODE_B_RECAP
         : (generationMode === 'fast_ocr' ? GENERATION_MODES.FAST_OCR : rawMode));
 
-    const isForce = req.body.force === true || req.body.force === 'true' || req.body.confirmed === true || req.body.confirmed === 'true';
+    const isConfirmed = req.body.confirmed === true || req.body.confirmed === 'true';
+    const isForce = req.body.force === true || req.body.force === 'true' || isConfirmed;
     const isFillMissing = req.body.fillMissing === true || req.body.fillMissing === 'true';
+    const overwriteEditedClips = !isFillMissing && isForce && (
+      req.body.overwriteEditedClips !== undefined
+        ? (req.body.overwriteEditedClips === true || req.body.overwriteEditedClips === 'true')
+        : true
+    );
     const isAutoDeduplicate = req.body.autoDeduplicate !== undefined
       ? (req.body.autoDeduplicate === true || req.body.autoDeduplicate === 'true')
       : isFillMissing;
@@ -371,17 +378,9 @@ router.post("/generate", async (req, res) => {
     }
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    const openAIKeys = extractAllOpenAIKeys();
-    const resolvedProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
-    const hasOpenAIForTranslate = resolvedProvider === "openai" && openAIKeys.length > 0;
-    if (!isOcrOnly && availableKeys.length === 0 && !hasOpenAIForTranslate) {
-      return res.status(400).json({
-        success: false,
-        error: resolvedProvider === "openai"
-          ? "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)"
-          : "Gemini API Key មិនទាន់បានកំណត់ទេ",
-      });
-    }
+    const resolvedProvider = resolveJobTranslationProvider(translationProvider, seriesMeta?.translationProvider);
+    const configError = !isOcrOnly && translationConfigError(resolvedProvider, availableKeys);
+    if (configError) return res.status(400).json({ success: false, error: configError });
     const keyToUse = availableKeys.length > 0 ? availableKeys.join(",") : null;
 
     const probedMeta = await getVideoMetadata(resolvedVideoPath).catch(() => null);
@@ -482,7 +481,7 @@ router.post("/generate", async (req, res) => {
         generationMode,
         ocrOnly: isOcrOnly,
         ...(probedMeta && probedMeta.durationSec > 0 ? { mediaMetadata: probedMeta } : {}),
-        translationProvider,
+        translationProvider: resolvedProvider,
         modelName: modelName || process.env.GEMINI_MODEL || null,
         customPrompt,
         narratorGender,
@@ -492,6 +491,8 @@ router.post("/generate", async (req, res) => {
         ocrRegion: ocrRegion || ocrZone || null,
         force: isForce,
         forceRegen: Boolean(isForce || req.body.forceRegen === true || req.body.forceRegen === 'true'),
+        confirmed: Boolean(isConfirmed || isForce),
+        overwriteEditedClips,
         fillMissing: isFillMissing,
         autoDeduplicate: isAutoDeduplicate,
       },
@@ -641,18 +642,10 @@ router.post("/repair-broken", async (req, res) => {
     }
 
     const availableKeys = extractAllGeminiKeys(apiKey);
-    const openAIKeys = extractAllOpenAIKeys();
-    const resolvedProvider = resolveTranslationProvider({ requestedProvider: translationProvider });
-    const hasOpenAIForRepair = resolvedProvider === "openai" && openAIKeys.length > 0;
-    if (normalizedRepairText && totalTextBrokenBefore > 0 && availableKeys.length === 0 && !hasOpenAIForRepair) {
-      return res.status(400).json({
-        success: false,
-        error: resolvedProvider === "openai"
-          ? "OpenAI API Key មិនទាន់បានកំណត់ក្នុង backend/.env ទេ (OPENAI_API_KEY)"
-          : "Gemini API Key មិនទាន់បានកំណត់ទេ (ត្រូវការសម្រាប់បកប្រែអត្ថបទខូច)",
-      });
-    }
-    const keyToUse = availableKeys.join(",");
+    const resolvedProvider = resolveJobTranslationProvider(translationProvider, seriesMeta?.translationProvider);
+    const configError = normalizedRepairText && totalTextBrokenBefore > 0 && translationConfigError(resolvedProvider, availableKeys);
+    if (configError) return res.status(400).json({ success: false, error: configError });
+    const keyToUse = resolvedProvider === "gemini" ? availableKeys.join(",") : null;
 
     ensurePipelineWorkerRegistered(productionJobQueue);
 
@@ -676,7 +669,7 @@ router.post("/repair-broken", async (req, res) => {
             skipTts: normalizedSkipTts,
             repairScope,
             episodeNumber: ep.episodeNumber || null,
-            translationProvider,
+            translationProvider: resolvedProvider,
             modelName: modelName || process.env.GEMINI_MODEL || null,
             initialTextBroken: effectiveTextBroken,
             initialVoiceBroken: effectiveVoiceBroken,

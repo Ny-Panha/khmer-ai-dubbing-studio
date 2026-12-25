@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from 'react';
 import { startRepairBrokenJobApi } from '../services/api';
+import { getTranslationProvider } from '../utils/translationProvider.js';
 
 /**
  * Centralized Studio Action Dispatchers Hook
@@ -36,9 +37,11 @@ export function useStudioActions({
       const sId = options.seriesId || seriesRef.current?.seriesId;
       const epIds = options.episodeIds || (seriesRef.current?.episodeId ? [seriesRef.current.episodeId] : []);
       if (!sId) return null;
+      const translationProvider = options.translationProvider || getTranslationProvider(seriesRef.current?.activeSeries, sId);
       return startRepairBrokenJobApi({
         seriesId: sId,
         episodeIds: epIds,
+        translationProvider,
         ...options,
       });
     },

@@ -13,11 +13,9 @@ const {
 const { isCrossChunkOriginPair, OCR_SCOPE_VERSION, isBottomDialogueOcrCue } = require('./stages/stage3VisionBatchRunner');
 const { resolveSubtitleOcrRoi, formatOcrRoiCacheTag } = require('../ocr/ocrRoiResolver');
 const { getSeriesMetadata } = require('../episode/episodeStorage');
-const { alignSubtitleSpeech } = require('./subtitleSpeechTiming');
+const { placeOcrSpeech } = require('./subtitleSpeechTiming');
 const { analyzeDialogueAudio } = require('./stages/stage4_analyzeDialogueAudio');
-const {
-  reconcileTimelineEvidence,
-} = require('./stages/stage5_reconcileTimelineEvidence');
+
 const {
   CHARACTER_RECOGNITION_VERSION,
   computeSeriesRegistryRevision,
@@ -86,6 +84,7 @@ function generateChunkPlan(totalDurationSec, chunkSizeSec = 300, overlapSec = 2)
  * @returns {Array<object>}
  */
 function stitchAndDeduplicateSegments(allChunkSegments = []) {
+  const { sameFlow } = require('../../utils/subtitleRuns');
   const validSegmentsRaw = Array.isArray(allChunkSegments)
     ? allChunkSegments.filter((seg) => !isNonChineseAsrHallucination(seg))
     : [];
@@ -107,8 +106,7 @@ function stitchAndDeduplicateSegments(allChunkSegments = []) {
 
     const prev = stitched[stitched.length - 1];
     // Check overlap condition across chunk boundaries only:
-    // Start times within 2.5s (or overlapping) and exact normalized Chinese text match
-    const isTimeAdjacent = Math.abs(seg.startSec - prev.startSec) < 2.5 || (seg.startSec < prev.endSec + 0.25);
+    const isTimeAdjacent = seg.startSec <= prev.endSec + 0.5 && sameFlow(prev, seg);
     const textA = seg.originalChineseText || seg.chineseText || '';
     const textB = prev.originalChineseText || prev.chineseText || '';
     const isTextMatch = isExactChineseSubtitleMatch(textA, textB);
@@ -182,6 +180,8 @@ async function runChunkedDubbingPipeline({
   overlapSec = 2,
   force = false,
   forceRegen = false,
+  confirmed = false,
+  overwriteEditedClips = undefined,
   fillMissing = false,
   autoDeduplicate = undefined,
   forceFreshScan = undefined,
@@ -197,6 +197,12 @@ async function runChunkedDubbingPipeline({
   const isFillMissing = Boolean(fillMissing);
   const isAutoDeduplicate = autoDeduplicate !== undefined ? Boolean(autoDeduplicate) : isFillMissing;
   const shouldForceScan = Boolean(force || forceRegen || (forceFreshScan !== undefined ? forceFreshScan : isFillMissing));
+  const isConfirmedRerun = Boolean(confirmed || force || forceRegen);
+  const allowOverwriteEditedClips = !isFillMissing && (
+    overwriteEditedClips !== undefined
+      ? Boolean(overwriteEditedClips)
+      : isConfirmedRerun
+  );
   // 10-Step SRT mode runs full Stage 3 OCR + Stage 4 SenseVoice ASR + Stage 5 Reconcile + Pitch/Speaker ID, stopping before Stage 6 translation.
   const effectiveChunkMode = isOcrOnly ? GENERATION_MODES.MODE_A_DIALOGUE : mode;
   const resolvedOcrMode = resolveOcrEngineMode({ ocrMode });
@@ -285,7 +291,7 @@ async function runChunkedDubbingPipeline({
 
   async function processSingleChunk(chunk, cIdx) {
     checkAbort();
-    const chunkPercent = Math.round(10 + (cIdx / chunks.length) * 60);
+    const chunkPercent = Math.round(10 + (cIdx / chunks.length) * 35);
 
     report(
       'chunkProcessing',
@@ -323,11 +329,7 @@ async function runChunkedDubbingPipeline({
     let fusedCount = 0;
     let ocrPerf = null;
     let chunkOcrDurationMs = 0;
-    let chunkAsrDurationMs = 0;
-    let chunkRecDurationMs = 0;
-    let chunkAcousticMs = 0;
-    let chunkSpeakerIdMs = 0;
-    let chunkF0DurationMs = 0;
+
 
     if (shouldForceScan && fs.existsSync(chunkFile)) {
       try { fs.unlinkSync(chunkFile); } catch (_) {}
@@ -345,7 +347,7 @@ async function runChunkedDubbingPipeline({
           cachedChunk.seriesId === effectiveSeriesId &&
           cachedChunk.episodeId === effectiveEpisodeId &&
           cachedChunk.videoSignature === videoSignature &&
-          (effectiveChunkMode !== GENERATION_MODES.FAST_OCR || cachedChunk.speechTimingVersion === 2) &&
+          cachedChunk.speechTimingVersion === 'ocr-first-v4' &&
           cachedChunk.ocrScopeVersion === OCR_SCOPE_VERSION &&
           cachedChunk.ocrRoiTag === chunkOcrRoiTag &&
           cachedChunk.characterRecognitionVersion === CHARACTER_RECOGNITION_VERSION &&
@@ -353,7 +355,7 @@ async function runChunkedDubbingPipeline({
         );
         if (!hasUnresolved && cacheMetadataMatches && Array.isArray(cachedChunk.segments) && cachedChunk.segments.length > 0) {
           const beforeCacheCount = cachedChunk.segments.length;
-          chunkSegments = cachedChunk.segments.filter((seg) => !isNonChineseAsrHallucination(seg));
+          chunkSegments = cachedChunk.segments;
           const droppedCacheJunk = beforeCacheCount - chunkSegments.length;
           visualOnlyCount = cachedChunk.visualOnlyCount || 0;
           fusedCount = cachedChunk.fusedCount || 0;
@@ -472,104 +474,9 @@ async function runChunkedDubbingPipeline({
           console.warn(`[ChunkOrchestrator] ⚠️ Chunk ${cIdx + 1}/${chunks.length} had ${unresCount} unresolved OCR frame(s); proceeding with ${(ocrResult?.visualSegments || []).length} extracted subtitle cues.`);
         }
 
-        const ocrCuesCount = Array.isArray(ocrResult?.visualSegments) ? ocrResult.visualSegments.length : 0;
         const chunkHasUnresolvedOcr = hasUnresolvedOcr;
-        if (isFastOcr) {
-          const started = Date.now();
-          const analysis = await analyzeDialogueAudio({
-            videoPath, durationSec: chunk.durationSec, startOffsetSec: chunk.startSec,
-            aiClient, modelName: effectiveModelName, force: shouldForceScan, tokenTiming: true, signal,
-          });
-          chunkAsrDurationMs = Date.now() - started;
-          checkAbort();
-          const cues = deduplicateFastOcrCues(ocrResult.visualSegments || [], narratorGender);
-          chunkSegments = alignSubtitleSpeech(cues, analysis.audioSegments);
-          fusedCount = chunkSegments.filter(c => c.timingSource === 'asr').length;
-          visualOnlyCount = chunkSegments.length - fusedCount;
-          console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1} cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (Script Fast)`);
-          if (ocrCuesCount !== chunkSegments.length) {
-            console.warn(`[ChunkOrchestrator] ⚠️ WARNING: Script Fast 1:1 rule mismatch! cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (${ocrCuesCount} != ${chunkSegments.length})`);
-          }
-        } else {
-          // 2. Stage 4 Audio Diarization for this chunk
-          report(
-            'chunkASR',
-            Math.min(70, Math.round(chunkPercent + (1 / chunks.length) * 35)),
-            `Chunk ${cIdx + 1}/${chunks.length}: កំពុងស្ដាប់សំឡេងតួអង្គចិន (ASR Audio Diarization)...`
-          );
-          const asrStart = Date.now();
-          const audioAnalysis = await analyzeDialogueAudio({
-            videoPath,
-            durationSec: chunk.durationSec,
-            aiClient,
-            modelName: effectiveModelName,
-            startOffsetSec: chunk.startSec,
-            force: shouldForceScan,
-            signal,
-          });
-          chunkAsrDurationMs = Date.now() - asrStart;
-
-          const chunkEngine = audioAnalysis?.audioMeta?.asrEngineUsed || 'unknown';
-          const chunkWallSec = audioAnalysis?.audioMeta?.wallTimeMs
-            ? ` (${(audioAnalysis.audioMeta.wallTimeMs / 1000).toFixed(1)}s)`
-            : '';
-          console.log(`[ChunkOrchestrator] 🎙️ Chunk ${cIdx + 1} ASR engine: ${chunkEngine}${chunkWallSec}`);
-
-          checkAbort();
-
-          // 3. Stage 5 Reconcile chunk visual & audio
-          report(
-            'chunkReconcile',
-            Math.min(70, Math.round(chunkPercent + (1 / chunks.length) * 50)),
-            `Chunk ${cIdx + 1}/${chunks.length}: ផ្គូផ្គងអក្សរ និងសំឡេង (Reconciling Timeline)...`
-          );
-          const recStart = Date.now();
-          const chunkReconciliation = await reconcileTimelineEvidence({
-            visualSegments: ocrResult.visualSegments,
-            audioSegments: audioAnalysis.audioSegments,
-            rawObservations: ocrResult.rawObservations,
-            durationSec: chunk.durationSec,
-          });
-          chunkRecDurationMs = Date.now() - recStart;
-
-          const rawReconciled = chunkReconciliation.reconciledSegments || [];
-          chunkSegments = rawReconciled.filter((seg) => !isNonChineseAsrHallucination(seg));
-          if (chunkSegments.length !== rawReconciled.length) {
-            console.log(`[ChunkOrchestrator] 🧹 Dropped ${rawReconciled.length - chunkSegments.length} non-Chinese ASR hallucination(s) from Chunk ${cIdx + 1}.`);
-          }
-          visualOnlyCount = chunkReconciliation.reconciliationMeta?.visualOnlyCount || 0;
-          fusedCount = chunkReconciliation.reconciliationMeta?.fusedSegmentsCount || 0;
-          const spkEnrich = await enrichAndIdentifySpeakers({
-            cues: chunkSegments,
-            videoPath,
-            startOffsetSec: chunk.startSec,
-            durationSec: chunk.durationSec,
-            aiClient,
-            modelName: effectiveModelName,
-            mode,
-            effectiveMode: effectiveChunkMode,
-            seriesId: effectiveSeriesId,
-            episodeId: effectiveEpisodeId,
-            sourceMediaFingerprint: videoSignature,
-            seriesSpeakerMap: {
-              ...(seriesGlossary?.seriesSpeakerMap || {}),
-              ...runningSeriesSpeakerMap,
-            },
-            castRegistry: seriesGlossary?.characters || [],
-            narratorGender,
-            signal,
-            logContext: `ChunkOrchestrator Chunk ${cIdx + 1}`,
-            trackRunningMap: true,
-          });
-          chunkSegments = spkEnrich.cues;
-          speakerIdentificationCalls += spkEnrich.speakerIdentificationCalls;
-          speakerIdentificationStats = spkEnrich.speakerIdentificationStats || speakerIdentificationStats;
-          runningSeriesSpeakerMap = spkEnrich.runningSeriesSpeakerMap;
-          chunkAcousticMs = Number(spkEnrich.acousticMs || 0);
-          chunkSpeakerIdMs = Number(spkEnrich.speakerIdMs || 0);
-          chunkF0DurationMs = spkEnrich.f0DurationMs;
-          console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1} cues detected: ${ocrCuesCount} -> segments stored: ${chunkSegments.length} (Script Full)`);
-        }
+        chunkSegments = ocrResult.visualSegments || [];
+        visualOnlyCount = chunkSegments.length;
 
         // Persist validated chunk result to disk for instant resumption
         try {
@@ -579,7 +486,7 @@ async function runChunkedDubbingPipeline({
             endSec: chunk.endSec,
             seriesId: effectiveSeriesId,
             episodeId: effectiveEpisodeId,
-            speechTimingVersion: 2,
+            speechTimingVersion: 'ocr-first-v4',
             ocrScopeVersion: OCR_SCOPE_VERSION,
             ocrRoiTag: chunkOcrRoiTag,
             characterRecognitionVersion: CHARACTER_RECOGNITION_VERSION,
@@ -635,23 +542,19 @@ async function runChunkedDubbingPipeline({
 
     report(
       'chunkCompleted',
-      Math.min(70, Math.round(10 + ((cIdx + 1) / chunks.length) * 60)),
+      Math.min(70, Math.round(10 + ((cIdx + 1) / chunks.length) * 35)),
       `✅ Chunk ${cIdx + 1}/${chunks.length} រួចរាល់ (${chunkSegments.length} បន្ទាត់សន្ទនា)`
     );
 
-    console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1}/${chunks.length} completed with ${chunkSegments.length} reconciled segments.`);
+    console.log(`[ChunkOrchestrator] Chunk ${cIdx + 1}/${chunks.length} completed with ${chunkSegments.length} OCR cues.`);
 
     return {
-      chunkSegments,
+      videoSignature, chunkSegments,
       visualOnlyCount,
       fusedCount,
       ocrPerf,
       chunkOcrDurationMs,
-      chunkAsrDurationMs,
-      chunkRecDurationMs,
-      chunkAcousticMs,
-      chunkSpeakerIdMs,
-      chunkF0DurationMs,
+
     };
   }
 
@@ -666,11 +569,6 @@ async function runChunkedDubbingPipeline({
     batchResults.forEach((res, relIdx) => {
       chunkResults[cStart + relIdx] = res;
       pipelineStageDurations.ocrMs += (res.chunkOcrDurationMs || 0);
-      pipelineStageDurations.asrMs += (res.chunkAsrDurationMs || 0);
-      pipelineStageDurations.reconcileMs += (res.chunkRecDurationMs || 0);
-      pipelineStageDurations.acousticMs += (res.chunkAcousticMs || 0);
-      pipelineStageDurations.speakerIdMs += (res.chunkSpeakerIdMs || 0);
-      pipelineStageDurations.f0Ms = (pipelineStageDurations.f0Ms || 0) + (res.chunkF0DurationMs || 0);
       pipelineStageDurations.ocrRetriesCount += Number(res.ocrPerf?.retriesCount || 0);
       pipelineStageDurations.ffmpegPrepassMs = (pipelineStageDurations.ffmpegPrepassMs || 0) +
         (res.ocrPerf?.ffmpegPrepassMs || res.ocrPerf?.frameExtractionMs || 0);
@@ -687,12 +585,48 @@ async function runChunkedDubbingPipeline({
   checkAbort();
 
   // 4. Global Stitching and Boundary Deduplication
-  report('stitching', 72, 'កំពុងផ្គុំ និងផ្ទៀងផ្ទាត់ព្រំប្រទល់ Chunk ទាំងអស់ (Global Timeline Stitching)...');
-  const stitchedSegments = effectiveChunkMode === GENERATION_MODES.FAST_OCR
-    ? deduplicateFastOcrCues(allChunkSegments.filter(isBottomDialogueOcrCue), narratorGender)
-    : stitchAndDeduplicateSegments(allChunkSegments);
-  console.log(`[ChunkOrchestrator] Global stitching complete: ${stitchedSegments.length} total unified segments.`);
+  const { mergeSubtitleRuns, mergeSummary } = require('../../utils/subtitleRuns');
+  const fast = effectiveChunkMode === GENERATION_MODES.FAST_OCR;
+  const runs = mergeSubtitleRuns(allChunkSegments.filter(isBottomDialogueOcrCue).sort((a,b) => a.startSec - b.startSec));
+  const cues = fast ? deduplicateFastOcrCues(runs, narratorGender) : runs;
+  const cueReport = mergeSummary(cues);
+  if (cueReport.message) report('chunkOCR', 47, cueReport.message);
 
+  const audio = [];
+  const asrStart = Date.now();
+  for (const [i, chunk] of chunks.entries()) {
+    checkAbort();
+    report('chunkASR', 50 + Math.floor(13*i/chunks.length), `2 ASR timing ${i+1}/${chunks.length}`);
+    const analysis = await analyzeDialogueAudio({
+      videoPath, durationSec: chunk.durationSec, startOffsetSec: chunk.startSec,
+      aiClient, modelName: effectiveModelName, force: shouldForceScan, tokenTiming: true, signal,
+    });
+    audio.push(...(analysis.audioSegments || []));
+  }
+  pipelineStageDurations.asrMs = Date.now() - asrStart;
+  checkAbort();
+  report('chunkReconcile', 65, '3 Place segments');
+  const placeStart = Date.now();
+  const placement = placeOcrSpeech(cues, audio);
+  let stitchedSegments = placement.segments;
+  pipelineStageDurations.reconcileMs = Date.now() - placeStart;
+  if (!fast && stitchedSegments.length) {
+    const enriched = await enrichAndIdentifySpeakers({
+      cues: stitchedSegments, videoPath, startOffsetSec: 0, durationSec,
+      aiClient, modelName: effectiveModelName, mode, effectiveMode: effectiveChunkMode,
+      seriesId: effectiveSeriesId, episodeId: effectiveEpisodeId,
+      sourceMediaFingerprint: chunkResults[0]?.videoSignature,
+      seriesSpeakerMap: { ...seriesGlossary?.seriesSpeakerMap, ...runningSeriesSpeakerMap },
+      castRegistry: seriesGlossary?.characters || [], narratorGender, signal,
+      logContext: 'ChunkOrchestrator', trackRunningMap: true,
+    });
+    stitchedSegments = enriched.cues;
+    speakerIdentificationCalls += enriched.speakerIdentificationCalls || 0;
+    speakerIdentificationStats = enriched.speakerIdentificationStats;
+    runningSeriesSpeakerMap = enriched.runningSeriesSpeakerMap;
+    pipelineStageDurations.acousticMs += enriched.acousticMs || 0;
+    pipelineStageDurations.speakerIdMs += enriched.speakerIdMs || 0;
+  }
   const verifiedChineseSrtPath = saveVerifiedChineseSrtCheckpoint(ingestResult?.episodeDir, stitchedSegments);
 
   if (isOcrOnly) {
@@ -715,6 +649,10 @@ async function runChunkedDubbingPipeline({
       totalTimeMs: Date.now() - pipelineStartTime,
       genre,
       totalChunks: chunks.length,
+      force,
+      forceRegen,
+      confirmed: isConfirmedRerun,
+      overwriteEditedClips: allowOverwriteEditedClips,
       fillMissing: isFillMissing,
       autoDeduplicate: isAutoDeduplicate,
       pipelinePerformance: {
@@ -749,6 +687,8 @@ async function runChunkedDubbingPipeline({
     genre,
     force,
     forceRegen,
+    confirmed: isConfirmedRerun,
+    overwriteEditedClips: allowOverwriteEditedClips,
     fillMissing: isFillMissing,
     autoDeduplicate: isAutoDeduplicate,
     generateAudio,
@@ -759,6 +699,8 @@ async function runChunkedDubbingPipeline({
     seriesId,
     episodeId,
     verifiedChineseSrtPath,
+    subtitleMerge: cueReport,
+    timingReport: placement.report,
     ocrUsage: { requests: ocrRequests, promptTokens: ocrPromptTokens, outputTokens: ocrOutputTokens, totalTokens: ocrTotalTokens },
     ocrTotalFrames: totalOcrFrames,
     ocrVerifiedFrames: totalOcrVerifiedFrames,

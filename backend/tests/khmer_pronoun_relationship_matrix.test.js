@@ -345,7 +345,8 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
     });
 
     assert.equal(res.scriptSegments.length, 2);
-    assert.ok(capturedPrompt.includes('SPEAKER → ADDRESSEE KHMER PRONOUN MATRIX'));
+    assert.ok(capturedPrompt.includes('Pronoun direction NEVER swaps'));
+    assert.ok(capturedPrompt.includes('[SERIES RELATIONSHIP PRONOUN LOCKS]:'));
     assert.ok(capturedPrompt.includes('elderly man (grandpa)'));
     // AI-emitted addressee/relationshipType/pronounPair are NOT written onto unlocked segments
     assert.equal(res.scriptSegments[0].relationshipType, null);
@@ -405,9 +406,9 @@ describe('Context & Scene-Aware Khmer Pronoun Upgrade (Core)', () => {
     });
 
     assert.equal(updated.length, 6);
-    assert.ok(capturedPrompt.includes('prevContextWindow'), 'Must include 5-line sliding window');
-    assert.ok(capturedPrompt.includes('[#1 Su Mei] 爸爸，我来了'), 'Cue #6 must see 5 lines back to Cue #1');
-    assert.ok(capturedPrompt.includes('[SERIES RELATIONSHIP & PRONOUN LOCKS'));
+    assert.ok(capturedPrompt.includes('Previous 5 + next 5 cues'), 'Must include ±5 sliding window in shared dialoguePrompt');
+    assert.ok(capturedPrompt.includes('爸爸，我来了'), 'Cue #6 batch context must include Cue #1');
+    assert.ok(capturedPrompt.includes('[SERIES RELATIONSHIP PRONOUN LOCKS]:'));
     assert.equal(updated[5].relationshipType, undefined);
     assert.equal(updated[5].pronounPair, undefined);
     assert.equal(updated[5].khmerText, 'កូនដឹងហើយប៉ា។');

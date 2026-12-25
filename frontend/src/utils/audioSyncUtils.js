@@ -132,8 +132,12 @@ function getCurrentVoiceVariantAudioRef(segment, audioRef) {
   return getGeneratedVoiceId(variantRef) === fileVoiceId ? variantRef : null;
 }
 
+function needsSlotReview(segment) {
+  return segment?.slotPlacementBlocked || segment?.autoFitStatus === 'too_long' || segment?.autoFitStatus === 'review';
+}
+
 export function resolveSegmentAudioUrl(segment, seriesId = null, episodeId = null) {
-  if (segment?.slotPlacementBlocked) return null;
+  if (needsSlotReview(segment)) return null;
   const candidates = [segment?.audioUrl, segment?.audioPath, segment?.audioFile, segment?.rawAudioPath, segment?.rawAudioFile]
     .filter((value) => typeof value === 'string' && value.trim());
   if (candidates.length === 0) return null;
@@ -188,8 +192,8 @@ export function getEpisodeAudioPlaybackPlan({
   if (audioBaked) return { mode: 'baked', segmentAudioUrls: [] };
   const activeSegments = (Array.isArray(segments) ? segments : [])
     .filter((segment) => !isSegmentMuted(segment));
-  const reviewCues = activeSegments.filter(s => s?.autoFitStatus === 'too_long' || s?.autoFitStatus === 'review');
-  if (reviewCues.length) return { mode: 'silent', reviewCueIds: reviewCues.map(s => s.id), segmentAudioUrls: [] };
+  const reviewCues = activeSegments.filter(needsSlotReview);
+  const reviewMeta = reviewCues.length ? { reviewCueIds: reviewCues.map(s => s.id) } : {};
   const isNonSpeechSegment = (segment) => Boolean(
     isSegmentSkipTts(segment) ||
     segment?.ttsStatus === 'empty_text'
@@ -217,20 +221,20 @@ export function getEpisodeAudioPlaybackPlan({
   const scopedFullAudioUrl = (fullAudioUrl && isAudioUrlForEpisodeScope(fullAudioUrl, seriesId, episodeId))
     ? fullAudioUrl
     : null;
-  const isMasterOutdated = Boolean(audioOutdated || isAudioOutdated || masterAudioStale || hasOutdatedSpokenSegments || masterAudioSignature === null || (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature));
+  const isMasterOutdated = Boolean(audioOutdated || isAudioOutdated || masterAudioStale || hasOutdatedSpokenSegments || reviewCues.length > 0 || masterAudioSignature === null || (expectedMasterSignature && masterAudioSignature !== expectedMasterSignature));
   const hasMasterNarration = !isMasterOutdated && Boolean(scopedFullAudioUrl) && (Boolean(audioGenerated) || Boolean(scopedFullAudioUrl));
   if (hasMasterNarration && /[?&]slotVerified=1(?:&|$)/.test(scopedFullAudioUrl) && !activeSegments.some(s => s.speedPending)) {
-    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
+    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [], ...reviewMeta };
   }
 
   // Prefer Master Narration (fullAudioUrl) whenever it exists and any spoken segment is missing/unlinked
   // so Studio Live Preview matches Export 100% instead of playing 2/123 clips and silencing the other 121.
   if (hasMasterNarration && (hasMissingSegmentAudio || hasUnlinkedSpokenSegments)) {
-    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
+    return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [], ...reviewMeta };
   }
-  if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls };
-  if (hasMasterNarration) return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [] };
-  return { mode: 'silent', segmentAudioUrls: [] };
+  if (segmentAudioUrls.length > 0) return { mode: 'segments', segmentAudioUrls, ...reviewMeta };
+  if (hasMasterNarration) return { mode: 'master', audioUrl: scopedFullAudioUrl, segmentAudioUrls: [], ...reviewMeta };
+  return { mode: 'silent', segmentAudioUrls: [], ...reviewMeta };
 }
 
 export function shouldLoadSegmentAudioUrl(url, failedUrls) {
@@ -315,6 +319,10 @@ export function getSegmentRelativePlaybackRateForSegment(segment) {
   if (!segment || typeof segment !== 'object') return 1;
   const fileSpeed = segment.audioFileSpeed ?? segment.appliedSpeed ?? 1;
   const rawSpeed = segment.speed;
+  // A measured Auto-Fit rate is absolute, including small corrections near 1.000.
+  if (segment.autoFitStatus === 'fit' && Number.isFinite(rawSpeed) && Number.isFinite(segment.audioFileSpeed)) {
+    return getSegmentRelativePlaybackRate(rawSpeed, segment.audioFileSpeed);
+  }
   const isDefaultSpeed = rawSpeed === undefined || rawSpeed === null || rawSpeed === '' ||
     rawSpeed === 'normal' || rawSpeed === 'default' ||
     (Number.isFinite(Number(rawSpeed)) && Math.abs(Number(rawSpeed) - 1) <= 0.005);
@@ -542,7 +550,7 @@ export function isSegmentVoiceSwitching(segment) {
 }
 
 function isSegmentUsableForPlayback(segment) {
-  if (!segment || isSegmentMuted(segment)) return false;
+  if (!segment || isSegmentMuted(segment) || needsSlotReview(segment)) return false;
   return Boolean(isSegmentVoiceSwitching(segment) || (!segment.audioOutdated && segment.ttsStatus !== 'outdated'));
 }
 

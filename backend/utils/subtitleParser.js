@@ -299,6 +299,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
       else if (tagInfo.isMixed) genderTagSummary.mixedCount += 1;
     }
     const genderFields = buildGenderTagSegmentFields(tagInfo);
+    const cueNumber = timeLineIdx > 0 && /^\d+$/.test(lines[0]) ? Number(lines[0]) : bIdx + 1;
 
     const hasKhmerChars = isKhmerText(text);
     const isKhmer = importMode === 'khmer_direct' ||
@@ -316,7 +317,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         originalChineseText: hasKhmerChars ? '' : text,
         chineseText: hasKhmerChars ? '' : text,
         text,
-        source: 'external_srt',
+        source: 'external_srt', cueNumber,
         translationStatus: cueStatus || 'translated',
         status: cueStatus || 'translated',
         detectedLanguage: 'km',
@@ -331,7 +332,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
         originalChineseText: text,
         chineseText: text,
         text,
-        source: 'external_srt',
+        source: 'external_srt', cueNumber,
         translationStatus: cueStatus || (skipTranslation || importMode === 'import_only' ? 'imported' : 'review_needed'),
         status: cueStatus || (skipTranslation || importMode === 'import_only' ? 'imported' : 'needs_translation'),
         detectedLanguage: 'zh',
@@ -352,7 +353,12 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
   }
 
   // Convert to Canonical Segments
-  const canonicalSegments = rawSegments.map((raw, idx) => ({
+  const { mergeSubtitleRuns, mergeSummary } = require('./subtitleRuns');
+  const runs = mergeSubtitleRuns(rawSegments, { importOnly: true });
+  const summary = mergeSummary(runs);
+  if (summary.message) warnings.push(summary.message);
+  const canonicalSegments = runs.map((raw, idx) => ({
+    ...(raw.mergedClipNumbers ? { mergedClipNumbers: raw.mergedClipNumbers } : {}),
     ...createCanonicalSegment(raw, idx, mode),
     ...(raw.keepOriginal ? {
       skipTts: true,
@@ -368,6 +374,7 @@ function parseSrtContent(srtText = '', mode = GENERATION_MODES.FAST_OCR, options
   return {
     success: true,
     segments: canonicalSegments,
+    mergedCount: summary.mergedCount, mergedClips: summary.mergedClips,
     validationErrors: warnings,
     warnings,
     count: canonicalSegments.length,

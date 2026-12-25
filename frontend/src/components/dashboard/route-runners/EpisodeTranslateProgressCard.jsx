@@ -94,6 +94,12 @@ export default function EpisodeTranslateProgressCard({
     Math.max(0, repairTotalBroken - repairRepairedCount)
   );
   const repairStage = String(activeJob?.currentStage || activeJob?.stage || '').toLowerCase();
+  const placement = activeJob?.finalResult?.speechPlacement;
+  const stepIndex = /generatemodespecificscript|translateandvalidate|validatesubtitle|persistscript|stage[6-9]/.test(repairStage) ? 3
+    : /reconcile|stitching|stage5/.test(repairStage) ? 2
+    : /analyzedialogueaudio|chunkasr|stage4/.test(repairStage) ? 1
+    : /ocr|extractchinese|chunkprocessing|stage3/.test(repairStage) ? 0
+    : smoothProgress >= 72 ? 3 : smoothProgress >= 65 ? 2 : smoothProgress >= 50 ? 1 : 0;
   const isRepairPartial = Boolean(
     isRepairJob && (activeJob?.status === 'partial' || activeJob?.status === 'review_needed')
   );
@@ -108,6 +114,51 @@ export default function EpisodeTranslateProgressCard({
     activeJob?.config?.generationMode === 'ocr_only' ||
     /OCR Only|Chinese\s*\.?SRT|Subtitle ចិន/i.test(rawMessage)
   );
+  const metaProviderUsed =
+    activeJob?.finalResult?.pipelineMeta?.translationProviderUsed ||
+    activeJob?.finalResult?.step1Timing?.providerUsed ||
+    null;
+  const metaFallbackUsed = Boolean(
+    activeJob?.finalResult?.pipelineMeta?.fallbackUsed ||
+    activeJob?.finalResult?.step1Timing?.fallbackUsed ||
+    /Fallback/i.test(rawMessage)
+  );
+  const requestedJobProvider = String(
+    activeJob?.finalResult?.pipelineMeta?.requestedTranslationProvider ||
+    activeJob?.config?.translationProvider ||
+    activeJob?.translationProvider ||
+    ''
+  ).toLowerCase();
+  const providerDisplayLabel = (() => {
+    if (isOcrOnlyJob) return null;
+    if (metaProviderUsed === 'muse4ai+gemini_fallback') return 'Muse4AI → Gemini';
+    if (metaProviderUsed === 'muse4ai') return 'Muse4AI @translator';
+    if (metaProviderUsed === 'openai') return 'OpenAI GPT';
+    if (metaProviderUsed === 'gemini' && requestedJobProvider === 'muse4ai') return 'Gemini (Muse4AI fallback)';
+    if (requestedJobProvider === 'muse4ai' || /Muse4AI/i.test(rawMessage)) {
+      return metaFallbackUsed ? 'Muse4AI → Gemini' : 'Muse4AI @translator';
+    }
+    if (requestedJobProvider === 'openai') return 'OpenAI GPT';
+    if (metaProviderUsed === 'gemini' || requestedJobProvider === 'gemini') return 'Gemini';
+    return null;
+  })();
+  const isNonGeminiProvider = Boolean(providerDisplayLabel && !providerDisplayLabel.startsWith('Gemini'));
+  const milestoneProviderName = providerDisplayLabel
+    ? (providerDisplayLabel.startsWith('Muse4AI') ? 'Muse4AI' : providerDisplayLabel)
+    : 'AI';
+  const consoleProviderLabel = isNonGeminiProvider
+    ? providerDisplayLabel
+    : `Gemini AI Key #${assignedKeyNum}`;
+  const queueSlotLabel = isNonGeminiProvider
+    ? providerDisplayLabel
+    : `Gemini Key #${assignedKeyNum}`;
+  const batchMatch = rawMessage.match(/(?:Batch|Chunk)\s+(\d+\s*\/\s*\d+)/i);
+  const finalMuseStats = activeJob?.finalResult?.pipelineMeta?.museStats || activeJob?.finalResult?.step1Timing?.museStats || null;
+  const chunkCountLabel = batchMatch
+    ? `Chunk ${batchMatch[1].replace(/\s+/g, '')}`
+    : (finalMuseStats?.chunksSent
+      ? `Chunk ${finalMuseStats.chunksSucceeded || 0}/${finalMuseStats.chunksSent}`
+      : null);
   const message = effectiveStopping
     ? (isRepairJob ? 'កំពុងបញ្ឈប់ការជួសជុល (Stopping Repair...)...' : 'កំពុងផ្ញើសញ្ញាបញ្ឈប់ និងរំលត់ដំណើរការ (Stopping...)...')
     : (stopError
@@ -122,7 +173,7 @@ export default function EpisodeTranslateProgressCard({
               : `កំពុងជួសជុលឃ្លាខូច (${repairRepairedCount}/${repairTotalBroken} ឃ្លា)...`)
             : (isQueued
               ? (isOcrOnlyJob ? 'ក្នុង Queue (រង់ចាំចាប់ Subtitle ចិន .SRT)...' : `ក្នុង Queue (រង់ចាំ Route Key #${assignedKeyNum})...`)
-              : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន (.SRT Only · OCR + ASR)...' : 'កំពុងដំណើរការ 10-Step Full Pipeline...')))))));
+              : (isOcrOnlyJob ? 'កំពុងចាប់ Subtitle ចិន (.SRT Only · OCR + ASR)...' : 'កំពុងដំណើរការ Step 1…')))))));
   const isDone = (smoothProgress >= 100 || activeJob?.status === 'completed') && !effectiveFailed && !effectiveCancelled && !effectiveStopping && !isRepairPartial;
 
   // Repair-specific 4-stage milestone resolution: Scan -> Repair -> Validate -> Save
@@ -355,6 +406,47 @@ export default function EpisodeTranslateProgressCard({
             >
               {message}
             </div>
+            {(providerDisplayLabel || chunkCountLabel) && (
+              <div
+                data-testid="translate-provider-chunk-strip"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  marginTop: 2,
+                  fontSize: '0.64rem',
+                  fontFamily: 'var(--font-mono)',
+                  color: '#cbd5e1',
+                }}
+              >
+                {providerDisplayLabel && (
+                  <span
+                    data-testid="translate-provider-badge"
+                    style={{
+                      padding: '0 5px',
+                      borderRadius: 4,
+                      background: metaFallbackUsed
+                        ? 'rgba(245, 158, 11, 0.16)'
+                        : (providerDisplayLabel.startsWith('Muse4AI') ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)'),
+                      border: metaFallbackUsed
+                        ? '1px solid rgba(245, 158, 11, 0.4)'
+                        : (providerDisplayLabel.startsWith('Muse4AI') ? '1px solid rgba(52, 211, 153, 0.4)' : '1px solid rgba(56, 189, 248, 0.35)'),
+                      color: metaFallbackUsed
+                        ? '#FDE68A'
+                        : (providerDisplayLabel.startsWith('Muse4AI') ? '#6EE7B7' : '#7DD3FC'),
+                      fontWeight: 700,
+                    }}
+                  >
+                    {providerDisplayLabel}
+                  </span>
+                )}
+                {chunkCountLabel && (
+                  <span data-testid="translate-chunk-count" style={{ color: '#94A3B8', fontWeight: 700 }}>
+                    {chunkCountLabel}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
@@ -607,89 +699,26 @@ export default function EpisodeTranslateProgressCard({
           })}
         </div>
       ) : (
-      <div data-testid="translate-milestones" style={{ display: 'grid', gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 3 }}>
-        <div style={{
-          padding: '3px 2px',
-          borderRadius: 4,
-          fontSize: '10px',
-          lineHeight: 1.2,
-          textAlign: 'center',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          background: smoothProgress >= 20 ? 'rgba(16, 185, 129, 0.14)' : (smoothProgress >= 1 ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)'),
-          color: smoothProgress >= 20 ? '#34d399' : (smoothProgress >= 1 ? '#38bdf8' : '#64748b'),
-          fontWeight: smoothProgress >= 1 ? 700 : 500,
-          border: smoothProgress >= 1 && smoothProgress < 20 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent',
-        }}>
-          {smoothProgress >= 20 ? '✓ Ingest' : 'Ingest'}
-        </div>
-        <div style={{
-          padding: '3px 2px',
-          borderRadius: 4,
-          fontSize: '10px',
-          lineHeight: 1.2,
-          textAlign: 'center',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          background: smoothProgress >= 50 ? 'rgba(16, 185, 129, 0.14)' : (smoothProgress >= 20 ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)'),
-          color: smoothProgress >= 50 ? '#34d399' : (smoothProgress >= 20 ? '#38bdf8' : '#64748b'),
-          fontWeight: smoothProgress >= 20 ? 700 : 500,
-          border: smoothProgress >= 20 && smoothProgress < 50 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent',
-        }}>
-          {smoothProgress >= 50 ? '✓ OCR' : 'OCR'}
-        </div>
-        <div style={{
-          padding: '3px 2px',
-          borderRadius: 4,
-          fontSize: '10px',
-          lineHeight: 1.2,
-          textAlign: 'center',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          background: isFailed && smoothProgress >= 50 && smoothProgress < 100
-            ? 'rgba(239, 68, 68, 0.2)'
-            : (smoothProgress >= 75 ? 'rgba(16, 185, 129, 0.14)' : (smoothProgress >= 50 ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)')),
-          color: isFailed && smoothProgress >= 50 && smoothProgress < 100
-            ? '#f87171'
-            : (smoothProgress >= 75 ? '#34d399' : (smoothProgress >= 50 ? '#38bdf8' : '#64748b')),
-          fontWeight: smoothProgress >= 50 ? 700 : 500,
-          border: isFailed && smoothProgress >= 50 && smoothProgress < 100
-            ? '1px solid rgba(239, 68, 68, 0.6)'
-            : (smoothProgress >= 50 && smoothProgress < 75 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent'),
-        }}>
-          {isFailed && smoothProgress >= 50 && smoothProgress < 100
-            ? (isOcrOnlyJob ? '! ASR+Spk' : '! Gemini')
-            : (smoothProgress >= 75
-              ? (isOcrOnlyJob ? '✓ ASR+Spk' : '✓ Gemini')
-              : (isOcrOnlyJob ? 'ASR+Spk' : 'Gemini'))}
-        </div>
-        <div style={{
-          padding: '3px 2px',
-          borderRadius: 4,
-          fontSize: '10px',
-          lineHeight: 1.2,
-          textAlign: 'center',
-          whiteSpace: 'nowrap',
-          overflow: 'hidden',
-          textOverflow: 'ellipsis',
-          background: isDone
-            ? 'rgba(16, 185, 129, 0.18)'
-            : (smoothProgress >= 75 ? 'rgba(56, 189, 248, 0.18)' : 'rgba(255, 255, 255, 0.04)'),
-          color: isDone
-            ? '#34d399'
-            : (smoothProgress >= 75 ? '#38bdf8' : '#64748b'),
-          fontWeight: smoothProgress >= 75 ? 700 : 500,
-          border: isDone
-            ? '1px solid rgba(16, 185, 129, 0.4)'
-            : (smoothProgress >= 75 ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid transparent'),
-        }}>
-          {isDone
-            ? (isOcrOnlyJob ? '✓ .SRT' : '✓ Script')
-            : (isOcrOnlyJob ? 'Save .SRT' : 'Script')}
-        </div>
+      <div data-testid="translate-milestones" style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 4 }}>
+        {['1 OCR subtitle', '2 ASR timing', '3 Place segments', isOcrOnlyJob ? '4 Save SRT' : `4 ${milestoneProviderName} Khmer`].map((label, index) => {
+          const done = isDone || index < stepIndex;
+          const active = !isDone && index === stepIndex;
+          const color = active && isFailed ? '#f87171' : done ? '#34d399' : active ? '#7dd3fc' : '#94a3b8';
+          return (
+            <div key={label} aria-current={active ? 'step' : undefined}
+              style={{ padding: '4px 6px', fontSize: 11, borderRadius: 4, color, background: active ? '#0c3049' : '#ffffff0a' }}>
+              {done ? '✓ ' : ''}{label}
+            </div>
+          );
+        })}
+        {placement?.reviewCount > 0 && (
+          <div style={{ gridColumn: '1 / -1', color: '#facc15', fontSize: 11 }}>
+            ASR {placement.matched}/{placement.total} · Review {placement.reviewCount}
+            {(placement.unmatchedSpeech || []).map(({startSec, endSec}, i) => (
+              <div key={i}>⚠ Speech without OCR · {startSec}s – {endSec}s</div>
+            ))}
+          </div>
+        )}
       </div>
       )}
 
@@ -707,7 +736,7 @@ export default function EpisodeTranslateProgressCard({
           onClick={() => setShowConsole(!showConsole)}
           title={isRepairJob
             ? 'CONSOLE LOGS — REPAIR'
-            : (isOcrOnlyJob ? `CONSOLE LOGS (Chinese .SRT · OCR + Gemini Key #${assignedKeyNum})` : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`)}
+            : (isOcrOnlyJob ? `CONSOLE LOGS (Chinese .SRT · OCR + Key #${assignedKeyNum})` : `CONSOLE LOGS (${consoleProviderLabel})`)}
           style={{
             width: '100%',
             display: 'flex',
@@ -736,7 +765,7 @@ export default function EpisodeTranslateProgressCard({
                 ? 'CONSOLE LOGS — REPAIR'
                 : (isOcrOnlyJob
                   ? 'CONSOLE LOGS (10-Step ចិន .SRT · OCR+ASR)'
-                  : `CONSOLE LOGS (Gemini AI Key #${assignedKeyNum})`)}
+                  : `CONSOLE LOGS (${consoleProviderLabel})`)}
             </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0, whiteSpace: 'nowrap' }}>
@@ -792,7 +821,7 @@ export default function EpisodeTranslateProgressCard({
                   ? `រង់ចាំជួសជុលឃ្លាខូច (${repairTotalBroken} ឃ្លា)...`
                   : (isOcrOnlyJob
                     ? 'រង់ចាំ Slot ចាប់ Subtitle ចិន (.SRT)...'
-                    : `រង់ចាំ Worker Slot ទំនេរ (Gemini Key #${assignedKeyNum})...`)}
+                    : `រង់ចាំ Worker Slot ទំនេរ (${queueSlotLabel})...`)}
               </div>
             ) : isRepairJob ? (
               <>
@@ -823,8 +852,11 @@ export default function EpisodeTranslateProgressCard({
                 )}
                 {smoothProgress >= 50 && (
                   <div style={{ color: '#38bdf8' }}>
-                    [{new Date().toLocaleTimeString()}] [50%] 🎙️ SenseVoice ASR + Reconcile + Speaker: ស្ដាប់សំឡេង & ផ្គូផ្គងតួអង្គ...
+                    [{new Date().toLocaleTimeString()}] [50%] 🎙️ ASR timing
                   </div>
+                )}
+                {smoothProgress >= 65 && (
+                  <div style={{ color: '#7dd3fc' }}>[65%] Place segments</div>
                 )}
                 {smoothProgress >= 75 && (
                   <div style={{ color: '#34d399' }}>
@@ -854,12 +886,15 @@ export default function EpisodeTranslateProgressCard({
                 )}
                 {smoothProgress >= 50 && (
                   <div style={{ color: '#38bdf8' }}>
-                    [{new Date().toLocaleTimeString()}] [50%] 🎙️ Gemini ASR: បញ្ជូន Chunk Audio ទៅ Gemini 3.5...
+                    [{new Date().toLocaleTimeString()}] [50%] 🎙️ ASR timing
                   </div>
+                )}
+                {smoothProgress >= 65 && (
+                  <div style={{ color: '#7dd3fc' }}>[65%] Place segments</div>
                 )}
                 {smoothProgress >= 75 && (
                   <div style={{ color: '#38bdf8' }}>
-                    [{new Date().toLocaleTimeString()}] [75%] 📝 Khmer Script: Reconcile OCR + ASR បង្កើតឃ្លាខ្មែរ...
+                    [{new Date().toLocaleTimeString()}] [75%] 📝 {milestoneProviderName} Khmer
                   </div>
                 )}
                 {smoothProgress >= 100 && (

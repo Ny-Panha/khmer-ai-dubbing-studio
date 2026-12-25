@@ -541,9 +541,15 @@ function parseGenderCsvContent(csvText = '') {
     };
   }
 
+  const { mergeSubtitleRuns, mergeSummary } = require('./subtitleRuns');
+  const runs = mergeSubtitleRuns(cues, { importOnly: true });
+  const report = mergeSummary(runs);
+  if (report.message) warnings.push(report.message);
   return {
     success: true,
-    cues,
+    cues: runs,
+    mergedCount: report.mergedCount,
+    mergedClips: report.mergedClips,
     hasKhmerText,
     hasAnyText,
     maxEndSec,

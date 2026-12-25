@@ -104,6 +104,7 @@ export function useGeminiRouteController(props) {
     batchFields,
     batchSetters,
     refs,
+    onPatchEpisode,
     refreshSeriesIfOriginActive,
   });
 
@@ -117,6 +118,7 @@ export function useGeminiRouteController(props) {
     batchSetters,
     refs,
     openStudioDialog,
+    onPatchEpisode,
     refreshSeriesIfOriginActive,
   });
 

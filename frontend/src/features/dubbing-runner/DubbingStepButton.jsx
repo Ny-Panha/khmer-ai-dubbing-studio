@@ -88,7 +88,7 @@ export default function DubbingStepButton({
     setIsSubmitting(true);
     try {
       const runOptions = isStepDone
-        ? { ...setupOptions, force: true, forceRegen: true }
+        ? { ...setupOptions, force: true, forceRegen: true, confirmed: true, overwriteEditedClips: true }
         : setupOptions;
       let result = null;
       if (isBatch || !singleEp) {
