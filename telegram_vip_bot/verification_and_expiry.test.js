@@ -267,6 +267,11 @@ test('bot.js enforces 24h (86400s) 1-time invite links, 10-minute cron, and star
   assert.match(botSrc, /add_days/);
   assert.match(botSrc, /add_days_all/);
   assert.match(botSrc, /pruneOldData/);
+  assert.match(botSrc, /setDefaultResultOrder\('ipv4first'\)/);
+  assert.match(botSrc, /setDefaultAutoSelectFamily\(false\)/);
+  assert.match(botSrc, /family:\s*4/);
+  assert.match(botSrc, /notifyAdminsPaymentSubmitted/);
+  assert.match(botSrc, /notifyAdminsPaymentApproved/);
 });
 
 test('db.pruneOldData removes stale rejected/pending/session records while preserving users and approved fraud locks', () => {

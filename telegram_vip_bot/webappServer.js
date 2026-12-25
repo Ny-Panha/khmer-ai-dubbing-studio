@@ -15,6 +15,8 @@ const {
   buildRenewVipKeyboard,
   buildContactAdminKeyboard,
   buildAdminApprovalKeyboard,
+  buildAdminPaymentSubmitCaption,
+  buildAdminPaymentApprovedMessage,
   buildAdminDramaRequestCard,
   buildUserDramaRequestStatusMessage,
   getDramaRequestStatusLabel,
@@ -777,23 +779,61 @@ function sanitizePaymentForApi(payment) {
 }
 
 function buildFallbackAdminReceiptCaption(payment = {}, plan = {}) {
-  const displayName = payment.name || `User ${payment.userId || ''}`;
-  const username = payment.username ? `@${String(payment.username).replace(/^@+/, '')}` : '@គ្មាន';
-  const planTitle = payment.planTitle || plan.title || 'Dragon Town VIP';
-  const planPriceUsd = payment.planPriceUsd || plan.priceUsd || '1.00';
-  const planDays = payment.planDays || plan.days || 30;
-  const trxLine = payment.transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(payment.transactionId)}</code>` : '';
-  const timeLine = payment.createdAt || payment.requestedAt
-    ? `\n📅 ម៉ោង: <b>${escapeHTML(formatDate(payment.createdAt || payment.requestedAt))}</b>`
-    : '';
-  return (
-    `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
-    `👤 ឈ្មោះ: <b>${escapeHTML(displayName)}</b>\n` +
-    `🔗 Username: ${escapeHTML(username)}\n` +
-    `🆔 User ID: <code>${escapeHTML(payment.userId || '')}</code>\n` +
-    `💰 កញ្ចប់: <b>${escapeHTML(planTitle)} ($${escapeHTML(planPriceUsd)} / ${planDays} ថ្ងៃ)</b>` +
-    `${trxLine}${timeLine}`
-  );
+  return buildAdminPaymentSubmitCaption({
+    payment,
+    plan,
+    source: 'webapp',
+    now: payment.createdAt || payment.requestedAt || new Date()
+  });
+}
+
+function defaultRetrySleep(ms) {
+  return new Promise(resolve => {
+    const t = setTimeout(resolve, ms);
+    if (typeof t.unref === 'function') t.unref();
+  });
+}
+
+function isRetryableTelegramError(err) {
+  if (!err) return false;
+  const statusCode = Number(err?.response?.statusCode || err?.response?.body?.error_code || 0);
+  if (statusCode === 429 || statusCode >= 500) return true;
+  if (statusCode >= 400 && statusCode < 500) return false;
+  const msg = String(err?.message || '').toLowerCase();
+  if (
+    msg.includes('400 bad request') ||
+    msg.includes('401 unauthorized') ||
+    msg.includes('403 forbidden') ||
+    msg.includes('404 not found') ||
+    msg.includes('bot was blocked') ||
+    msg.includes('chat not found')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function callTelegramWithRetry(fn, {
+  attempts = 3,
+  baseDelayMs = 400,
+  sleep = defaultRetrySleep
+} = {}) {
+  const maxAttempts = Math.max(1, Number(attempts) || 1);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isRetryableTelegramError(err)) {
+        throw err;
+      }
+      if (baseDelayMs > 0) {
+        await sleep(baseDelayMs * attempt);
+      }
+    }
+  }
+  throw lastErr;
 }
 
 async function postWelcomeToVipGroup(bot, vipChannelId, text, logger = console) {
@@ -863,7 +903,8 @@ async function notifyAdminsNewDramaRequest({
   adminChatId = '',
   adminIdSet = new Set(),
   request,
-  logger = console
+  logger = console,
+  retryOptions = {}
 } = {}) {
   if (!bot || typeof bot.sendMessage !== 'function' || !request) {
     return { notifiedCount: 0, recipients: [] };
@@ -876,17 +917,282 @@ async function notifyAdminsNewDramaRequest({
   let notifiedCount = 0;
   for (const chatId of recipients) {
     try {
-      await bot.sendMessage(chatId, card.text, {
-        parse_mode: 'HTML',
-        disable_web_page_preview: true,
-        reply_markup: card.reply_markup
-      });
+      await callTelegramWithRetry(
+        () => bot.sendMessage(chatId, card.text, {
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: card.reply_markup
+        }),
+        retryOptions
+      );
       notifiedCount += 1;
     } catch (err) {
       logger.warn(`[DramaRequest] Failed to notify admin ${chatId}: ${err.message}`);
     }
   }
   return { notifiedCount, recipients };
+}
+
+async function notifyAdminsPaymentSubmitted({
+  bot,
+  adminChatId = '',
+  adminIdSet = new Set(),
+  payment = {},
+  plan = {},
+  photoSource = null,
+  fileOptions = undefined,
+  uiConfig = {},
+  source = 'bot',
+  now = new Date(),
+  logger = console,
+  retryOptions = {}
+} = {}) {
+  const caption = payment.adminCaption || buildAdminPaymentSubmitCaption({
+    payment,
+    plan,
+    source,
+    now
+  });
+  const recipients = resolveAdminNotifyChatIds({ adminChatId, adminIdSet });
+  if (!bot || recipients.length === 0) {
+    if (recipients.length === 0) {
+      logger.warn(`[PaymentNotify] No admin chat ID configured (ADMIN_CHAT_ID / ADMIN_IDS); skipping submit notification for payment=${payment.id || ''}`);
+    }
+    return {
+      notifiedCount: 0,
+      recipients,
+      deliveries: [],
+      photoFileId: null,
+      primaryMessageId: null,
+      primaryMessageType: null,
+      adminMessageIds: {},
+      caption
+    };
+  }
+
+  const approvalKb = buildAdminApprovalKeyboard({
+    userId: payment.userId,
+    paymentId: payment.id,
+    selectedPlanId: plan.id || payment.planId || DEFAULT_PLAN_ID,
+    config: uiConfig
+  });
+
+  const deliveries = [];
+  const adminMessageIds = {};
+  let uploadedFileId = typeof photoSource === 'string' ? photoSource : null;
+  let photoFileId = null;
+
+  for (const chatId of recipients) {
+    let delivered = false;
+
+    if (photoSource && typeof bot.sendPhoto === 'function') {
+      try {
+        const mediaToSend = uploadedFileId || photoSource;
+        const sendOpts = {
+          caption,
+          parse_mode: 'HTML',
+          reply_markup: approvalKb
+        };
+        const sentMsg = await callTelegramWithRetry(
+          () => (uploadedFileId || !fileOptions
+            ? bot.sendPhoto(chatId, mediaToSend, sendOpts)
+            : bot.sendPhoto(chatId, mediaToSend, sendOpts, fileOptions)),
+          retryOptions
+        );
+        const photos = Array.isArray(sentMsg?.photo) ? sentMsg.photo : [];
+        if (photos.length > 0) {
+          const fid = photos[photos.length - 1].file_id;
+          if (fid) {
+            photoFileId = photoFileId || fid;
+            uploadedFileId = uploadedFileId || fid;
+          }
+        }
+        const messageId = sentMsg?.message_id || null;
+        deliveries.push({ chatId, messageId, method: 'photo' });
+        if (messageId) {
+          adminMessageIds[chatId] = { messageId, method: 'photo' };
+        }
+        delivered = true;
+      } catch (photoErr) {
+        logger.warn(`[PaymentNotify] sendPhoto failed for admin ${chatId} (payment=${payment.id || ''}): ${photoErr.message}`);
+      }
+    }
+
+    if (!delivered && typeof bot.sendMessage === 'function') {
+      try {
+        const sentMsg = await callTelegramWithRetry(
+          () => bot.sendMessage(chatId, caption, {
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup: approvalKb
+          }),
+          retryOptions
+        );
+        const messageId = sentMsg?.message_id || null;
+        deliveries.push({ chatId, messageId, method: 'message' });
+        if (messageId) {
+          adminMessageIds[chatId] = { messageId, method: 'message' };
+        }
+        delivered = true;
+      } catch (msgErr) {
+        logger.error(`[PaymentNotify] Failed to notify admin ${chatId} on payment submit (${payment.id || ''}): ${msgErr.message}`);
+      }
+    }
+  }
+
+  const primaryChatId = adminChatId ? String(adminChatId).trim() : '';
+  const primaryDelivery = deliveries.find(d => d.chatId === primaryChatId) || deliveries[0] || null;
+
+  return {
+    notifiedCount: deliveries.length,
+    recipients,
+    deliveries,
+    photoFileId,
+    primaryMessageId: primaryDelivery?.messageId || null,
+    primaryMessageType: primaryDelivery?.method || null,
+    adminMessageIds,
+    caption
+  };
+}
+
+async function notifyAdminsPaymentApproved({
+  bot,
+  adminChatId = '',
+  adminIdSet = new Set(),
+  payment = {},
+  plan = {},
+  expiresAt = null,
+  source = 'manual',
+  approvedByName = '',
+  now = new Date(),
+  logger = console,
+  retryOptions = {}
+} = {}) {
+  const text = buildAdminPaymentApprovedMessage({
+    payment,
+    plan,
+    expiresAt,
+    source,
+    approvedByName,
+    now
+  });
+  const recipients = resolveAdminNotifyChatIds({ adminChatId, adminIdSet });
+  if (!bot || typeof bot.sendMessage !== 'function' || recipients.length === 0) {
+    if (recipients.length === 0) {
+      logger.warn(`[PaymentNotify] No admin chat ID configured (ADMIN_CHAT_ID / ADMIN_IDS); skipping approval notification for payment=${payment.id || ''}`);
+    }
+    return { notifiedCount: 0, recipients, deliveries: [], text };
+  }
+
+  const deliveries = [];
+  for (const chatId of recipients) {
+    try {
+      const sentMsg = await callTelegramWithRetry(
+        () => bot.sendMessage(chatId, text, {
+          parse_mode: 'HTML',
+          disable_web_page_preview: true
+        }),
+        retryOptions
+      );
+      deliveries.push({ chatId, messageId: sentMsg?.message_id || null });
+    } catch (err) {
+      logger.warn(`[PaymentNotify] Failed to notify admin ${chatId} on payment approve (${payment.id || ''}): ${err.message}`);
+    }
+  }
+
+  return {
+    notifiedCount: deliveries.length,
+    recipients,
+    deliveries,
+    text
+  };
+}
+
+async function updateAdminSubmittedPaymentMessages({
+  bot,
+  payment = {},
+  adminChatId = '',
+  baseCaption = '',
+  footerHtml = '',
+  skipChatId = null,
+  skipMessageId = null,
+  logger = console,
+  retryOptions = {}
+} = {}) {
+  if (!bot || !payment) return { updatedCount: 0 };
+
+  const targets = [];
+  const seen = new Set();
+  if (payment.adminMessageIds && typeof payment.adminMessageIds === 'object') {
+    for (const [chatId, entry] of Object.entries(payment.adminMessageIds)) {
+      const cleanChatId = String(chatId || '').trim();
+      const messageId = typeof entry === 'object' ? entry?.messageId : entry;
+      const method = typeof entry === 'object' && entry?.method ? entry.method : (payment.adminMessageType || 'photo');
+      if (cleanChatId && messageId) {
+        const key = `${cleanChatId}:${messageId}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          targets.push({ chatId: cleanChatId, messageId, method });
+        }
+      }
+    }
+  }
+  if (adminChatId && payment.adminMessageId) {
+    const cleanChatId = String(adminChatId).trim();
+    const key = `${cleanChatId}:${payment.adminMessageId}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push({
+        chatId: cleanChatId,
+        messageId: payment.adminMessageId,
+        method: payment.adminMessageType || 'photo'
+      });
+    }
+  }
+
+  const fullText = `${baseCaption}\n\n${footerHtml}`;
+  let updatedCount = 0;
+
+  for (const target of targets) {
+    if (
+      skipChatId !== null &&
+      skipMessageId !== null &&
+      String(target.chatId) === String(skipChatId) &&
+      String(target.messageId) === String(skipMessageId)
+    ) {
+      continue;
+    }
+
+    try {
+      if (target.method === 'message' && typeof bot.editMessageText === 'function') {
+        await callTelegramWithRetry(
+          () => bot.editMessageText(fullText, {
+            chat_id: target.chatId,
+            message_id: target.messageId,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [] }
+          }),
+          retryOptions
+        );
+        updatedCount += 1;
+      } else if (typeof bot.editMessageCaption === 'function') {
+        await callTelegramWithRetry(
+          () => bot.editMessageCaption(fullText, {
+            chat_id: target.chatId,
+            message_id: target.messageId,
+            parse_mode: 'HTML'
+          }),
+          retryOptions
+        );
+        updatedCount += 1;
+      }
+    } catch (editErr) {
+      logger.warn(`[WebApp] Could not update Admin receipt card (${target.chatId}:${target.messageId}) for ${payment.id || ''}: ${editErr.message}`);
+    }
+  }
+
+  return { updatedCount };
 }
 
 async function notifyUserDramaRequestStatus({ bot, request, logger = console } = {}) {
@@ -918,6 +1224,7 @@ function createWebAppServer({
   authMaxAgeSec = DEFAULT_AUTH_MAX_AGE_SEC,
   webappDir = path.join(__dirname, 'webapp'),
   nowProvider = () => new Date(),
+  retryOptions = {},
   logger = console
 } = {}) {
   const adminIdSet = parseAdminIdSet({ adminChatId, adminId, adminIds });
@@ -1102,16 +1409,24 @@ function createWebAppServer({
 
           const paymentId = `pay_${Date.now()}`;
           const fullName = `${tgUser.first_name || ''} ${tgUser.last_name || ''}`.trim() || `User ${tgUser.id}`;
-          let photoFileId = null;
-          let adminMessageId = null;
-          const adminCaption =
-            `📩 <b>សំណើសុំចូល VIP ថ្មី (ពី Mini App)!</b>\n\n` +
-            `👤 ឈ្មោះ: <b>${escapeHTML(fullName)}</b>\n` +
-            `🔗 Username: @${escapeHTML(tgUser.username || 'គ្មាន')}\n` +
-            `🆔 User ID: <code>${escapeHTML(tgUser.id)}</code>\n` +
-            `💰 កញ្ចប់: <b>${escapeHTML(plan.title)} ($${escapeHTML(plan.priceUsd)} / ${plan.days} ថ្ងៃ)</b>` +
-            (trxRaw ? `\n🧾 Trx. ID: <code>${escapeHTML(trxRaw)}</code>` : '') +
-            `\n📅 ម៉ោង: <b>${escapeHTML(formatDate(nowDate))}</b>`;
+          const adminCaption = buildAdminPaymentSubmitCaption({
+            payment: {
+              id: paymentId,
+              userId: tgUser.id,
+              name: fullName,
+              username: tgUser.username || null,
+              planId: plan.id,
+              planTitle: plan.title,
+              planDays: plan.days,
+              planPriceUsd: plan.priceUsd,
+              transactionId: trxRaw || null,
+              imageHash,
+              requestedAt: nowDate.toISOString()
+            },
+            plan,
+            source: 'webapp',
+            now: nowDate
+          });
 
           // Persist and lock duplicate transaction/image hash BEFORE awaiting Telegram forwarding
           let savedPayment = db.savePendingPayment({
@@ -1127,50 +1442,43 @@ function createWebAppServer({
             imageHash,
             photoFileId: null,
             adminMessageId: null,
+            adminMessageType: null,
+            adminMessageIds: {},
             adminCaption,
             localReceiptBase64: imgBuf.toString('base64'),
             localReceiptMime: mimeType
           });
 
-          // Forward slip to Admin Telegram DM if bot & adminChatId are live
-          if (bot && typeof bot.sendPhoto === 'function' && adminChatId) {
-            try {
-              const approvalKb = buildAdminApprovalKeyboard({
-                userId: tgUser.id,
-                paymentId,
-                selectedPlanId: plan.id,
-                config: effectiveUiConfig
-              });
-              const sentMsg = await bot.sendPhoto(
-                adminChatId,
-                imgBuf,
-                {
-                  caption: adminCaption,
-                  parse_mode: 'HTML',
-                  reply_markup: approvalKb
-                },
-                { filename: `receipt-${paymentId}.jpg`, contentType: mimeType }
-              );
-              const photos = Array.isArray(sentMsg?.photo) ? sentMsg.photo : [];
-              if (photos.length > 0) {
-                photoFileId = photos[photos.length - 1].file_id;
-              }
-              adminMessageId = sentMsg?.message_id || null;
-              if (photoFileId || adminMessageId) {
-                savedPayment = db.updatePayment(paymentId, {
-                  photoFileId,
-                  adminMessageId,
-                  ...(photoFileId ? { localReceiptBase64: undefined, localReceiptMime: undefined } : {})
-                }) || savedPayment;
-              }
-            } catch (fwdErr) {
-              logger.warn(`[WebApp] Could not forward in-app receipt to Admin DM: ${fwdErr.message}`);
-            }
+          // Forward slip to Admin Telegram chat(s) with retry + text fallback so Admin always gets notified
+          const notifyRes = await notifyAdminsPaymentSubmitted({
+            bot,
+            adminChatId,
+            adminIdSet,
+            payment: savedPayment,
+            plan,
+            photoSource: imgBuf,
+            fileOptions: { filename: `receipt-${paymentId}.jpg`, contentType: mimeType },
+            uiConfig: effectiveUiConfig,
+            source: 'webapp',
+            now: nowDate,
+            logger,
+            retryOptions
+          });
+
+          if (notifyRes.photoFileId || notifyRes.primaryMessageId || Object.keys(notifyRes.adminMessageIds).length > 0) {
+            savedPayment = db.updatePayment(paymentId, {
+              photoFileId: notifyRes.photoFileId || undefined,
+              adminMessageId: notifyRes.primaryMessageId || undefined,
+              adminMessageType: notifyRes.primaryMessageType || undefined,
+              adminMessageIds: Object.keys(notifyRes.adminMessageIds).length > 0 ? notifyRes.adminMessageIds : undefined,
+              ...(notifyRes.photoFileId ? { localReceiptBase64: undefined, localReceiptMime: undefined } : {})
+            }) || savedPayment;
           }
 
           return sendJson(res, 200, {
             ok: true,
-            payment: sanitizePaymentForApi(savedPayment)
+            payment: sanitizePaymentForApi(savedPayment),
+            adminNotifiedCount: notifyRes.notifiedCount
           });
         }
 
@@ -1209,7 +1517,8 @@ function createWebAppServer({
             adminChatId,
             adminIdSet,
             request: created.request,
-            logger
+            logger,
+            retryOptions
           });
 
           return sendJson(res, 201, {
@@ -2063,23 +2372,36 @@ function createWebAppServer({
               groupAnnounced = await postWelcomeToVipGroup(bot, vipChannelId, generalText, logger);
             }
 
-            if (bot && typeof bot.editMessageCaption === 'function' && adminChatId && payment.adminMessageId) {
-              const baseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment, approvedPlan);
-              const linkLine = inviteLink ? `\n🔗 Link: ${inviteLink}` : '';
-              try {
-                await bot.editMessageCaption(
-                  `${baseCaption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>${linkLine}\n📅 ផុតកំណត់: ${escapeHTML(formatDate(expiryObj))}`,
-                  {
-                    chat_id: adminChatId,
-                    message_id: payment.adminMessageId,
-                    parse_mode: 'HTML'
-                  }
-                );
-                adminReceiptUpdated = true;
-              } catch (editErr) {
-                logger.warn(`[WebApp] Could not update Admin receipt caption for ${paymentId}: ${editErr.message}`);
-              }
-            }
+            const baseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment, approvedPlan);
+            const linkLine = inviteLink ? `\n🔗 Link: ${inviteLink}` : '';
+            const cardUpdateRes = await updateAdminSubmittedPaymentMessages({
+              bot,
+              payment,
+              adminChatId,
+              baseCaption,
+              footerHtml: `✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>${linkLine}\n📅 ផុតកំណត់: ${escapeHTML(formatDate(expiryObj))}`,
+              logger,
+              retryOptions
+            });
+            adminReceiptUpdated = cardUpdateRes.updatedCount > 0;
+
+            const adminApproveNotify = await notifyAdminsPaymentApproved({
+              bot,
+              adminChatId,
+              adminIdSet,
+              payment: {
+                ...(updatedPayment || payment),
+                name: savedUser.name || payment.name || existingUser?.name || '',
+                username: savedUser.username || payment.username || existingUser?.username || ''
+              },
+              plan: approvedPlan,
+              expiresAt: expiryObj,
+              source: 'webapp_admin',
+              approvedByName: actorName,
+              now: nowDate,
+              logger,
+              retryOptions
+            });
 
             logAdminActivity(db, {
               type: 'approve_payment',
@@ -2099,6 +2421,7 @@ function createWebAppServer({
               notified,
               groupAnnounced,
               adminReceiptUpdated,
+              adminNotifiedCount: adminApproveNotify.notifiedCount,
               referralReward
             });
           }
@@ -2151,22 +2474,17 @@ function createWebAppServer({
               }
             }
 
-            if (bot && typeof bot.editMessageCaption === 'function' && adminChatId && payment.adminMessageId) {
-              const baseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment);
-              const rejectReasonLine = reason ? `\n📌 មូលហេតុ៖ <i>${escapeHTML(reason)}</i>` : '';
-              try {
-                await bot.editMessageCaption(
-                  `${baseCaption}\n\n❌ <b>REJECTED ដោយ Admin</b>${rejectReasonLine}`,
-                  {
-                    chat_id: adminChatId,
-                    message_id: payment.adminMessageId,
-                    parse_mode: 'HTML'
-                  }
-                );
-              } catch (editErr) {
-                logger.warn(`[WebApp] Could not update rejected Admin receipt caption for ${paymentId}: ${editErr.message}`);
-              }
-            }
+            const rejectBaseCaption = payment.adminCaption || buildFallbackAdminReceiptCaption(payment);
+            const rejectReasonLine = reason ? `\n📌 មូលហេតុ៖ <i>${escapeHTML(reason)}</i>` : '';
+            await updateAdminSubmittedPaymentMessages({
+              bot,
+              payment,
+              adminChatId,
+              baseCaption: rejectBaseCaption,
+              footerHtml: `❌ <b>REJECTED ដោយ Admin</b>${rejectReasonLine}`,
+              logger,
+              retryOptions
+            });
 
             logAdminActivity(db, {
               type: 'reject_payment',
@@ -2508,7 +2826,13 @@ module.exports = {
   computeFilteredRevenue,
   computeAdminStats,
   filterAndSortMembers,
+  resolveAdminNotifyChatIds,
+  isRetryableTelegramError,
+  callTelegramWithRetry,
   notifyAdminsNewDramaRequest,
+  notifyAdminsPaymentSubmitted,
+  notifyAdminsPaymentApproved,
+  updateAdminSubmittedPaymentMessages,
   notifyUserDramaRequestStatus,
   createWebAppServer
 };

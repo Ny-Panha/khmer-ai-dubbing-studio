@@ -1,4 +1,12 @@
 require('dotenv').config();
+const dns = require('dns');
+const net = require('net');
+if (typeof dns.setDefaultResultOrder === 'function') {
+  dns.setDefaultResultOrder('ipv4first');
+}
+if (typeof net.setDefaultAutoSelectFamily === 'function') {
+  net.setDefaultAutoSelectFamily(false);
+}
 const TelegramBot = require('node-telegram-bot-api');
 const cron = require('node-cron');
 const fs = require('fs');
@@ -27,6 +35,7 @@ const {
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  buildAdminPaymentSubmitCaption,
   computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
@@ -44,7 +53,11 @@ const {
   resolveWebAppPort,
   resolveWebAppUrlFromEnv,
   parseAdminIdSet,
+  resolveAdminNotifyChatIds,
   notifyAdminsNewDramaRequest,
+  notifyAdminsPaymentSubmitted,
+  notifyAdminsPaymentApproved,
+  updateAdminSubmittedPaymentMessages,
   notifyUserDramaRequestStatus,
   createWebAppServer
 } = require('./webappServer');
@@ -72,8 +85,17 @@ if (!token) {
   process.exit(1);
 }
 
-// Create Bot instance with polling
-const bot = new TelegramBot(token, { polling: true });
+// Create Bot instance with polling and explicit IPv4 transport (prevents Node 20+/24 EFATAL AggregateError on Render)
+const bot = new TelegramBot(token, {
+  polling: true,
+  request: {
+    family: 4,
+    agentOptions: {
+      keepAlive: true,
+      family: 4
+    }
+  }
+});
 
 // Configuration variables
 const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID ? String(process.env.ADMIN_CHAT_ID).trim() : null;
@@ -172,6 +194,7 @@ console.log('🤖 Dragon Town Member Bot is running...');
 console.log(`📌 DB Path: ${db.getDbPath()}`);
 seedLegacyVipsOnce({ db, logger: console });
 console.log(`📌 Admin Chat ID: ${ADMIN_CHAT_ID || 'NOT SET'}`);
+console.log(`📌 Admin Notify Chat IDs: ${resolveAdminNotifyChatIds({ adminChatId: ADMIN_CHAT_ID, adminIdSet: ADMIN_ID_SET }).join(', ') || 'NOT SET'}`);
 console.log(`📌 Admin Contact: ${resolveAdminContactUrl(UI_CONFIG) || 'NOT SET'}`);
 console.log(`📌 VIP Channel ID: ${VIP_CHANNEL_ID || 'NOT SET'}`);
 console.log(`📌 Bakong Auto-Verify: ${HAS_BAKONG_API ? 'ENABLED' : 'Manual Admin Approval Mode'}`);
@@ -310,6 +333,7 @@ async function activateVipSubscription({
       status: 'approved',
       approvedPlanId: plan.id,
       approvedDays: plan.days,
+      planPriceUsd: plan.priceUsd,
       transactionId: transactionId || undefined,
       imageHash: imageHash || undefined
     });
@@ -591,7 +615,7 @@ async function handleBakongVerifyClick(query, planId) {
     const paymentId = `bakong_${Date.now()}`;
     const fullName = `${query.from.first_name || ''} ${query.from.last_name || ''}`.trim();
     try {
-      await activateVipSubscription({
+      const activation = await activateVipSubscription({
         targetUserId: userId,
         plan,
         paymentId,
@@ -601,6 +625,27 @@ async function handleBakongVerifyClick(query, planId) {
         provider: 'bakong_md5'
       });
       db.clearBakongSession(userId);
+      await notifyAdminsPaymentApproved({
+        bot,
+        adminChatId: ADMIN_CHAT_ID,
+        adminIdSet: ADMIN_ID_SET,
+        payment: {
+          id: paymentId,
+          userId,
+          name: fullName,
+          username: query.from.username || null,
+          planId: plan.id,
+          planTitle: plan.title,
+          planDays: plan.days,
+          planPriceUsd: plan.priceUsd,
+          transactionId: result.transactionId
+        },
+        plan,
+        expiresAt: activation.expiresAt,
+        source: 'bakong_md5',
+        now: new Date(),
+        logger: console
+      });
     } catch (err) {
       console.error('[Bakong] Auto-activation error:', err.message);
       await bot.sendMessage(chatId, '❌ មានបញ្ហាក្នុងការបង្កើត Link សូមទាក់ទង Admin!', {
@@ -656,17 +701,39 @@ async function handleBakongVerifyClick(query, planId) {
         if (dup.duplicate) return;
 
         const fullName = `${query.from.first_name || ''} ${query.from.last_name || ''}`.trim();
+        const paymentId = `bakong_${Date.now()}`;
         try {
-          await activateVipSubscription({
+          const activation = await activateVipSubscription({
             targetUserId: userId,
             plan: targetPlan,
-            paymentId: `bakong_${Date.now()}`,
+            paymentId,
             memberName: fullName,
             memberUsername: query.from.username || null,
             transactionId: pollRes.transactionId,
             provider: 'bakong_md5'
           });
           db.clearBakongSession(userId);
+          await notifyAdminsPaymentApproved({
+            bot,
+            adminChatId: ADMIN_CHAT_ID,
+            adminIdSet: ADMIN_ID_SET,
+            payment: {
+              id: paymentId,
+              userId,
+              name: fullName,
+              username: query.from.username || null,
+              planId: targetPlan.id,
+              planTitle: targetPlan.title,
+              planDays: targetPlan.days,
+              planPriceUsd: targetPlan.priceUsd,
+              transactionId: pollRes.transactionId
+            },
+            plan: targetPlan,
+            expiresAt: activation.expiresAt,
+            source: 'bakong_md5',
+            now: new Date(),
+            logger: console
+          });
         } catch (err) {
           console.error('[Bakong Poller] Activation failed:', err.message);
         }
@@ -737,21 +804,33 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
   }
 
   const paymentId = `pay_${Date.now()}`;
+  const nowDate = new Date();
   const selectedPlan = resolvePlan(db.getSelectedPlan(userId), UI_CONFIG);
-  const trxLine = transactionId ? `\n🧾 Trx. ID: <code>${escapeHTML(transactionId)}</code>` : '';
-  const hashShort = imageHash ? `\n🔐 SHA-256: <code>${imageHash.slice(0, 12)}...</code>` : '';
-  const adminCaption = `📩 <b>សំណើសុំចូល VIP ថ្មី!</b>\n\n` +
-    `👤 ឈ្មោះ: <b>${escapeHTML(user.first_name || '')} ${escapeHTML(user.last_name || '')}</b>\n` +
-    `🔗 Username: @${escapeHTML(user.username || 'គ្មាន')}\n` +
-    `🆔 User ID: <code>${userId}</code>\n` +
-    `💰 កញ្ចប់ជ្រើសរើស: <b>${escapeHTML(selectedPlan.title)} ($${escapeHTML(selectedPlan.priceUsd)} / ${selectedPlan.days} ថ្ងៃ)</b>${trxLine}${hashShort}\n` +
-    `📅 ម៉ោង: <b>${formatDate(new Date())}</b>`;
+  const fullName = `${user.first_name || ''} ${user.last_name || ''}`.trim();
+  const adminCaption = buildAdminPaymentSubmitCaption({
+    payment: {
+      id: paymentId,
+      userId,
+      name: fullName,
+      username: user.username || null,
+      planId: selectedPlan.id,
+      planTitle: selectedPlan.title,
+      planDays: selectedPlan.days,
+      planPriceUsd: selectedPlan.priceUsd,
+      transactionId: transactionId || null,
+      imageHash: imageHash || null,
+      requestedAt: nowDate.toISOString()
+    },
+    plan: selectedPlan,
+    source: 'bot',
+    now: nowDate
+  });
 
   // Persist payment record & duplicate locks BEFORE sending confirmation or forwarding to Admin
-  db.savePendingPayment({
+  const savedPayment = db.savePendingPayment({
     id: paymentId,
     userId: userId,
-    name: `${user.first_name || ''} ${user.last_name || ''}`.trim(),
+    name: fullName,
     username: user.username || null,
     planId: selectedPlan.id,
     planTitle: selectedPlan.title,
@@ -762,42 +841,44 @@ async function handlePaymentReceiptSubmission({ msg, fileId, fileUniqueId, mimeT
     photoFileId: fileId,
     fileUniqueId: fileUniqueId,
     adminMessageId: null,
+    adminMessageType: null,
+    adminMessageIds: {},
     adminCaption: adminCaption
   });
 
-  // Notify User
+  // Notify User (non-fatal so Admin chat notification still delivers even on transient user DM failure)
   const receivedView = buildPaymentReceivedView(UI_CONFIG, {
     planId: selectedPlan.id,
     transactionId
   });
-  await bot.sendMessage(chatId, receivedView.text, {
-    parse_mode: 'HTML',
-    reply_markup: receivedView.reply_markup
-  });
-
-  // Forward slip to Admin for 1-Click Approval
-  if (ADMIN_CHAT_ID) {
-    const inlineKeyboard = buildAdminApprovalKeyboard({
-      userId,
-      paymentId,
-      selectedPlanId: selectedPlan.id,
-      config: UI_CONFIG
+  try {
+    await bot.sendMessage(chatId, receivedView.text, {
+      parse_mode: 'HTML',
+      reply_markup: receivedView.reply_markup
     });
+  } catch (userNotifyErr) {
+    console.warn(`[Receipt] Failed to send received confirmation to user ${userId}: ${userNotifyErr.message}`);
+  }
 
-    try {
-      const sentMsg = await bot.sendPhoto(ADMIN_CHAT_ID, fileId, {
-        caption: adminCaption,
-        parse_mode: 'HTML',
-        reply_markup: inlineKeyboard
-      });
-      if (sentMsg?.message_id) {
-        db.updatePayment(paymentId, { adminMessageId: sentMsg.message_id });
-      }
-    } catch (err) {
-      console.error('Error sending slip to admin:', err.message);
-    }
-  } else {
-    console.warn('⚠️ Warning: ADMIN_CHAT_ID is not configured in .env! Cannot forward slip to Admin.');
+  // Forward slip to Admin chat(s) with retry + text fallback for 1-Click Approval
+  const notifyRes = await notifyAdminsPaymentSubmitted({
+    bot,
+    adminChatId: ADMIN_CHAT_ID,
+    adminIdSet: ADMIN_ID_SET,
+    payment: savedPayment,
+    plan: selectedPlan,
+    photoSource: fileId,
+    uiConfig: UI_CONFIG,
+    source: 'bot',
+    now: nowDate,
+    logger: console
+  });
+  if (notifyRes.primaryMessageId || Object.keys(notifyRes.adminMessageIds).length > 0) {
+    db.updatePayment(paymentId, {
+      adminMessageId: notifyRes.primaryMessageId || undefined,
+      adminMessageType: notifyRes.primaryMessageType || undefined,
+      adminMessageIds: Object.keys(notifyRes.adminMessageIds).length > 0 ? notifyRes.adminMessageIds : undefined
+    });
   }
 }
 
@@ -1007,24 +1088,32 @@ bot.onText(/^\/request(?:@\w+)?(?:\s+([\s\S]+))?$/i, async (msg, match) => {
 bot.on('photo', async (msg) => {
   if (msg.chat.type !== 'private') return;
   const photo = msg.photo[msg.photo.length - 1];
-  await handlePaymentReceiptSubmission({
-    msg,
-    fileId: photo.file_id,
-    fileUniqueId: photo.file_unique_id,
-    mimeType: 'image/jpeg'
-  });
+  try {
+    await handlePaymentReceiptSubmission({
+      msg,
+      fileId: photo.file_id,
+      fileUniqueId: photo.file_unique_id,
+      mimeType: 'image/jpeg'
+    });
+  } catch (err) {
+    console.error('Error handling photo payment receipt:', err.message);
+  }
 });
 
 bot.on('document', async (msg) => {
   if (msg.chat.type !== 'private') return;
   const doc = msg.document;
   if (!doc || !String(doc.mime_type || '').startsWith('image/')) return;
-  await handlePaymentReceiptSubmission({
-    msg,
-    fileId: doc.file_id,
-    fileUniqueId: doc.file_unique_id,
-    mimeType: doc.mime_type || 'image/jpeg'
-  });
+  try {
+    await handlePaymentReceiptSubmission({
+      msg,
+      fileId: doc.file_id,
+      fileUniqueId: doc.file_unique_id,
+      mimeType: doc.mime_type || 'image/jpeg'
+    });
+  } catch (err) {
+    console.error('Error handling document payment receipt:', err.message);
+  }
 });
 
 // -------------------------------------------------------------
@@ -1113,34 +1202,81 @@ bot.on('callback_query', async (query) => {
         provider: 'manual'
       });
 
-      await bot.editMessageCaption(
-        `${query.message.caption}\n\n✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>\n🔗 Link: ${activation.inviteLink}\n📅 ផុតកំណត់: ${formatDate(activation.expiresAt)}`,
-        {
-          chat_id: query.message.chat.id,
-          message_id: query.message.message_id,
-          parse_mode: 'HTML'
+      const approvedFooter = `✅ <b>APPROVED (${escapeHTML(approvedPlan.label)} • ${approvedPlan.days} ថ្ងៃ)</b>\n🔗 Link: ${activation.inviteLink}\n📅 ផុតកំណត់: ${formatDate(activation.expiresAt)}`;
+      const isPhotoMsg = Array.isArray(query.message?.photo) && query.message.photo.length > 0;
+      const baseText = paymentInfo?.adminCaption || escapeHTML((isPhotoMsg ? query.message?.caption : query.message?.text) || '');
+      if (query.message?.message_id) {
+        if (isPhotoMsg) {
+          await bot.editMessageCaption(`${baseText}\n\n${approvedFooter}`, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML'
+          }).catch(editErr => console.warn('[Approve] editMessageCaption warning:', editErr.message));
+        } else {
+          await bot.editMessageText(`${baseText}\n\n${approvedFooter}`, {
+            chat_id: query.message.chat.id,
+            message_id: query.message.message_id,
+            parse_mode: 'HTML',
+            disable_web_page_preview: true,
+            reply_markup: { inline_keyboard: [] }
+          }).catch(editErr => console.warn('[Approve] editMessageText warning:', editErr.message));
         }
-      );
+      }
 
-      bot.answerCallbackQuery(query.id, { text: `✅ បាន Approve កញ្ចប់ ${approvedPlan.label} និងផ្ញើ Link រួចរាល់!` });
+      if (paymentInfo) {
+        await updateAdminSubmittedPaymentMessages({
+          bot,
+          payment: paymentInfo,
+          adminChatId: ADMIN_CHAT_ID,
+          baseCaption: baseText,
+          footerHtml: approvedFooter,
+          skipChatId: query.message?.chat?.id ?? null,
+          skipMessageId: query.message?.message_id ?? null,
+          logger: console
+        });
+      }
+
+      const approverName = `${query.from?.first_name || ''} ${query.from?.last_name || ''}`.trim() || query.from?.username || 'Admin';
+      const approvedPayment = db.getPayment(paymentId) || paymentInfo || { id: paymentId, userId: targetUserId };
+      const savedMember = db.getUser(targetUserId);
+      await notifyAdminsPaymentApproved({
+        bot,
+        adminChatId: ADMIN_CHAT_ID,
+        adminIdSet: ADMIN_ID_SET,
+        payment: {
+          ...approvedPayment,
+          name: approvedPayment.name || savedMember?.name || '',
+          username: approvedPayment.username || savedMember?.username || ''
+        },
+        plan: approvedPlan,
+        expiresAt: activation.expiresAt,
+        source: 'bot_admin',
+        approvedByName: approverName,
+        now: new Date(),
+        logger: console
+      });
+
+      bot.answerCallbackQuery(query.id, { text: `✅ បាន Approve កញ្ចប់ ${approvedPlan.label} និងផ្ញើ Link រួចរាល់!` }).catch(() => {});
     } catch (err) {
       if (paymentId && typeof db.releasePendingPaymentClaim === 'function') {
         db.releasePendingPaymentClaim(paymentId);
       }
       console.error('Error creating invite link or sending to user:', err.message);
-      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true });
+      bot.answerCallbackQuery(query.id, { text: `❌ Error: ${err.message}`, show_alert: true }).catch(() => {});
     }
   } else if (action === 'reject') {
+    let rejectedPayment = null;
     if (paymentId && typeof db.claimPendingPayment === 'function') {
       const claim = db.claimPendingPayment(paymentId, { targetStatus: 'rejected', rejectedBy: query.from.id });
       if (!claim.ok) {
         const msg = claim.reason === 'already_approved'
           ? '⛔ វិក្កយបត្រនេះបាន Approve រួចហើយ មិនអាច Reject បានទេ!'
           : '⚠️ វិក្កយបត្រនេះត្រូវបានចាត់ចែងរួចហើយ!';
-        return bot.answerCallbackQuery(query.id, { text: msg, show_alert: true });
+        return bot.answerCallbackQuery(query.id, { text: msg, show_alert: true }).catch(() => {});
       }
+      rejectedPayment = claim.payment;
     } else {
-      db.updatePayment(paymentId, { status: 'rejected' });
+      rejectedPayment = db.updatePayment(paymentId, { status: 'rejected' });
     }
 
     const rejectOpts = { parse_mode: 'HTML' };
@@ -1152,16 +1288,41 @@ bot.on('callback_query', async (query) => {
       rejectOpts
     ).catch(() => {});
 
-    bot.editMessageCaption(
-      `${query.message.caption}\n\n❌ <b>REJECTED ដោយ Admin</b>`,
-      {
-        chat_id: query.message.chat.id,
-        message_id: query.message.message_id,
-        parse_mode: 'HTML'
+    const rejectFooter = '❌ <b>REJECTED ដោយ Admin</b>';
+    const isPhotoMsg = Array.isArray(query.message?.photo) && query.message.photo.length > 0;
+    const rejectBase = rejectedPayment?.adminCaption || escapeHTML((isPhotoMsg ? query.message?.caption : query.message?.text) || '');
+    if (query.message?.message_id) {
+      if (isPhotoMsg) {
+        bot.editMessageCaption(`${rejectBase}\n\n${rejectFooter}`, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML'
+        }).catch(() => {});
+      } else {
+        bot.editMessageText(`${rejectBase}\n\n${rejectFooter}`, {
+          chat_id: query.message.chat.id,
+          message_id: query.message.message_id,
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: { inline_keyboard: [] }
+        }).catch(() => {});
       }
-    ).catch(() => {});
+    }
 
-    bot.answerCallbackQuery(query.id, { text: '❌ បាន Reject សំណើនេះ' });
+    if (rejectedPayment) {
+      await updateAdminSubmittedPaymentMessages({
+        bot,
+        payment: rejectedPayment,
+        adminChatId: ADMIN_CHAT_ID,
+        baseCaption: rejectBase,
+        footerHtml: rejectFooter,
+        skipChatId: query.message?.chat?.id ?? null,
+        skipMessageId: query.message?.message_id ?? null,
+        logger: console
+      });
+    }
+
+    bot.answerCallbackQuery(query.id, { text: '❌ បាន Reject សំណើនេះ' }).catch(() => {});
   } else if (action === 'members_page') {
     try {
       const view = buildAdminMembersPageView({

@@ -939,6 +939,85 @@ function buildUserDramaRequestStatusMessage(request = {}) {
   );
 }
 
+function buildAdminPaymentSubmitCaption({
+  payment = {},
+  plan = {},
+  source = 'bot',
+  now = new Date()
+} = {}) {
+  const userId = String(payment.userId || '').trim();
+  const displayName = String(payment.name || '').trim() || (userId ? `User ${userId}` : 'សមាជិកថ្មី');
+  const cleanUsername = String(payment.username || '').trim().replace(/^@+/, '');
+  const usernameDisplay = cleanUsername ? `@${escapeHTML(cleanUsername)}` : 'គ្មាន';
+  const planTitle = String(plan.title || payment.planTitle || 'Dragon Town VIP').trim();
+  const planDays = Number(plan.days || payment.planDays || 30);
+  const amountUsd = String(plan.priceUsd || payment.planPriceUsd || '1.00').trim().replace(/^\$/, '');
+  const timestamp = payment.requestedAt || payment.createdAt || now;
+  const header = source === 'webapp'
+    ? '📩 <b>សំណើបង់ប្រាក់ VIP ថ្មី (Mini App)!</b>'
+    : '📩 <b>សំណើបង់ប្រាក់ VIP ថ្មី!</b>';
+  const trxLine = payment.transactionId
+    ? `\n🧾 Trx. ID៖ <code>${escapeHTML(String(payment.transactionId).trim())}</code>`
+    : '';
+  const hashLine = payment.imageHash
+    ? `\n🔐 SHA-256៖ <code>${escapeHTML(String(payment.imageHash).slice(0, 12))}...</code>`
+    : '';
+
+  return (
+    `${header}\n\n` +
+    `👤 ឈ្មោះ៖ <b>${escapeHTML(displayName)}</b>\n` +
+    `🔗 Username៖ ${usernameDisplay}\n` +
+    `🆔 User ID៖ <code>${escapeHTML(userId)}</code>\n` +
+    `💎 កញ្ចប់៖ <b>${escapeHTML(planTitle)} (${planDays} ថ្ងៃ)</b>\n` +
+    `💵 ចំនួនទឹកប្រាក់៖ <b>$${escapeHTML(amountUsd)}</b>\n` +
+    `📅 ម៉ោង៖ <b>${escapeHTML(formatDate(timestamp))}</b>\n` +
+    `📌 ស្ថានភាព៖ <b>⏳ កំពុងរង់ចាំ (Pending)</b>` +
+    `${trxLine}${hashLine}`
+  );
+}
+
+function buildAdminPaymentApprovedMessage({
+  payment = {},
+  plan = {},
+  expiresAt = null,
+  source = 'manual',
+  approvedByName = '',
+  now = new Date()
+} = {}) {
+  const userId = String(payment.userId || '').trim();
+  const displayName = String(payment.name || '').trim() || (userId ? `User ${userId}` : 'សមាជិក VIP');
+  const cleanUsername = String(payment.username || '').trim().replace(/^@+/, '');
+  const usernameDisplay = cleanUsername ? `@${escapeHTML(cleanUsername)}` : 'គ្មាន';
+  const planTitle = String(plan.title || payment.planTitle || 'Dragon Town VIP').trim();
+  const planDays = Number(plan.days || payment.approvedDays || payment.planDays || 30);
+  const amountUsd = String(plan.priceUsd || payment.planPriceUsd || '1.00').trim().replace(/^\$/, '');
+  const timestamp = now || payment.reviewedAt || payment.approvedAt || new Date();
+  const statusText = source === 'bakong_md5'
+    ? '✅ អនុម័តស្វ័យប្រវត្តិ Bakong (Approved)'
+    : '✅ អនុម័តរួចរាល់ (Approved)';
+  const expiryLine = expiresAt
+    ? `\n⏳ ផុតកំណត់៖ <b>${escapeHTML(formatDate(expiresAt))}</b>`
+    : '';
+  const trxLine = payment.transactionId
+    ? `\n🧾 Trx. ID៖ <code>${escapeHTML(String(payment.transactionId).trim())}</code>`
+    : '';
+  const approverClean = String(approvedByName || '').trim();
+  const approverLine = approverClean
+    ? `\n🛡️ អនុម័តដោយ៖ <b>${escapeHTML(approverClean)}</b>`
+    : '';
+
+  return (
+    `✅ <b>ការបង់ប្រាក់ VIP ត្រូវបានអនុម័ត!</b>\n\n` +
+    `<blockquote>👤 ឈ្មោះ៖ <b>${escapeHTML(displayName)}</b>\n` +
+    `🔗 Username៖ ${usernameDisplay}\n` +
+    `🆔 User ID៖ <code>${escapeHTML(userId)}</code>\n` +
+    `💎 កញ្ចប់៖ <b>${escapeHTML(planTitle)} (${planDays} ថ្ងៃ)</b>\n` +
+    `💵 ចំនួនទឹកប្រាក់៖ <b>$${escapeHTML(amountUsd)}</b>\n` +
+    `📅 ម៉ោង៖ <b>${escapeHTML(formatDate(timestamp))}</b>\n` +
+    `📌 ស្ថានភាព៖ <b>${statusText}</b>${expiryLine}${trxLine}${approverLine}</blockquote>`
+  );
+}
+
 module.exports = {
   DEFAULT_PLAN_ID,
   DUPLICATE_RECEIPT_MESSAGE,
@@ -965,6 +1044,8 @@ module.exports = {
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  buildAdminPaymentSubmitCaption,
+  buildAdminPaymentApprovedMessage,
   getUserExpiresAt,
   computeStackedSubscription,
   buildVipStatusView,

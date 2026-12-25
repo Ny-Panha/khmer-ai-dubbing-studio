@@ -16,6 +16,8 @@ const {
   buildWelcomeCaption,
   buildWelcomeKeyboard,
   buildAdminApprovalKeyboard,
+  buildAdminPaymentSubmitCaption,
+  buildAdminPaymentApprovedMessage,
   computeStackedSubscription,
   buildVipStatusView,
   buildPaymentReceivedView,
@@ -460,4 +462,71 @@ test('interactive Add Days UI builders (picker, prompt, confirm) render valid HT
       }
     }
   }
+});
+
+test('buildAdminPaymentSubmitCaption and buildAdminPaymentApprovedMessage include name, username, plan, amount, time, status and escape HTML', () => {
+  const now = new Date('2026-12-25T01:30:00.000Z'); // 08:30 Phnom Penh
+  const plan3m = resolvePlan('3m');
+
+  const submitCaption = buildAdminPaymentSubmitCaption({
+    payment: {
+      id: 'pay_test_1',
+      userId: '8132802129',
+      name: 'Sokha <VIP> & Co',
+      username: '@sokha_kh',
+      transactionId: 'TRX<99>',
+      imageHash: 'abcdef0123456789'.repeat(4),
+      requestedAt: now.toISOString()
+    },
+    plan: plan3m,
+    source: 'webapp',
+    now
+  });
+
+  assert.ok(submitCaption.length < 1024, `Caption exceeded 1024 chars: ${submitCaption.length}`);
+  assertBalancedTag(submitCaption, 'b');
+  assertBalancedTag(submitCaption, 'code');
+  assert.equal(submitCaption.includes('<VIP>'), false);
+  assert.ok(submitCaption.includes('Sokha &lt;VIP&gt; &amp; Co'));
+  assert.ok(submitCaption.includes('@sokha_kh'));
+  assert.ok(submitCaption.includes('Dragon Town VIP — 3 ខែ (90 ថ្ងៃ)'));
+  assert.ok(submitCaption.includes('$2.50'));
+  assert.ok(submitCaption.includes('25/12/2026'));
+  assert.ok(submitCaption.includes('កំពុងរង់ចាំ (Pending)'));
+  assert.ok(submitCaption.includes('TRX&lt;99&gt;'));
+
+  const approvedMsg = buildAdminPaymentApprovedMessage({
+    payment: {
+      id: 'pay_test_1',
+      userId: '8132802129',
+      name: 'Sokha <VIP>',
+      username: '',
+      transactionId: 'TRX99'
+    },
+    plan: plan3m,
+    expiresAt: new Date('2027-03-25T01:30:00.000Z'),
+    source: 'webapp_admin',
+    approvedByName: 'Nha',
+    now
+  });
+
+  assertBalancedTag(approvedMsg, 'blockquote');
+  assertBalancedTag(approvedMsg, 'b');
+  assertBalancedTag(approvedMsg, 'code');
+  assert.equal(approvedMsg.includes('<VIP>'), false);
+  assert.ok(approvedMsg.includes('Sokha &lt;VIP&gt;'));
+  assert.ok(approvedMsg.includes('Username៖ គ្មាន'));
+  assert.ok(approvedMsg.includes('Dragon Town VIP — 3 ខែ (90 ថ្ងៃ)'));
+  assert.ok(approvedMsg.includes('$2.50'));
+  assert.ok(approvedMsg.includes('25/12/2026'));
+  assert.ok(approvedMsg.includes('អនុម័តរួចរាល់ (Approved)'));
+  assert.ok(approvedMsg.includes('Nha'));
+
+  const bakongMsg = buildAdminPaymentApprovedMessage({
+    payment: { id: 'bakong_1', userId: '12345', name: 'Dara', username: 'dara_kh' },
+    plan: resolvePlan('1m'),
+    source: 'bakong_md5',
+    now
+  });
+  assert.ok(bakongMsg.includes('Bakong (Approved)'));
 });
